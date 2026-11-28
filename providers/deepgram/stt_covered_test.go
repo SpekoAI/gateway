@@ -108,6 +108,7 @@ func TestCoveredMSOnlyOnMonoListen(t *testing.T) {
 // of audio.
 func coveredStream(events int, sentSeconds float64) *stream {
 	s := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, events), mono: true, pcmBytesPerSecond: 32_000}
+	s.attemptedBytes.Store(int64(sentSeconds * 32_000))
 	s.sentBytes.Store(int64(sentSeconds * 32_000))
 	return s
 }
@@ -217,6 +218,68 @@ func TestCoveredMSIgnoresWindowFarPastSentAudio(t *testing.T) {
 	}
 }
 
+// One large write (2 s) is in flight when the final for 0-1.5 s arrives: the
+// window is believable, so the chain extends, but nothing is published past
+// the audio successfully sent until the write completes.
+func TestCoveredMSFinalDuringInFlightWrite(t *testing.T) {
+	t.Parallel()
+	s := coveredStream(4, 0)
+	s.attemptedBytes.Add(2 * 32_000)
+	got := func(raw string) int64 {
+		t.Helper()
+		var message inboundMessage
+		if err := json.Unmarshal([]byte(raw), &message); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.emitResults(message, json.RawMessage(raw)); err != nil {
+			t.Fatal(err)
+		}
+		var data struct {
+			CoveredMS *int64 `json:"covered_ms"`
+		}
+		event := <-s.events
+		if err := json.Unmarshal(event.Data, &data); err != nil || data.CoveredMS == nil {
+			t.Fatalf("final = %s, err=%v", event.Data, err)
+		}
+		return *data.CoveredMS
+	}
+	if covered := got(`{"type":"Results","start":0,"duration":1.5,"is_final":true,"channel":{"alternatives":[{"transcript":"in flight"}]}}`); covered != 0 || s.coveredEnd != 1.5 {
+		t.Fatalf("during the write covered_ms = %d, coveredEnd = %v; want 0, 1.5", covered, s.coveredEnd)
+	}
+	s.sentBytes.Add(2 * 32_000) // the write completes
+	if covered := got(`{"type":"Results","start":1.5,"duration":0,"is_final":true,"channel":{"alternatives":[{"transcript":"next"}]}}`); covered != 1500 {
+		t.Fatalf("after the write covered_ms = %d, want 1500", covered)
+	}
+}
+
+// A failed write takes back its attempted bytes and never counts as sent.
+func TestCoveredMSFailedWriteRestoresAttempted(t *testing.T) {
+	t.Parallel()
+	s := coveredStream(1, 1)
+	s.closed.Store(true)
+	if err := s.WriteAudio(context.Background(), make([]byte, 32_000)); err == nil {
+		t.Fatal("write on a closed stream succeeded")
+	}
+	if a, sent := s.attemptedBytes.Load(), s.sentBytes.Load(); a != 32_000 || sent != 32_000 {
+		t.Fatalf("attempted, sent = %d, %d; want 32000, 32000", a, sent)
+	}
+}
+
+// The sent audio is floored in integer math: just under 1 ms at 48001 Hz
+// (95 bytes = 0.98956 ms) publishes 0, not 1.
+func TestSentMillisecondsFloorsInIntegerMath(t *testing.T) {
+	t.Parallel()
+	s := &stream{pcmBytesPerSecond: 48_001 * 2}
+	s.sentBytes.Store(95)
+	if got := s.sentMilliseconds(); got != 0 {
+		t.Fatalf("sentMilliseconds = %d, want 0", got)
+	}
+	s.sentBytes.Store(48_001 * 2)
+	if got := s.sentMilliseconds(); got != 1000 {
+		t.Fatalf("sentMilliseconds = %d, want 1000", got)
+	}
+}
+
 // A final read before its audio's write is counted publishes at most the
 // audio counted so far, without breaking the chain: once the counter catches
 // up, the next final publishes the full chain end. A failed write is never
@@ -254,6 +317,7 @@ func TestCoveredMSFinalAheadOfSentCount(t *testing.T) {
 		t.Fatalf("after a failed write covered_ms = %d, want 1000", got)
 	}
 	// The writes for the next 2 s succeed and are counted.
+	s.attemptedBytes.Add(2 * 32_000)
 	s.sentBytes.Add(2 * 32_000)
 	if got := final(`{"type":"Results","start":2,"duration":0.5,"is_final":true,"channel":{"alternatives":[{"transcript":"caught up"}]}}`); got != 2500 {
 		t.Fatalf("after the count caught up covered_ms = %d, want 2500", got)

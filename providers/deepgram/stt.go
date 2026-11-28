@@ -325,12 +325,14 @@ type stream struct {
 	// raw end, in the vendor's seconds, of the chain of is_final windows from
 	// 0, so the value never goes backwards; only the
 	// read loop touches it. pcmBytesPerSecond is the byte rate of the PCM
-	// sent (0 when it has none, which turns covered_ms off) and sentBytes
-	// counts the audio bytes Deepgram accepted on this connection, so no
-	// window the vendor reports can move covered_ms past the audio it got.
+	// sent (0 when it has none, which turns covered_ms off). attemptedBytes
+	// counts audio handed to the connection, including a write in flight,
+	// and bounds which vendor windows are believable; sentBytes counts only
+	// audio whose write succeeded and bounds what covered_ms publishes.
 	mono              bool
 	coveredEnd        float64
 	pcmBytesPerSecond int64
+	attemptedBytes    atomic.Int64
 	sentBytes         atomic.Int64
 
 	// billingModel, billingLanguage and billingFeatures are the frozen
@@ -349,13 +351,18 @@ func (s *stream) WriteAudio(ctx context.Context, audio []byte) error {
 	if len(audio) == 0 {
 		return errors.New("deepgram audio is empty")
 	}
+	size := int64(len(audio))
+	// Attempted before the write, so a final for audio still in flight is a
+	// believable window and extends the chain; a failed write takes it back.
+	s.attemptedBytes.Add(size)
 	if err := s.write(ctx, websocket.MessageBinary, audio); err != nil {
+		s.attemptedBytes.Add(-size)
 		return err
 	}
-	// Counted only once the write succeeded. A final can be read before this
-	// line runs; covered_ms then comes out low for that final (more replay,
-	// never a skip) and catches up on the next one.
-	s.sentBytes.Add(int64(len(audio)))
+	// Sent only once the write succeeded. A final read before this line
+	// publishes a low covered_ms (more replay, never a skip); the next final
+	// publishes the full chain end.
+	s.sentBytes.Add(size)
 	return nil
 }
 
@@ -667,9 +674,9 @@ func (s *stream) emitResults(message inboundMessage, raw json.RawMessage) error 
 const coveredJoinTolerance = 0.001
 
 // coveredSentSlack is how far, in seconds, an is_final window may end past
-// the audio counted as sent and still move the chain. The counter lags by at
-// most the write in flight, so a real final never comes close; a window
-// further ahead is not audio Deepgram heard and is ignored.
+// the audio handed to the connection and still move the chain. A real final
+// never ends past that audio; a window further ahead is not audio Deepgram
+// heard and is ignored.
 const coveredSentSlack = 1.0
 
 // extendCovered moves covered_ms along the chain of is_final windows.
@@ -686,9 +693,9 @@ const coveredSentSlack = 1.0
 // A final moves the chain only when it carries both "start" and "duration",
 // finite and not negative (a missing field would otherwise read as 0). The
 // chain follows the vendor's windows alone; covered bounds what is published
-// by the audio sent, so a final is never ignored for running ahead of the
-// sent-bytes counter. A window ending more than coveredSentSlack past the
-// audio sent cannot be real and moves nothing.
+// by the audio sent. A window ending more than coveredSentSlack past the
+// audio attempted (sent or in flight) cannot be real and moves nothing; a
+// final for audio still being written is accepted.
 func (s *stream) extendCovered(message inboundMessage, raw json.RawMessage) {
 	if !message.IsFinal || !s.coveredEnabled() {
 		return
@@ -708,7 +715,8 @@ func (s *stream) extendCovered(message inboundMessage, raw json.RawMessage) {
 	if !finiteNonNegative(end) {
 		return
 	}
-	if end > s.sentSeconds()+coveredSentSlack {
+	attempted := float64(s.attemptedBytes.Load()) / float64(s.pcmBytesPerSecond)
+	if end > attempted+coveredSentSlack {
 		return
 	}
 	if start <= s.coveredEnd+coveredJoinTolerance && end > s.coveredEnd {
@@ -716,9 +724,11 @@ func (s *stream) extendCovered(message inboundMessage, raw json.RawMessage) {
 	}
 }
 
-// sentSeconds is the audio this connection has successfully sent.
-func (s *stream) sentSeconds() float64 {
-	return float64(s.sentBytes.Load()) / float64(s.pcmBytesPerSecond)
+// sentMilliseconds is the audio this connection has successfully sent, in
+// whole milliseconds rounded down. Integer math, so a rate like 48001 Hz
+// cannot round 0.99998 ms up to 1.
+func (s *stream) sentMilliseconds() int64 {
+	return s.sentBytes.Load() * 1_000 / s.pcmBytesPerSecond
 }
 
 func (s *stream) coveredEnabled() bool {
@@ -745,7 +755,7 @@ func (s *stream) covered(message inboundMessage) *int64 {
 	if !message.IsFinal || !s.coveredEnabled() {
 		return nil
 	}
-	covered := floorMilliseconds(math.Min(s.coveredEnd, s.sentSeconds()))
+	covered := min(floorMilliseconds(s.coveredEnd), s.sentMilliseconds())
 	return &covered
 }
 
