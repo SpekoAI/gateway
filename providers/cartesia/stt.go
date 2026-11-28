@@ -124,7 +124,7 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 			status = response.StatusCode
 		}
 		return nil, &runtimepkg.ProviderError{
-			Code: dialErrorCode(status), Message: "Cartesia transcription connection could not be established",
+			Code: vendorStatusCode(status), Message: "Cartesia transcription connection could not be established",
 			Retryable: status == 0 || status == http.StatusTooManyRequests || status >= 500, ProviderStatus: status, Cause: err,
 		}
 	}
@@ -395,7 +395,7 @@ func (s *sttStream) handleMessage(payload []byte) (bool, error) {
 		return true, nil
 	case "error":
 		return false, &runtimepkg.ProviderError{
-			Code: cartesiaErrorCode(message.StatusCode), Message: cartesiaErrorMessage(message.Message),
+			Code: vendorStatusCode(message.StatusCode), Message: cartesiaErrorMessage(message.Message),
 			Retryable:      message.StatusCode == 0 || message.StatusCode == http.StatusTooManyRequests || message.StatusCode >= 500,
 			ProviderStatus: message.StatusCode, Extensions: extension(raw),
 		}

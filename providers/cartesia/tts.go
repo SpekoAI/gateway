@@ -180,7 +180,7 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 				status = response.StatusCode
 			}
 			return nil, "", &runtimepkg.ProviderError{
-				Code:           dialErrorCode(status),
+				Code:           vendorStatusCode(status),
 				Message:        "Cartesia streaming connection could not be established",
 				Retryable:      status == 0 || status == http.StatusTooManyRequests || status >= 500,
 				ProviderStatus: status,
@@ -938,7 +938,7 @@ func (s *stream) handleMessage(payload []byte) error {
 		}
 		// The frame is kept for its error_code (Cartesia-Version 2026-03-01 and
 		// later), which SafeProviderCode reads.
-		return &runtimepkg.ProviderError{Code: cartesiaErrorCode(message.StatusCode), Message: cartesiaErrorMessage(message.Message), Retryable: message.StatusCode >= 500, ProviderStatus: message.StatusCode, Extensions: extension(raw)}
+		return &runtimepkg.ProviderError{Code: vendorStatusCode(message.StatusCode), Message: cartesiaErrorMessage(message.Message), Retryable: message.StatusCode >= 500, ProviderStatus: message.StatusCode, Extensions: extension(raw)}
 	default:
 		return s.emit(runtimepkg.ProviderEvent{Type: protocol.EventWarning, Data: s.warningData(message.ContextID, message.Type), Extensions: extension(raw)})
 	}
@@ -990,27 +990,6 @@ func newContextID() (string, error) {
 func isNormalClose(err error) bool {
 	status := websocket.CloseStatus(err)
 	return status == websocket.StatusNormalClosure || status == websocket.StatusGoingAway
-}
-
-func dialErrorCode(status int) string {
-	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return "authentication_failed"
-	case http.StatusTooManyRequests:
-		return "provider_rate_limited"
-	default:
-		return "provider_unavailable"
-	}
-}
-
-func cartesiaErrorCode(status int) string {
-	if status == http.StatusTooManyRequests {
-		return "provider_rate_limited"
-	}
-	if status == http.StatusUnauthorized || status == http.StatusForbidden {
-		return "authentication_failed"
-	}
-	return "provider_unavailable"
 }
 
 func extension(raw json.RawMessage) map[string]json.RawMessage {
