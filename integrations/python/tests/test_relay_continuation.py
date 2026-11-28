@@ -512,12 +512,25 @@ async def test_unconfirmed_continuation_restarts_without_pretending():
     assert "continuation" not in json.loads(fake.dials[1].configure)
 
 
-async def test_old_clients_send_the_same_configure():
+async def test_default_open_continues():
     fake = FakeRelay()
     async with relay(fake) as origin:
         client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
         try:
             session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+            await session.aclose()
+        finally:
+            await client.aclose()
+    assert json.loads(fake.dials[0].configure)["continuation"] == {}
+
+
+async def test_auto_reconnect_false_sends_the_old_configure():
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config(), auto_reconnect=False)
             assert not isinstance(session, ContinuingSpeechSession)
             await session.finish()
             async for _ in session.events():
@@ -527,40 +540,47 @@ async def test_old_clients_send_the_same_configure():
     assert "continuation" not in json.loads(fake.dials[0].configure)
 
 
-async def test_integrations_pass_the_flag_through():
+async def test_integrations_continue_by_default_and_pass_false_through():
     from speko_gateway._livekit_bridge import LiveKitSTTBridge
 
+    frame = type("Frame", (), {"sample_rate": RATE, "num_channels": 1})()
     fake = FakeRelay()
     async with relay(fake) as origin:
         client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
         try:
-            bridge = LiveKitSTTBridge(client, provider="fixture", model="fixture-model", credential_source="managed", auto_reconnect=True)
-            stream = await bridge.start(type("Frame", (), {"sample_rate": RATE, "num_channels": 1})())
-            assert isinstance(stream._session, ContinuingSpeechSession)
-            await stream.aclose()
+            for flag, continuing in (({}, True), ({"auto_reconnect": False}, False)):
+                bridge = LiveKitSTTBridge(client, provider="fixture", model="fixture-model", credential_source="managed", **flag)
+                stream = await bridge.start(frame)
+                assert isinstance(stream._session, ContinuingSpeechSession) is continuing
+                await stream.aclose()
 
             pipecat = pytest.importorskip("speko_gateway.pipecat")
-            service = pipecat.SpekoSTTService(client, provider="fixture", model="fixture-model", credential_source="managed", sample_rate=RATE, auto_reconnect=True)
-            service._sample_rate = RATE
-            session = await service._open_session(provider="fixture", model="fixture-model")
-            assert isinstance(session, ContinuingSpeechSession)
+            for flag, continuing in (({}, True), ({"auto_reconnect": False}, False)):
+                service = pipecat.SpekoSTTService(client, provider="fixture", model="fixture-model", credential_source="managed", sample_rate=RATE, **flag)
+                service._sample_rate = RATE
+                session = await service._open_session(provider="fixture", model="fixture-model")
+                assert isinstance(session, ContinuingSpeechSession) is continuing
+                await session.aclose()
+        finally:
+            await client.aclose()
+    assert ["continuation" in json.loads(dial.configure) for dial in fake.dials] == [True, False, True, False]
+    # Clients other than RelaySpeechClient never get the flag.
+    LiveKitSTTBridge(object())
+
+
+async def test_non_pcm_stt_opens_a_plain_session():
+    fake = FakeRelay()
+    opus = config()
+    opus.media["encoding"] = "opus"
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(opus)
+            assert not isinstance(session, ContinuingSpeechSession)
             await session.aclose()
         finally:
             await client.aclose()
-    assert [json.loads(dial.configure)["continuation"] for dial in fake.dials] == [{}, {}]
-    with pytest.raises(ValueError):
-        LiveKitSTTBridge(object(), auto_reconnect=True)
-
-
-async def test_auto_reconnect_needs_pcm_stt():
-    client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url="http://127.0.0.1:1")
-    opus = config()
-    opus.media["encoding"] = "opus"
-    try:
-        with pytest.raises(ValueError):
-            await client.open(opus, auto_reconnect=True)
-    finally:
-        await client.aclose()
+    assert "continuation" not in json.loads(fake.dials[0].configure)
 
 
 def test_align_is_unique_or_nothing():

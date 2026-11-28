@@ -202,15 +202,14 @@ class STT(stt.STT):
         noise_reduction: bool | None = None,
         provider_options: Mapping[str, Mapping[str, Any]] | None = None,
         turn_vad: vad.VAD | None = None,
-        auto_reconnect: bool = False,
+        auto_reconnect: bool = True,
         on_continuation: Callable[[CanonicalEvent], None] | None = None,
     ) -> None:
-        # auto_reconnect continues a dropped relay STT stream in a new session
-        # (speko_gateway._relay_continuation). Off until the relay ships it.
+        # auto_reconnect (on by default) continues a dropped relay STT stream in
+        # a new session (speko_gateway._relay_continuation). Clients other than
+        # RelaySpeechClient ignore it.
         # on_continuation receives its session.reconnecting, continued,
         # restarted and gap events.
-        if auto_reconnect and not isinstance(client, RelaySpeechClient):
-            raise ValueError("auto_reconnect requires a RelaySpeechClient")
         if isinstance(client, RelaySpeechClient) and turn_vad is None:
             raise ValueError(
                 "Native relay STT requires a local turn_vad for speech boundaries"
@@ -627,7 +626,9 @@ class STT(stt.STT):
             provider=self._provider_name,
             credential_source=self._credential_source,
             stt_options=self._stt_options,
-            auto_reconnect=self._auto_reconnect,
+            # recognize() sends one completed buffer at once, past what the
+            # continuation log holds, so it opens a plain session.
+            auto_reconnect=self._auto_reconnect and not recognize,
             on_continuation=self._on_continuation,
         )
         if isinstance(self._client, RelaySpeechClient):

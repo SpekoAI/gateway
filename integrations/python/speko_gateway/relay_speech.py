@@ -217,13 +217,15 @@ class RelaySpeechClient:
         config: SessionConfig,
         *,
         idempotency_key: str | None = None,
-        auto_reconnect: bool = False,
+        auto_reconnect: bool = True,
     ) -> RelaySpeechSession | ContinuingSpeechSession:
         """Open a native relay speech session.
 
-        With ``auto_reconnect`` (STT on 16-bit PCM only), a dropped stream
-        continues in a new session; see ``speko_gateway._relay_continuation``.
-        The server must accept the continuation field, so it is off by default.
+        ``auto_reconnect`` is on by default: a dropped STT stream on 16-bit
+        PCM continues in a new session that replays the buffered audio; see
+        ``speko_gateway._relay_continuation``. TTS and other encodings open a
+        plain session either way. ``auto_reconnect=False`` opens a plain
+        session that fails on a drop.
         """
         if config.kind not in _EVENTS:
             raise ValueError("RelaySpeechClient supports only STT and TTS")
@@ -260,17 +262,16 @@ class RelaySpeechClient:
             configure["voice"] = request.get("voice", "")
         if request.get(config.kind):
             configure["options"] = request[config.kind]
-        if auto_reconnect:
-            media = config.media or {}
-            if (
-                config.kind != "stt"
-                or media.get("encoding") != "pcm_s16le"
-                or type(media.get("sample_rate_hz")) is not int
-                or type(media.get("channels")) is not int
-                or media["sample_rate_hz"] <= 0
-                or media["channels"] <= 0
-            ):
-                raise ValueError("auto_reconnect requires STT on pcm_s16le audio")
+        media = config.media or {}
+        if (
+            auto_reconnect
+            and config.kind == "stt"
+            and media.get("encoding") == "pcm_s16le"
+            and type(media.get("sample_rate_hz")) is int
+            and type(media.get("channels")) is int
+            and media["sample_rate_hz"] > 0
+            and media["channels"] > 0
+        ):
             return await self._open_continuing(
                 config.kind, configure, provider, model, media, idempotency_key
             )

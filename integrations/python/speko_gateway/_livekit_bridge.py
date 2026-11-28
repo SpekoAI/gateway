@@ -65,11 +65,9 @@ class LiveKitSTTBridge:
         provider: str = "auto",
         credential_source: CredentialSource = "auto",
         stt_options: dict[str, Any] | None = None,
-        auto_reconnect: bool = False,
+        auto_reconnect: bool = True,
         on_continuation: Callable[[CanonicalEvent], None] | None = None,
     ) -> None:
-        if auto_reconnect and not isinstance(client, RelaySpeechClient):
-            raise ValueError("auto_reconnect requires a RelaySpeechClient")
         self._client = client
         self._on_continuation = on_continuation
         self._language = language
@@ -89,7 +87,11 @@ class LiveKitSTTBridge:
             request["stt"] = self._stt_options
         # Only a RelaySpeechClient takes the flag; other clients keep their
         # own signature.
-        reconnect = {"auto_reconnect": True} if self._auto_reconnect else {}
+        reconnect = (
+            {"auto_reconnect": self._auto_reconnect}
+            if isinstance(self._client, RelaySpeechClient)
+            else {}
+        )
         session = await self._client.open(
             SessionConfig(
                 kind="stt",

@@ -384,7 +384,7 @@ async def test_native_refusals_and_lost_terminal_usage_do_not_retry_or_leak_cont
         )
         try:
             with pytest.raises(GatewayError) as failure:
-                stream = await client.open(config())
+                stream = await client.open(config(), auto_reconnect=False)
                 async for _ in stream.events():
                     pass
             assert not failure.value.retryable

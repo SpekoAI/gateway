@@ -91,16 +91,15 @@ class SpekoSTTService(PipecatSTTService):
         ready_timeout: float = 15.0,
         session_id: str = "",
         fallback_to_auto_on_no_eligible_route: bool = False,
-        auto_reconnect: bool = False,
+        auto_reconnect: bool = True,
         on_continuation: Callable[[CanonicalEvent], None] | None = None,
         **kwargs: Any,
     ) -> None:
-        # auto_reconnect continues a dropped relay STT stream in a new session
-        # (speko_gateway._relay_continuation). Off until the relay ships it.
+        # auto_reconnect (on by default) continues a dropped relay STT stream in
+        # a new session (speko_gateway._relay_continuation). Clients other than
+        # RelaySpeechClient ignore it.
         # on_continuation receives its session.reconnecting, continued,
         # restarted and gap events; continuation_counts counts them.
-        if auto_reconnect and not isinstance(client, RelaySpeechClient):
-            raise ValueError("auto_reconnect requires a RelaySpeechClient")
         native_settings = kwargs.pop("settings", None)
         if native_settings is not None:
             if not isinstance(native_settings, STTSettings):
@@ -231,7 +230,11 @@ class SpekoSTTService(PipecatSTTService):
         if self._stt_options:
             request["stt"] = self._stt_options
         # Only a RelaySpeechClient takes the flag.
-        reconnect = {"auto_reconnect": True} if self._auto_reconnect else {}
+        reconnect = (
+            {"auto_reconnect": self._auto_reconnect}
+            if isinstance(self._client, RelaySpeechClient)
+            else {}
+        )
         return await self._client.open(
             SessionConfig(
                 kind="stt",

@@ -1977,6 +1977,9 @@ async def test_actual_agent_stt_recovery_pump_cannot_readmit_a_failed_native_req
             provider="fixture",
             model="fixture-model",
             credential_source="managed",
+            # A continuing stream redials by design; this is the plain
+            # session's no-retry contract.
+            auto_reconnect=False,
             turn_vad=source,
             diarization=wrapper in ("multi_speaker", "nested"),
         )
@@ -2243,6 +2246,9 @@ async def test_actual_livekit_stt_cannot_retry_an_ambiguous_native_error(method)
             provider="fixture",
             model="fixture-model",
             credential_source="managed",
+            # A continuing stream redials by design; this is the plain
+            # session's no-retry contract.
+            auto_reconnect=False,
             turn_vad=ControlledVAD(automatic=True),
         )
         stream = None
