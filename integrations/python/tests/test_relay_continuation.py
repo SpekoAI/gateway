@@ -583,6 +583,23 @@ async def test_non_pcm_stt_opens_a_plain_session():
     assert "continuation" not in json.loads(fake.dials[0].configure)
 
 
+async def test_a_large_chunk_goes_out_on_a_healthy_socket():
+    # 46 s of 16 kHz mono PCM in one chunk: past the backlog limit (log cap
+    # plus outage budget), but written at once, as the plain session does.
+    chunk = block(0) * 460
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+            await session.send_audio(chunk)
+            assert session._delivered == len(chunk)
+            await session.aclose()
+        finally:
+            await client.aclose()
+
+
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3

@@ -225,7 +225,9 @@ class RelaySpeechClient:
         PCM continues in a new session that replays the buffered audio; see
         ``speko_gateway._relay_continuation``. TTS and other encodings open a
         plain session either way. ``auto_reconnect=False`` opens a plain
-        session that fails on a drop.
+        session that fails on a drop. The setting changes the configure
+        bytes, so an ``idempotency_key`` replayed with a different setting
+        (or from an older client) gets ``idempotency_conflict``.
         """
         if config.kind not in _EVENTS:
             raise ValueError("RelaySpeechClient supports only STT and TTS")
@@ -272,9 +274,13 @@ class RelaySpeechClient:
             and media["sample_rate_hz"] > 0
             and media["channels"] > 0
         ):
-            return await self._open_continuing(
+            continuing = await self._open_continuing(
                 config.kind, configure, provider, model, media, idempotency_key
             )
+            if continuing is not None:
+                return continuing
+            # The server refused the continuation field (an older, strict
+            # schema): open the plain session below instead.
         text_limit = request.get("max_input_characters")
         if text_limit is not None and (type(text_limit) is not int or text_limit <= 0):
             raise ValueError("max_input_characters must be a positive integer")
@@ -342,7 +348,10 @@ class RelaySpeechClient:
         model: str,
         media: dict[str, Any],
         idempotency_key: str | None,
-    ) -> ContinuingSpeechSession:
+    ) -> ContinuingSpeechSession | None:
+        """None when the server refused the first configure as invalid, as a
+        server that does not know the continuation field does."""
+
         async def dial(
             text: str, key: str, cancelled: Callable[[], bool]
         ) -> tuple[Any, dict[str, Any]]:
@@ -354,6 +363,8 @@ class RelaySpeechClient:
                 first, idempotency_key or str(uuid.uuid4()), lambda: False
             )
         except DialRefused as refusal:
+            if refusal.code == "invalid_request":
+                return None
             raise refusal.error or GatewayError(
                 "Relay speech request failed",
                 code=refusal.code,

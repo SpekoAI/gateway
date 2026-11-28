@@ -435,6 +435,58 @@ async def test_a_refused_open_keeps_status_and_request_id(where, auto_reconnect)
     assert not failure.value.retryable
 
 
+async def test_a_server_that_refuses_the_continuation_field_gets_a_plain_session():
+    configures = []
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        configure = await ws.receive_json()
+        configures.append(configure)
+        if "continuation" in configure:
+            # An older relay with a strict schema.
+            await ws.send_json(
+                {
+                    "type": "error",
+                    "error": {
+                        "code": "invalid_request",
+                        "message": "unknown field continuation",
+                        "retryable": False,
+                    },
+                }
+            )
+            await ws.close()
+            return ws
+        await ready(ws)
+        async for message in ws:
+            if (
+                message.type is aiohttp.WSMsgType.TEXT
+                and json.loads(message.data)["type"] == "session.close"
+            ):
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        try:
+            session = await client.open(config())
+            assert session.metadata["request_id"] == "request-fixture"
+            assert not hasattr(session, "recovering")
+            await session.finish()
+            assert [event.type async for event in session.events()] == [
+                "usage.reported",
+                "session.closed",
+            ]
+        finally:
+            await client.aclose()
+    assert ["continuation" in configure for configure in configures] == [True, False]
+
+
 async def test_redirect_is_refused_before_a_second_request():
     seen = []
 

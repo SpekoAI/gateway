@@ -500,7 +500,10 @@ class ContinuingSpeechSession:
             self._check_open()
             if not chunk:
                 return
-            self._check_backlog(len(chunk))
+            # A chunk written to a healthy socket right away is not backlog:
+            # the limit counts only audio that has to wait.
+            immediate = self._live and not self._recovering and not self._draining
+            self._check_backlog(0 if immediate else len(chunk))
             entry = _Audio(self._appended, chunk)
             self._log.append(entry)
             self._appended = entry.end
