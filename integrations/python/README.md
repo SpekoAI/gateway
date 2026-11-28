@@ -393,9 +393,19 @@ Stream continuation (STT):
   PCM. With other providers the replay starts at the end of the last timed
   final, or, for finals without times, about 5 s back, with repeated words
   dropped by matching. `exact` on `session.continued` is false then.
+- Known limit: when a provider's finals carry no times and no `covered_ms`,
+  the replay point is a guess (5 s before the last final arrived). A final
+  that arrives more than 5 s late can then lose speech without a
+  `session.gap`.
 - A drop on an idle stream does not open a new session until audio arrives.
   A stream gives up after 3 attempts or 30 s without a session.
 - `auto_reconnect=False` keeps a plain session: a drop fails the stream.
+- A relay that refuses the `continuation` field (`invalid_request` on the
+  first configure) gets a plain session instead.
+- The default changes the `session.configure` bytes. Retrying an open with an
+  `idempotency_key` first used by an older client, or with
+  `auto_reconnect=False`, gets `idempotency_conflict`. Retry with a new
+  key, or keep the setting the key was first used with.
 
 How LiveKit STT behaves:
 
