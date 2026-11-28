@@ -16,7 +16,7 @@ import (
 // backwards.
 func TestListenFinalsCarryCoveredMS(t *testing.T) {
 	t.Parallel()
-	s := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 16), mono: true}
+	s := coveredStream(16, 20)
 	for _, raw := range []string{
 		`{"type":"Results","start":0,"duration":1.2,"is_final":false,"channel":{"alternatives":[{"transcript":"hello"}]}}`,
 		`{"type":"Results","start":0,"duration":2.5,"is_final":true,"speech_final":false,"channel":{"alternatives":[{"transcript":"hello there"}]}}`,
@@ -101,6 +101,125 @@ func TestCoveredMSOnlyOnMonoListen(t *testing.T) {
 		if hasCoveredMS(t, event.Data) {
 			t.Fatalf("flux %s carries covered_ms: %s", event.Type, event.Data)
 		}
+	}
+}
+
+// coveredStream is a mono 16 kHz PCM Listen stream that has sent sentSeconds
+// of audio.
+func coveredStream(events int, sentSeconds float64) *stream {
+	s := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, events), mono: true, pcmBytesPerSecond: 32_000}
+	s.sentBytes.Store(int64(sentSeconds * 32_000))
+	return s
+}
+
+// finalsCoveredMS feeds raw Results frames to s and returns the covered_ms of
+// each final transcript.
+func finalsCoveredMS(t *testing.T, s *stream, frames ...string) []int64 {
+	t.Helper()
+	for _, raw := range frames {
+		var message inboundMessage
+		if err := json.Unmarshal([]byte(raw), &message); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.emitResults(message, json.RawMessage(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(s.events)
+	var finals []int64
+	for event := range s.events {
+		if event.Type != protocol.EventTranscriptFinal {
+			continue
+		}
+		var data struct {
+			CoveredMS *int64 `json:"covered_ms"`
+		}
+		if err := json.Unmarshal(event.Data, &data); err != nil {
+			t.Fatal(err)
+		}
+		if data.CoveredMS == nil {
+			t.Fatalf("final without covered_ms: %s", event.Data)
+		}
+		finals = append(finals, *data.CoveredMS)
+	}
+	return finals
+}
+
+func equalInt64s(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// A final moves covered_ms only with both "start" and "duration" present and
+// not negative: a missing field must not read as 0.
+func TestCoveredMSNeedsCompleteWindow(t *testing.T) {
+	t.Parallel()
+	got := finalsCoveredMS(t, coveredStream(16, 20),
+		`{"type":"Results","start":0,"duration":1,"is_final":true,"channel":{"alternatives":[{"transcript":"one"}]}}`,
+		// No start: would read as 0 and claim 0..5 s.
+		`{"type":"Results","duration":5,"is_final":true,"channel":{"alternatives":[{"transcript":"no start"}]}}`,
+		// No duration: would read as a window ending at its start.
+		`{"type":"Results","start":1,"is_final":true,"channel":{"alternatives":[{"transcript":"no duration"}]}}`,
+		`{"type":"Results","start":1,"duration":null,"is_final":true,"channel":{"alternatives":[{"transcript":"null duration"}]}}`,
+		`{"type":"Results","start":-1,"duration":3,"is_final":true,"channel":{"alternatives":[{"transcript":"negative start"}]}}`,
+		`{"type":"Results","start":1,"duration":-0.5,"is_final":true,"channel":{"alternatives":[{"transcript":"negative duration"}]}}`,
+		`{"type":"Results","start":1,"duration":1,"is_final":true,"channel":{"alternatives":[{"transcript":"two"}]}}`,
+	)
+	if want := []int64{1000, 1000, 1000, 1000, 1000, 1000, 2000}; !equalInt64s(got, want) {
+		t.Fatalf("finals covered_ms = %v, want %v", got, want)
+	}
+}
+
+// covered_ms never passes the audio this connection sent: a window ending
+// past it by more than the join tolerance is ignored, one within the
+// tolerance is clamped to it, and a huge duration neither moves covered_ms
+// nor overflows.
+func TestCoveredMSBoundedBySentAudio(t *testing.T) {
+	t.Parallel()
+	got := finalsCoveredMS(t, coveredStream(16, 2),
+		`{"type":"Results","start":0,"duration":1,"is_final":true,"channel":{"alternatives":[{"transcript":"one"}]}}`,
+		// Ends 500 ms past the 2 s sent.
+		`{"type":"Results","start":1,"duration":1.5,"is_final":true,"channel":{"alternatives":[{"transcript":"past"}]}}`,
+		`{"type":"Results","start":1,"duration":1e300,"is_final":true,"channel":{"alternatives":[{"transcript":"huge"}]}}`,
+		`{"type":"Results","start":1e308,"duration":1e308,"is_final":true,"channel":{"alternatives":[{"transcript":"inf end"}]}}`,
+		// Ends 0.5 ms past the audio sent: float error, clamped to 2 s.
+		`{"type":"Results","start":1,"duration":1.0005,"is_final":true,"channel":{"alternatives":[{"transcript":"edge"}]}}`,
+	)
+	if want := []int64{1000, 1000, 1000, 1000, 2000}; !equalInt64s(got, want) {
+		t.Fatalf("finals covered_ms = %v, want %v", got, want)
+	}
+	if got := floorMilliseconds(1e300); got != 0 {
+		t.Fatalf("floorMilliseconds(1e300) = %d, want 0", got)
+	}
+}
+
+// An Opus stream has no byte rate to bound covered_ms by, so it carries none.
+func TestCoveredMSOffWithoutPCMByteRate(t *testing.T) {
+	t.Parallel()
+	if got := pcmBytesPerSecond(protocol.MediaFormat{Encoding: "pcm_s16le", SampleRateHz: 16_000, Channels: 1}); got != 32_000 {
+		t.Fatalf("pcm byte rate = %d, want 32000", got)
+	}
+	if got := pcmBytesPerSecond(protocol.MediaFormat{Encoding: "opus", SampleRateHz: 48_000, Channels: 1}); got != 0 {
+		t.Fatalf("opus byte rate = %d, want 0", got)
+	}
+	raw := `{"type":"Results","start":0,"duration":1,"is_final":true,"channel":{"alternatives":[{"transcript":"hi"}]}}`
+	var message inboundMessage
+	if err := json.Unmarshal([]byte(raw), &message); err != nil {
+		t.Fatal(err)
+	}
+	opus := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 4), mono: true}
+	if err := opus.emitResults(message, json.RawMessage(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if event := <-opus.events; hasCoveredMS(t, event.Data) {
+		t.Fatalf("opus final carries covered_ms: %s", event.Data)
 	}
 }
 
