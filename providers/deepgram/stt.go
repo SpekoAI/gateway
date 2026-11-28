@@ -349,13 +349,13 @@ func (s *stream) WriteAudio(ctx context.Context, audio []byte) error {
 	if len(audio) == 0 {
 		return errors.New("deepgram audio is empty")
 	}
-	// Counted before the write so a final for this audio can never be read
-	// before its bytes are; a failed write takes them back.
-	s.sentBytes.Add(int64(len(audio)))
 	if err := s.write(ctx, websocket.MessageBinary, audio); err != nil {
-		s.sentBytes.Add(-int64(len(audio)))
 		return err
 	}
+	// Counted only once the write succeeded. A final can be read before this
+	// line runs; covered_ms then comes out low for that final (more replay,
+	// never a skip) and catches up on the next one.
+	s.sentBytes.Add(int64(len(audio)))
 	return nil
 }
 
@@ -677,11 +677,11 @@ const coveredJoinTolerance = 0.001
 // after a hole leaves covered_ms where it is: the hole is not proven. Interim
 // results never move it, the end is rounded down, and it never goes backwards.
 //
-// The vendor's numbers are not trusted on their own: a final moves the chain
-// only when it carries both "start" and "duration", finite and not negative
-// (a missing field would otherwise read as 0), and its end is at most the
-// audio this connection has sent. An end past the sent audio by no more than
-// the join tolerance is clamped to it; further past, the final is ignored.
+// A final moves the chain only when it carries both "start" and "duration",
+// finite and not negative (a missing field would otherwise read as 0). The
+// chain follows the vendor's windows alone; covered bounds what is published
+// by the audio sent, so a final is never ignored for running ahead of the
+// sent-bytes counter.
 func (s *stream) extendCovered(message inboundMessage, raw json.RawMessage) {
 	if !message.IsFinal || !s.coveredEnabled() {
 		return
@@ -701,11 +701,6 @@ func (s *stream) extendCovered(message inboundMessage, raw json.RawMessage) {
 	if !finiteNonNegative(end) {
 		return
 	}
-	sent := float64(s.sentBytes.Load()) / float64(s.pcmBytesPerSecond)
-	if end > sent+coveredJoinTolerance {
-		return
-	}
-	end = math.Min(end, sent)
 	if start <= s.coveredEnd+coveredJoinTolerance && end > s.coveredEnd {
 		s.coveredEnd = end
 	}
@@ -728,12 +723,15 @@ func pcmBytesPerSecond(media protocol.MediaFormat) int64 {
 	return int64(media.SampleRateHz) * 2 * int64(media.Channels)
 }
 
-// covered returns the covered_ms to put on a Listen result, or nil.
+// covered returns the covered_ms to put on a Listen result, or nil: the
+// chain's end, never past the audio this connection has successfully sent.
+// Both only grow, so the published value never goes backwards.
 func (s *stream) covered(message inboundMessage) *int64 {
 	if !message.IsFinal || !s.coveredEnabled() {
 		return nil
 	}
-	covered := floorMilliseconds(s.coveredEnd)
+	sent := float64(s.sentBytes.Load()) / float64(s.pcmBytesPerSecond)
+	covered := floorMilliseconds(math.Min(s.coveredEnd, sent))
 	return &covered
 }
 

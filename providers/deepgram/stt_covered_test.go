@@ -177,26 +177,66 @@ func TestCoveredMSNeedsCompleteWindow(t *testing.T) {
 	}
 }
 
-// covered_ms never passes the audio this connection sent: a window ending
-// past it by more than the join tolerance is ignored, one within the
-// tolerance is clamped to it, and a huge duration neither moves covered_ms
-// nor overflows.
+// covered_ms never passes the audio this connection sent: the chain follows
+// the vendor's windows, the published value is clamped to the audio sent, and
+// a huge or infinite end neither publishes past it nor overflows.
 func TestCoveredMSBoundedBySentAudio(t *testing.T) {
 	t.Parallel()
 	got := finalsCoveredMS(t, coveredStream(16, 2),
 		`{"type":"Results","start":0,"duration":1,"is_final":true,"channel":{"alternatives":[{"transcript":"one"}]}}`,
-		// Ends 500 ms past the 2 s sent.
+		// Ends 500 ms past the 2 s sent: published as 2 s.
 		`{"type":"Results","start":1,"duration":1.5,"is_final":true,"channel":{"alternatives":[{"transcript":"past"}]}}`,
 		`{"type":"Results","start":1,"duration":1e300,"is_final":true,"channel":{"alternatives":[{"transcript":"huge"}]}}`,
 		`{"type":"Results","start":1e308,"duration":1e308,"is_final":true,"channel":{"alternatives":[{"transcript":"inf end"}]}}`,
-		// Ends 0.5 ms past the audio sent: float error, clamped to 2 s.
-		`{"type":"Results","start":1,"duration":1.0005,"is_final":true,"channel":{"alternatives":[{"transcript":"edge"}]}}`,
 	)
-	if want := []int64{1000, 1000, 1000, 1000, 2000}; !equalInt64s(got, want) {
+	if want := []int64{1000, 2000, 2000, 2000}; !equalInt64s(got, want) {
 		t.Fatalf("finals covered_ms = %v, want %v", got, want)
 	}
 	if got := floorMilliseconds(1e300); got != 0 {
 		t.Fatalf("floorMilliseconds(1e300) = %d, want 0", got)
+	}
+}
+
+// A final read before its audio's write is counted publishes at most the
+// audio counted so far, without breaking the chain: once the counter catches
+// up, the next final publishes the full chain end. A failed write is never
+// counted, so it never raises covered_ms.
+func TestCoveredMSFinalAheadOfSentCount(t *testing.T) {
+	t.Parallel()
+	s := coveredStream(4, 1)
+	final := func(raw string) int64 {
+		t.Helper()
+		var message inboundMessage
+		if err := json.Unmarshal([]byte(raw), &message); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.emitResults(message, json.RawMessage(raw)); err != nil {
+			t.Fatal(err)
+		}
+		event := <-s.events
+		var data struct {
+			CoveredMS *int64 `json:"covered_ms"`
+		}
+		if err := json.Unmarshal(event.Data, &data); err != nil || data.CoveredMS == nil {
+			t.Fatalf("final = %s, err=%v", event.Data, err)
+		}
+		return *data.CoveredMS
+	}
+	if got := final(`{"type":"Results","start":0,"duration":1.5,"is_final":true,"channel":{"alternatives":[{"transcript":"ahead"}]}}`); got != 1000 {
+		t.Fatalf("final ahead of the count published %d, want 1000", got)
+	}
+	s.closed.Store(true)
+	if err := s.WriteAudio(context.Background(), make([]byte, 32_000)); err == nil {
+		t.Fatal("write on a closed stream succeeded")
+	}
+	s.closed.Store(false)
+	if got := final(`{"type":"Results","start":1.5,"duration":0.5,"is_final":true,"channel":{"alternatives":[{"transcript":"failed"}]}}`); got != 1000 {
+		t.Fatalf("after a failed write covered_ms = %d, want 1000", got)
+	}
+	// The writes for the next 2 s succeed and are counted.
+	s.sentBytes.Add(2 * 32_000)
+	if got := final(`{"type":"Results","start":2,"duration":0.5,"is_final":true,"channel":{"alternatives":[{"transcript":"caught up"}]}}`); got != 2500 {
+		t.Fatalf("after the count caught up covered_ms = %d, want 2500", got)
 	}
 }
 
