@@ -150,9 +150,11 @@ This repository contributes the verifier (`runtime.RelayPlanVerifier`), the
 relay-route adapter arms (credential kind `relay_access` beside `bearer`;
 BYOK unchanged) and the public `relayapi` wire contract.
 
-- With `auto_reconnect`, the Python relay STT client re-sends buffered PCM
-  to a new relay session after a drop: from `covered_ms`, else from the end
-  of the last timed final, else 5 s before a final arrived.
+- `auto_reconnect` is on by default (`auto_reconnect=False` turns it off).
+  With it, the Python relay STT client re-sends buffered PCM to a new relay
+  session after a drop: from `covered_ms`, else from the end of the last
+  timed final, else 5 s before a final arrived. Replayed audio is billed
+  again. Only the Deepgram Listen adapter sends `covered_ms`, on mono finals.
 - The buffer keeps about `log_cap_ms` (15 s by default) of sent audio. It can
   hold more while a new session is being dialled, and it goes only to the
   relay. Audio after the replay point that fell out of it is reported as

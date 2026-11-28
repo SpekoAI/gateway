@@ -374,6 +374,29 @@ What to supply:
   that reads the stream itself uses `stream(manual_turns=True)`.
   `recognize()` on a complete buffer needs no binding.
 
+Stream continuation (STT):
+
+- `auto_reconnect` is on by default in `RelaySpeechClient.open`, the
+  LiveKit `STT` and the Pipecat `SpekoSTTService`. It covers live STT on
+  `pcm_s16le`. TTS, other encodings and `recognize()` open a plain session.
+- When the socket drops, the client opens a new session that continues the
+  old one. It replays the buffered audio (about 15 s) from the last point the
+  transcript is known to cover and drops the words it already delivered at
+  the seam. Times stay on one timeline.
+- The stream emits `session.reconnecting`, then `session.continued` (or
+  `session.restarted` when the server does not confirm continuation).
+  `session.gap` `{from_ms, to_ms}` marks audio whose transcript cannot be
+  trusted: the seam could not be proven, or the audio fell out of the buffer.
+  `on_continuation` receives these events.
+- Replayed audio is billed again, as audio of the new session.
+- Exact seam points (`covered_ms`) come only from Deepgram Listen on mono
+  PCM. With other providers the replay starts at the end of the last timed
+  final, or, for finals without times, about 5 s back, with repeated words
+  dropped by matching. `exact` on `session.continued` is false then.
+- A drop on an idle stream does not open a new session until audio arrives.
+  A stream gives up after 3 attempts or 30 s without a session.
+- `auto_reconnect=False` keeps a plain session: a drop fails the stream.
+
 How LiveKit STT behaves:
 
 - The LiveKit stream stays open across turns. Each VAD turn is its own
@@ -559,7 +582,9 @@ has prepared and registered for one piece of work. Use the first for a
 
 - `RelaySpeechClient`, `RelayTTSClient` and the registered-request methods
   never retry, follow redirects or fall back to another provider or
-  transport. The same holds for `RelayLLMClient` on the native socket. A
+  transport. The one exception is STT stream continuation (`auto_reconnect`,
+  on by default), which opens a new session for the same provider and model
+  after a drop. The same holds for `RelayLLMClient` on the native socket. A
   retry hint, a timeout or a transport error does not prove that the
   provider was not called.
 - With `RelaySpeechClient`, the LiveKit classes turn off LiveKit's automatic
