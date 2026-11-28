@@ -197,6 +197,26 @@ func TestCoveredMSBoundedBySentAudio(t *testing.T) {
 	}
 }
 
+// A window ending more than coveredSentSlack past the audio sent moves
+// nothing, so an absurd duration cannot claim later audio; normal finals
+// still extend the chain afterwards.
+func TestCoveredMSIgnoresWindowFarPastSentAudio(t *testing.T) {
+	t.Parallel()
+	s := coveredStream(16, 3)
+	got := finalsCoveredMS(t, s,
+		`{"type":"Results","start":0,"duration":1,"is_final":true,"channel":{"alternatives":[{"transcript":"one"}]}}`,
+		`{"type":"Results","start":1,"duration":1e300,"is_final":true,"channel":{"alternatives":[{"transcript":"huge"}]}}`,
+		`{"type":"Results","start":1,"duration":1,"is_final":true,"channel":{"alternatives":[{"transcript":"two"}]}}`,
+		`{"type":"Results","start":2,"duration":1,"is_final":true,"channel":{"alternatives":[{"transcript":"three"}]}}`,
+	)
+	if want := []int64{1000, 1000, 2000, 3000}; !equalInt64s(got, want) {
+		t.Fatalf("finals covered_ms = %v, want %v", got, want)
+	}
+	if s.coveredEnd != 3 {
+		t.Fatalf("coveredEnd = %v, want 3", s.coveredEnd)
+	}
+}
+
 // A final read before its audio's write is counted publishes at most the
 // audio counted so far, without breaking the chain: once the counter catches
 // up, the next final publishes the full chain end. A failed write is never

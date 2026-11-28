@@ -666,6 +666,12 @@ func (s *stream) emitResults(message inboundMessage, raw json.RawMessage) error 
 // times carry millisecond precision at best.
 const coveredJoinTolerance = 0.001
 
+// coveredSentSlack is how far, in seconds, an is_final window may end past
+// the audio counted as sent and still move the chain. The counter lags by at
+// most the write in flight, so a real final never comes close; a window
+// further ahead is not audio Deepgram heard and is ignored.
+const coveredSentSlack = 1.0
+
 // extendCovered moves covered_ms along the chain of is_final windows.
 // Deepgram: "When Deepgram reaches maximum accuracy for a segment, it sends a
 // finalized transcript with is_final: true", and "start" and "duration" give
@@ -681,7 +687,8 @@ const coveredJoinTolerance = 0.001
 // finite and not negative (a missing field would otherwise read as 0). The
 // chain follows the vendor's windows alone; covered bounds what is published
 // by the audio sent, so a final is never ignored for running ahead of the
-// sent-bytes counter.
+// sent-bytes counter. A window ending more than coveredSentSlack past the
+// audio sent cannot be real and moves nothing.
 func (s *stream) extendCovered(message inboundMessage, raw json.RawMessage) {
 	if !message.IsFinal || !s.coveredEnabled() {
 		return
@@ -701,9 +708,17 @@ func (s *stream) extendCovered(message inboundMessage, raw json.RawMessage) {
 	if !finiteNonNegative(end) {
 		return
 	}
+	if end > s.sentSeconds()+coveredSentSlack {
+		return
+	}
 	if start <= s.coveredEnd+coveredJoinTolerance && end > s.coveredEnd {
 		s.coveredEnd = end
 	}
+}
+
+// sentSeconds is the audio this connection has successfully sent.
+func (s *stream) sentSeconds() float64 {
+	return float64(s.sentBytes.Load()) / float64(s.pcmBytesPerSecond)
 }
 
 func (s *stream) coveredEnabled() bool {
@@ -730,8 +745,7 @@ func (s *stream) covered(message inboundMessage) *int64 {
 	if !message.IsFinal || !s.coveredEnabled() {
 		return nil
 	}
-	sent := float64(s.sentBytes.Load()) / float64(s.pcmBytesPerSecond)
-	covered := floorMilliseconds(math.Min(s.coveredEnd, sent))
+	covered := floorMilliseconds(math.Min(s.coveredEnd, s.sentSeconds()))
 	return &covered
 }
 
