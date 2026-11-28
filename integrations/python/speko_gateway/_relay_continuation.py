@@ -123,9 +123,13 @@ class DialUnknown(Exception):
 class DialRefused(Exception):
     """The server answered the dial with an error: no session started."""
 
-    def __init__(self, code: str, retryable: bool) -> None:
+    def __init__(
+        self, code: str, retryable: bool, error: Exception | None = None
+    ) -> None:
         super().__init__(code)
         self.code, self.retryable = code, retryable
+        # The refusal as the app sees it on a first dial (status, request_id).
+        self.error = error
 
 
 class DialCancelled(Exception):

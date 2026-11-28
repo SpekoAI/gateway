@@ -354,7 +354,7 @@ class RelaySpeechClient:
                 first, idempotency_key or str(uuid.uuid4()), lambda: False
             )
         except DialRefused as refusal:
-            raise GatewayError(
+            raise refusal.error or GatewayError(
                 "Relay speech request failed",
                 code=refusal.code,
                 source="relay",
@@ -412,7 +412,9 @@ class RelaySpeechClient:
                 error = ready.get("error")
                 error = error if isinstance(error, dict) else {}
                 raise DialRefused(
-                    str(error.get("code") or ""), error.get("retryable") is True
+                    str(error.get("code") or ""),
+                    error.get("retryable") is True,
+                    _error(ready),
                 )
             route = ready.get("route")
             if (
@@ -439,7 +441,7 @@ class RelaySpeechClient:
                         raise DialUnknown() from None
                     raise
                 raise DialRefused(
-                    error.code, getattr(error, "relay_retryable", False)
+                    error.code, getattr(error, "relay_retryable", False), error
                 ) from None
             if isinstance(
                 error,

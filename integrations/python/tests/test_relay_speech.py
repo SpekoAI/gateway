@@ -395,6 +395,46 @@ async def test_native_refusals_and_lost_terminal_usage_do_not_retry_or_leak_cont
     assert seen == [1]
 
 
+@pytest.mark.parametrize("auto_reconnect", [True, False])
+@pytest.mark.parametrize("where", ["handshake", "frame"])
+async def test_a_refused_open_keeps_status_and_request_id(where, auto_reconnect):
+    refusal = {
+        "error": {
+            "code": "insufficient_credit",
+            "message": "private",
+            "hint": "top up",
+            "retryable": False,
+            "request_id": "refused-request",
+        }
+    }
+
+    async def handle(request):
+        if where == "handshake":
+            return web.json_response(refusal, status=402)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json({"type": "error", **refusal})
+        await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        try:
+            with pytest.raises(GatewayError) as failure:
+                await client.open(config(), auto_reconnect=auto_reconnect)
+        finally:
+            await client.aclose()
+    assert failure.value.code == "insufficient_credit"
+    assert failure.value.request_id == "refused-request"
+    assert failure.value.status == (402 if where == "handshake" else None)
+    assert not failure.value.retryable
+
+
 async def test_redirect_is_refused_before_a_second_request():
     seen = []
 
