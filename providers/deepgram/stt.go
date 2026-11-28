@@ -162,6 +162,10 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		events:    make(chan runtimepkg.ProviderEvent, a.eventBuffer),
 		flux:      isFluxModel(request.Plan.Route.Model),
 		extension: extensionID,
+		mono:      request.Media.Channels == 1,
+		// Opus frames carry no fixed byte rate, so an Opus stream cannot
+		// bound covered_ms by the audio sent and never carries it.
+		pcmBytesPerSecond: pcmBytesPerSecond(*request.Media),
 		// The Listen model is what Deepgram bills under; Flux (/v2) reports
 		// no processed duration at all, so it stays unmetered here.
 		billingModel: request.Plan.Route.Model,
@@ -316,6 +320,21 @@ type stream struct {
 	flux      bool
 	extension string
 
+	// mono gates covered_ms: Deepgram finalizes each channel on its own, so
+	// one channel's final proves nothing about the others. coveredEnd is the
+	// raw end, in the vendor's seconds, of the chain of is_final windows from
+	// 0, so the value never goes backwards; only the
+	// read loop touches it. pcmBytesPerSecond is the byte rate of the PCM
+	// sent (0 when it has none, which turns covered_ms off). attemptedBytes
+	// counts audio handed to the connection, including a write in flight,
+	// and bounds which vendor windows are believable; sentBytes counts only
+	// audio whose write succeeded and bounds what covered_ms publishes.
+	mono              bool
+	coveredEnd        float64
+	pcmBytesPerSecond int64
+	attemptedBytes    atomic.Int64
+	sentBytes         atomic.Int64
+
 	// billingModel, billingLanguage and billingFeatures are the frozen
 	// identity of the request that was actually dispatched. They are read
 	// back off the built endpoint so a dimension a caller set through the
@@ -332,7 +351,19 @@ func (s *stream) WriteAudio(ctx context.Context, audio []byte) error {
 	if len(audio) == 0 {
 		return errors.New("deepgram audio is empty")
 	}
-	return s.write(ctx, websocket.MessageBinary, audio)
+	size := int64(len(audio))
+	// Attempted before the write, so a final for audio still in flight is a
+	// believable window and extends the chain; a failed write takes it back.
+	s.attemptedBytes.Add(size)
+	if err := s.write(ctx, websocket.MessageBinary, audio); err != nil {
+		s.attemptedBytes.Add(-size)
+		return err
+	}
+	// Sent only once the write succeeded. A final read before this line
+	// publishes a low covered_ms (more replay, never a skip); the next final
+	// publishes the full chain end.
+	s.sentBytes.Add(size)
+	return nil
 }
 
 func (s *stream) CommitAudio(ctx context.Context) error {
@@ -604,6 +635,9 @@ func (s *stream) emitResults(message inboundMessage, raw json.RawMessage) error 
 			return err
 		}
 	}
+	// An empty final still finalizes its window (silence), so the chain
+	// advances before the empty result is dropped.
+	s.extendCovered(message, raw)
 	transcript := ""
 	if len(message.Channel.Alternatives) > 0 {
 		transcript = message.Channel.Alternatives[0].Transcript
@@ -615,9 +649,10 @@ func (s *stream) emitResults(message inboundMessage, raw json.RawMessage) error 
 	if message.IsFinal {
 		kind = protocol.EventTranscriptFinal
 	}
+	data := transcriptData(transcript, message, s.currentRequestID(), s.covered(message))
 	if err := s.emit(runtimepkg.ProviderEvent{
 		Type:       kind,
-		Data:       transcriptData(transcript, message, s.currentRequestID()),
+		Data:       data,
 		Extensions: extension(raw),
 	}); err != nil {
 		return err
@@ -630,6 +665,98 @@ func (s *stream) emitResults(message inboundMessage, raw json.RawMessage) error 
 		})
 	}
 	return nil
+}
+
+// coveredJoinTolerance is how far, in seconds, an is_final window may start
+// past the chain's raw end and still join it. It absorbs float error in the
+// vendor's start + duration arithmetic, not a gap in the audio: Deepgram's
+// times carry millisecond precision at best.
+const coveredJoinTolerance = 0.001
+
+// coveredSentSlack is how far, in seconds, an is_final window may end past
+// the audio handed to the connection and still move the chain. A real final
+// never ends past that audio; a window further ahead is not audio Deepgram
+// heard and is ignored.
+const coveredSentSlack = 1.0
+
+// extendCovered moves covered_ms along the chain of is_final windows.
+// Deepgram: "When Deepgram reaches maximum accuracy for a segment, it sends a
+// finalized transcript with is_final: true", and "start" and "duration" give
+// that segment's window in seconds from the start of the stream's audio
+// (https://developers.deepgram.com/docs/interim-results). A finalized window
+// is never revised, so audio inside a chain of finalized windows that starts
+// at 0 and has no holes is reflected in finals already sent. The docs show the
+// windows tiling the audio but do not promise it, so a window that starts
+// after a hole leaves covered_ms where it is: the hole is not proven. Interim
+// results never move it, the end is rounded down, and it never goes backwards.
+//
+// A final moves the chain only when it carries both "start" and "duration",
+// finite and not negative (a missing field would otherwise read as 0). The
+// chain follows the vendor's windows alone; covered bounds what is published
+// by the audio sent. A window ending more than coveredSentSlack past the
+// audio attempted (sent or in flight) cannot be real and moves nothing; a
+// final for audio still being written is accepted.
+func (s *stream) extendCovered(message inboundMessage, raw json.RawMessage) {
+	if !message.IsFinal || !s.coveredEnabled() {
+		return
+	}
+	var window struct {
+		Start    *float64 `json:"start"`
+		Duration *float64 `json:"duration"`
+	}
+	if err := json.Unmarshal(raw, &window); err != nil || window.Start == nil || window.Duration == nil {
+		return
+	}
+	start, duration := *window.Start, *window.Duration
+	if !finiteNonNegative(start) || !finiteNonNegative(duration) {
+		return
+	}
+	end := start + duration
+	if !finiteNonNegative(end) {
+		return
+	}
+	attempted := float64(s.attemptedBytes.Load()) / float64(s.pcmBytesPerSecond)
+	if end > attempted+coveredSentSlack {
+		return
+	}
+	if start <= s.coveredEnd+coveredJoinTolerance && end > s.coveredEnd {
+		s.coveredEnd = end
+	}
+}
+
+// sentMilliseconds is the audio this connection has successfully sent, in
+// whole milliseconds rounded down. Integer math, so a rate like 48001 Hz
+// cannot round 0.99998 ms up to 1.
+func (s *stream) sentMilliseconds() int64 {
+	return s.sentBytes.Load() * 1_000 / s.pcmBytesPerSecond
+}
+
+func (s *stream) coveredEnabled() bool {
+	return s.mono && s.pcmBytesPerSecond > 0
+}
+
+func finiteNonNegative(value float64) bool {
+	return value >= 0 && !math.IsInf(value, 1)
+}
+
+// pcmBytesPerSecond is the byte rate of 16-bit PCM in media, or 0 when the
+// encoding has no fixed byte rate.
+func pcmBytesPerSecond(media protocol.MediaFormat) int64 {
+	if media.Encoding != "pcm_s16le" || media.SampleRateHz <= 0 || media.Channels <= 0 {
+		return 0
+	}
+	return int64(media.SampleRateHz) * 2 * int64(media.Channels)
+}
+
+// covered returns the covered_ms to put on a Listen result, or nil: the
+// chain's end, never past the audio this connection has successfully sent.
+// Both only grow, so the published value never goes backwards.
+func (s *stream) covered(message inboundMessage) *int64 {
+	if !message.IsFinal || !s.coveredEnabled() {
+		return nil
+	}
+	covered := min(floorMilliseconds(s.coveredEnd), s.sentMilliseconds())
+	return &covered
 }
 
 func (s *stream) emit(event runtimepkg.ProviderEvent) error {
@@ -709,15 +836,19 @@ func speechFinalData(end float64) json.RawMessage {
 	return marshalData(map[string]any{"audio_end_ms": milliseconds(end), "reason": "speech_final"})
 }
 
-func transcriptData(text string, message inboundMessage, requestID string) json.RawMessage {
-	return marshalData(map[string]any{
+func transcriptData(text string, message inboundMessage, requestID string, coveredMS *int64) json.RawMessage {
+	data := map[string]any{
 		"text":                text,
 		"is_final":            message.IsFinal,
 		"speech_final":        message.SpeechFinal,
 		"audio_start_ms":      milliseconds(message.Start),
 		"audio_end_ms":        milliseconds(message.Start + message.Duration),
 		"provider_request_id": requestID,
-	})
+	}
+	if coveredMS != nil {
+		data["covered_ms"] = *coveredMS
+	}
+	return marshalData(data)
 }
 
 func fluxTranscriptData(message inboundMessage, final bool, requestID string) json.RawMessage {
@@ -747,6 +878,21 @@ func marshalData(value any) json.RawMessage {
 
 func milliseconds(seconds float64) int64 {
 	return int64(math.Round(seconds * 1_000))
+}
+
+// floorMilliseconds rounds a boundary down to whole milliseconds, so it never
+// claims audio past what the vendor finalized. It first rounds to whole
+// microseconds, the vendor's decimal value, which undoes float error
+// (2.3 s * 1000 is 2299.9999999999995) and cannot exceed that value by more
+// than half a microsecond; Deepgram's times have no digits that fine.
+// extendCovered bounds the value by the audio sent, so the conversion fits;
+// a value it would overflow, or a NaN, reads as 0 rather than wrapping.
+func floorMilliseconds(seconds float64) int64 {
+	microseconds := math.Round(seconds * 1_000_000)
+	if !(microseconds > 0) || microseconds >= math.MaxInt64 {
+		return 0
+	}
+	return int64(microseconds) / 1_000
 }
 
 func deepgramErrorMessage(description string) string {
