@@ -316,6 +316,34 @@ func TestBytesTTSErrorsAndRedirectsAreBoundedAndContentFree(t *testing.T) {
 	}
 }
 
+// A refusal of the request itself must not reach the client as a retryable
+// provider outage.
+func TestBytesTTSClassifiesVendorStatus(t *testing.T) {
+	t.Parallel()
+	for status, want := range map[int]string{
+		400: "invalid_request", 404: "invalid_request", 422: "invalid_request",
+		413: "input_too_large", 401: "authentication_failed", 403: "authentication_failed",
+		429: "provider_rate_limited", 500: "provider_unavailable", 503: "provider_unavailable",
+	} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
+			stream := openBytes(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"error_code":"voice_not_found"}`)
+			}, BytesTTSConfig{}, bytesRequest())
+			_ = stream.AppendText(context.Background(), "hello")
+			if err := stream.CommitText(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			_, terminal := bytesDrain(t, stream)
+			var failure *runtimepkg.ProviderError
+			if !errors.As(terminal.Err, &failure) || failure.Code != want || failure.Retryable != (status == 429 || status >= 500) {
+				t.Fatalf("status %d: %+v, want %s", status, terminal.Err, want)
+			}
+		})
+	}
+}
+
 func TestBytesTTSAbortOwnsHeaderRequestAndCloseCannotRaceAReaderAdd(t *testing.T) {
 	t.Parallel()
 	entered := make(chan struct{})
