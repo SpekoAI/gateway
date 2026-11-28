@@ -456,14 +456,14 @@ func TestAdapterMapsUnsupportedLanguageToInvalidRequest(t *testing.T) {
 		},
 		"other bad request": {
 			frame:   map[string]any{"type": "error", "status_code": 400, "done": true, "message": "voice not found"},
-			code:    "provider_unavailable",
+			code:    "invalid_request",
 			message: "Cartesia reported a streaming error: voice not found",
 		},
 		// Cartesia-Version 2026-03-01 and later name a machine-readable
 		// error_code, which the failure logs read from the kept frame.
 		"bad request with an error code": {
 			frame:        map[string]any{"type": "error", "status_code": 400, "done": true, "error_code": "voice_not_found", "title": "Voice not found", "message": "voice not found"},
-			code:         "provider_unavailable",
+			code:         "invalid_request",
 			message:      "Cartesia reported a streaming error: voice not found",
 			providerCode: "voice_not_found",
 		},

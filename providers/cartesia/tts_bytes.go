@@ -226,11 +226,13 @@ func (s *bytesTTSStream) AppendText(_ context.Context, text string) error {
 	return nil
 }
 
-// bytesStatusCode classifies a non-200 answer. A 400, 404 or 422 is Cartesia
-// refusing the request itself (unknown voice, bad transcript, unsupported
-// language): the caller's to fix, so it is invalid_request, never the
-// provider_unavailable that tells a client to retry or switch provider.
-func bytesStatusCode(status int) string {
+// vendorStatusCode classifies a Cartesia status: a non-200 bytes answer, a
+// refused WebSocket handshake, or the status_code of a WebSocket error frame
+// (documented as "An HTTP response status code"). A 400, 404 or 422 is Cartesia
+// refusing the request itself (unknown voice or model, bad transcript,
+// unsupported language): the caller's to fix, so it is invalid_request, never
+// the provider_unavailable that tells a client to retry or switch provider.
+func vendorStatusCode(status int) string {
 	switch status {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return "authentication_failed"
@@ -446,7 +448,7 @@ func (s *bytesTTSStream) perform(op *bytesTTSOperation, payload []byte) {
 		errorTimer := time.AfterFunc(s.headerTimeout, op.cancel)
 		body, _ := io.ReadAll(io.LimitReader(response.Body, s.maxErrorBytes))
 		errorTimer.Stop()
-		failure := &runtimepkg.ProviderError{Code: bytesStatusCode(response.StatusCode), Message: "Cartesia bytes TTS rejected the synthesis request", ProviderStatus: response.StatusCode, Retryable: response.StatusCode == 429 || response.StatusCode >= 500}
+		failure := &runtimepkg.ProviderError{Code: vendorStatusCode(response.StatusCode), Message: "Cartesia bytes TTS rejected the synthesis request", ProviderStatus: response.StatusCode, Retryable: response.StatusCode == 429 || response.StatusCode >= 500}
 		// A JSON body ({"error_code":"voice_not_found","title":...}) is kept
 		// for SafeProviderCode; a truncated or plain-text one is not.
 		if raw := bytes.TrimSpace(body); json.Valid(raw) {
