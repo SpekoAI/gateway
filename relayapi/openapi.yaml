@@ -1,5 +1,5 @@
-# json-mirror: openapi.json sha256:35f8c620d0e1b2e8d8e2052dce986c5e610ca47a00f58bfe9266021133b1e234
-# yaml-body: sha256:00253fae247880009449efac5f61bca5dc388754fe802667fcd07f87a5d1e6a4
+# json-mirror: openapi.json sha256:e7246a6a6edcca19e6739e7ed8809ef6d0034ab17ea0ddb9cca32c153ed8925a
+# yaml-body: sha256:779473f27cab839a0583545f580fc24722dab17985b2c3c21870e40279b14185
 #
 # This YAML document is the hand-authored, human-readable source of the HTTP
 # contract. openapi.json is its checked-in JSON mirror: the same document,
@@ -658,7 +658,8 @@ components:
         these codes and never forwards a raw provider response body. When an
         error envelope travels as an HTTP response, each code maps to one
         canonical status: 400 capability_unsupported and invalid_request;
-        401 authentication_failed; 402 insufficient_credit;
+        401 authentication_failed; 402 insufficient_credit and
+        spending_cap_reached;
         404 route_not_found; 405 method_not_allowed;
         409 idempotency_conflict,
         request_in_progress, and request_already_started; 413
@@ -687,6 +688,7 @@ components:
         - payload_too_large
         - unsupported_media
         - request_timeout
+        - spending_cap_reached
     ErrorBody:
       type: object
       description: >-
@@ -941,12 +943,12 @@ components:
             is refused with capability_unsupported.
         protocol:
           type: string
-          enum: [openai.realtime.v1, xai.realtime.v1, openai.live.v1, google.live.v1, openai.realtime.translation.v1, alibaba.livetranslate.v1]
+          enum: [openai.realtime.v1, xai.realtime.v1, openai.live.v1, google.live.v1, openai.realtime.translation.v1, alibaba.livetranslate.v1, inworld.realtime.v1]
           description: >-
             The native event protocol the S2S route speaks; omitted for every
             other kind. It also tells a client how to frame its messages: the
-            OpenAI, xAI, GPT-Live, OpenAI translation and Alibaba LiveTranslate
-            protocols tag every message by "type"; google.live.v1 uses its
+            OpenAI, xAI, Inworld, GPT-Live, OpenAI translation and Alibaba
+            LiveTranslate protocols tag every message by "type"; google.live.v1 uses its
             single top-level key.
         benchmark:
           $ref: "#/components/schemas/ModelBenchmark"

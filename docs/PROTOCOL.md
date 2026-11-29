@@ -571,13 +571,17 @@ connectors.
 - Speech-to-speech relay plans (`kind: "s2s"`) also assert the native
   `protocol` (`protocol.SpeechProtocol`): `openai.realtime.v1`,
   `openai.live.v1`, `google.live.v1`, `xai.realtime.v1`,
-  `openai.realtime.translation.v1` or `alibaba.livetranslate.v1`. The
+  `openai.realtime.translation.v1`, `alibaba.livetranslate.v1` or
+  `inworld.realtime.v1`. The
   connector checks it against its embedded catalog before it reads a
   credential and dispatches the matching adapter.
 - Live plans may carry the `backend_input`, `backend_output` and
   `backend_tools` budget groups beside the renewable `s2s_duration` lease.
   They reserve a delegated Responses backend's tokens and billable tool
   calls separately from voice time.
+- `inworld.realtime.v1` plans are metered per response instead of by the
+  clock. They carry `s2s_llm_input`, `s2s_llm_output`, `s2s_tts_characters`
+  and `s2s_stt_duration` together, with no `s2s_duration` or backend groups.
 
 The Router's customer-facing wire contract (HTTP, SSE and WebSocket shapes
 for `router.speko.dev`) is the separate [`relayapi`](../relayapi/doc.go)

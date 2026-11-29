@@ -15,7 +15,7 @@ import (
 //
 //	400  capability_unsupported, invalid_request
 //	401  authentication_failed
-//	402  insufficient_credit
+//	402  insufficient_credit, spending_cap_reached
 //	404  route_not_found
 //	405  method_not_allowed
 //	409  idempotency_conflict, request_in_progress, request_already_started
@@ -58,6 +58,10 @@ const (
 	ErrorCodePayloadTooLarge       ErrorCode = "payload_too_large"
 	ErrorCodeUnsupportedMedia      ErrorCode = "unsupported_media"
 	ErrorCodeRequestTimeout        ErrorCode = "request_timeout"
+	// ErrorCodeSpendingCapReached reports that the organization's spending
+	// cap refuses the request even though it may have credit: adding credit
+	// does not help, raising the cap or waiting for it to reset does.
+	ErrorCodeSpendingCapReached ErrorCode = "spending_cap_reached"
 )
 
 // ErrorCodes returns the closed code set in a stable order. It exists so
@@ -83,6 +87,7 @@ func ErrorCodes() []ErrorCode {
 		ErrorCodePayloadTooLarge,
 		ErrorCodeUnsupportedMedia,
 		ErrorCodeRequestTimeout,
+		ErrorCodeSpendingCapReached,
 	}
 }
 
@@ -135,6 +140,8 @@ func DefaultErrorHint(code ErrorCode) string {
 		return "Convert the audio to a format advertised by GET /v1/models and try again."
 	case ErrorCodeRequestTimeout:
 		return "The provider made no progress for 30 seconds; retry or use auto routing."
+	case ErrorCodeSpendingCapReached:
+		return "Raise the organization's spending cap or wait for it to reset, then retry."
 	default:
 		return "Retry once; if it continues, contact support with the request_id."
 	}

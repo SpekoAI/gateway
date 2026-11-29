@@ -169,7 +169,7 @@
       }
     },
     "/v1/realtime": {
-      "description": "OpenAI or xAI Realtime speech-to-speech, spoken natively. The model is selected exactly with the `model` query parameter (for example, /v1/realtime?model=gpt-realtime-2.1 or a versioned grok-voice model), and its catalog row selects openai.realtime.v1 or xai.realtime.v1. The idempotency content hash is the SHA-256 of that model value. Once the session is admitted the Router relays that vendor's protocol: the client sends Realtime-shaped client events (session.update, input_audio_buffer.append with base64 PCM, input_audio_buffer.commit, conversation.item.create, response.create, response.cancel, ...) and receives every Realtime server event (session.created, session.updated, input_audio_buffer.speech_started, response.output_audio.delta, response.done, ...) verbatim. The Router pins the admitted model and mono PCM16 at 24 kHz: a session.update that names another model or audio format is refused with invalid_request, and GPT-Live-only commands are refused the same way. Audio is base64-encoded inside JSON text frames; binary frames are not accepted. The Router's own terminal error frame (lease_expired, budget_exhausted, provider_unavailable) uses the shared ErrorEvent shape; vendor `error` events pass through unchanged. xAI session.update keeps voice and turn_detection at the top level of session, as required by xAI's native protocol.",
+      "description": "OpenAI, xAI or Inworld Realtime speech-to-speech, spoken natively. The model is selected exactly with the `model` query parameter (for example, /v1/realtime?model=gpt-realtime-2.1 or a versioned grok-voice model), and its catalog row selects openai.realtime.v1, xai.realtime.v1 or inworld.realtime.v1. The idempotency content hash is the SHA-256 of that model value. Once the session is admitted the Router relays that vendor's protocol: the client sends Realtime-shaped client events (session.update, input_audio_buffer.append with base64 PCM, input_audio_buffer.commit, conversation.item.create, response.create, response.cancel, ...) and receives every Realtime server event (session.created, session.updated, input_audio_buffer.speech_started, response.output_audio.delta, response.done, ...) verbatim. The Router pins the admitted model and mono PCM16 at 24 kHz: a session.update that names another model or audio format is refused with invalid_request, and GPT-Live-only commands are refused the same way. Audio is base64-encoded inside JSON text frames; binary frames are not accepted. The Router's own terminal error frame (lease_expired, budget_exhausted, provider_unavailable) uses the shared ErrorEvent shape; vendor `error` events pass through unchanged. xAI session.update keeps voice and turn_detection at the top level of session, as required by xAI's native protocol. Inworld also accepts its response.speak command.",
       "parameters": {
         "model": {
           "description": "Exact Realtime model id from GET /v1/models rows whose endpoint is /v1/realtime.",
@@ -945,7 +945,7 @@
       },
       "ErrorCode": {
         "type": "string",
-        "description": "Stable, machine-readable failure class. The set is closed: the Router normalizes every failure — including provider failures — to one of these codes and never forwards a raw provider response body. On an established WebSocket session the code arrives in a terminal error frame and no HTTP status applies; when the same code is returned over HTTP — including a rejected upgrade — it maps to one canonical status: 400 capability_unsupported and invalid_request; 401 authentication_failed; 402 insufficient_credit; 404 route_not_found; 405 method_not_allowed; 409 idempotency_conflict, request_in_progress, and request_already_started; 413 payload_too_large; 415 unsupported_media; 429 rate_limited and concurrency_exhausted; 500 relay_error; 502 provider_error; 503 provider_unavailable; 504 request_timeout.",
+        "description": "Stable, machine-readable failure class. The set is closed: the Router normalizes every failure — including provider failures — to one of these codes and never forwards a raw provider response body. On an established WebSocket session the code arrives in a terminal error frame and no HTTP status applies; when the same code is returned over HTTP — including a rejected upgrade — it maps to one canonical status: 400 capability_unsupported and invalid_request; 401 authentication_failed; 402 insufficient_credit and spending_cap_reached; 404 route_not_found; 405 method_not_allowed; 409 idempotency_conflict, request_in_progress, and request_already_started; 413 payload_too_large; 415 unsupported_media; 429 rate_limited and concurrency_exhausted; 500 relay_error; 502 provider_error; 503 provider_unavailable; 504 request_timeout.",
         "enum": [
           "authentication_failed",
           "insufficient_credit",
@@ -965,7 +965,8 @@
           "lease_expired",
           "payload_too_large",
           "unsupported_media",
-          "request_timeout"
+          "request_timeout",
+          "spending_cap_reached"
         ]
       },
       "ErrorBody": {

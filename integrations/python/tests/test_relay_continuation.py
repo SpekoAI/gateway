@@ -372,7 +372,7 @@ async def test_concurrency_exhausted_waits_inside_the_outage_budget():
     assert "concurrency_exhausted" in str(failure.value)
 
 
-@pytest.mark.parametrize("code", ["invalid_request", "authentication_failed", "insufficient_credit", "budget_exhausted"])
+@pytest.mark.parametrize("code", ["invalid_request", "authentication_failed", "insufficient_credit", "spending_cap_reached", "budget_exhausted"])
 async def test_never_reconnects_on_a_final_refusal(code):
     fake = FakeRelay(
         drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 15 * BLOCK,

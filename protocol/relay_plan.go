@@ -82,7 +82,18 @@ const (
 	// RelayBudgetGroupBackendTools authorizes billable hosted tool calls of a
 	// GPT-Live Responses backend, in tool_calls.
 	RelayBudgetGroupBackendTools RelayBudgetGroup = "backend_tools"
+	// The s2s component groups meter a speech-to-speech session from the
+	// vendor's per-response usage (Inworld Realtime's response.done) instead
+	// of the wall clock: LLM input and output tokens, TTS characters and STT
+	// seconds, each its own ceiling. A component-metered plan carries all
+	// four and no s2s_duration.
+	RelayBudgetGroupS2SLLMInput      RelayBudgetGroup = "s2s_llm_input"
+	RelayBudgetGroupS2SLLMOutput     RelayBudgetGroup = "s2s_llm_output"
+	RelayBudgetGroupS2STTSCharacters RelayBudgetGroup = "s2s_tts_characters"
+	RelayBudgetGroupS2SSTTDuration   RelayBudgetGroup = "s2s_stt_duration"
 )
+
+var s2sComponentGroups = []RelayBudgetGroup{RelayBudgetGroupS2SLLMInput, RelayBudgetGroupS2SLLMOutput, RelayBudgetGroupS2STTSCharacters, RelayBudgetGroupS2SSTTDuration}
 
 // RelayBudget is one signed spend ceiling. The ceiling is the connector's
 // defense-in-depth guard and the ledger's settlement cap. Streaming sessions
@@ -405,8 +416,23 @@ func validateRelayBudgets(kind SessionKind, budgets []RelayBudget) error {
 		return fmt.Errorf("evaluation plans require the evaluation_input group")
 	}
 	if kind == SessionKindS2S {
+		components := 0
+		for _, group := range s2sComponentGroups {
+			if seen[group] {
+				components++
+			}
+		}
+		if components > 0 {
+			if components != len(s2sComponentGroups) {
+				return fmt.Errorf("s2s plans carry s2s_llm_input, s2s_llm_output, s2s_tts_characters and s2s_stt_duration together or not at all")
+			}
+			if len(budgets) != components {
+				return fmt.Errorf("component-metered s2s plans carry only the s2s component groups")
+			}
+			return nil
+		}
 		if !seen[RelayBudgetGroupS2SDuration] {
-			return fmt.Errorf("s2s plans require the s2s_duration group")
+			return fmt.Errorf("s2s plans require the s2s_duration group or the s2s component groups")
 		}
 		if seen[RelayBudgetGroupBackendInput] != seen[RelayBudgetGroupBackendOutput] {
 			return fmt.Errorf("s2s plans carry backend_input and backend_output together or not at all")
@@ -439,7 +465,8 @@ func validRelayBudgetGroup(v RelayBudgetGroup) bool {
 	switch v {
 	case RelayBudgetGroupSTTDuration, RelayBudgetGroupTTSCharacters, RelayBudgetGroupLLMInput, RelayBudgetGroupLLMOutput,
 		RelayBudgetGroupS2SDuration, RelayBudgetGroupBackendInput, RelayBudgetGroupBackendOutput, RelayBudgetGroupBackendTools,
-		RelayBudgetGroupEvaluationInput:
+		RelayBudgetGroupEvaluationInput, RelayBudgetGroupS2SLLMInput, RelayBudgetGroupS2SLLMOutput, RelayBudgetGroupS2STTSCharacters,
+		RelayBudgetGroupS2SSTTDuration:
 		return true
 	}
 	return false
@@ -455,7 +482,9 @@ func relayBudgetGroupLegalForKind(kind SessionKind, group RelayBudgetGroup) bool
 		return group == RelayBudgetGroupLLMInput || group == RelayBudgetGroupLLMOutput
 	case SessionKindS2S:
 		return group == RelayBudgetGroupS2SDuration || group == RelayBudgetGroupBackendInput ||
-			group == RelayBudgetGroupBackendOutput || group == RelayBudgetGroupBackendTools
+			group == RelayBudgetGroupBackendOutput || group == RelayBudgetGroupBackendTools ||
+			group == RelayBudgetGroupS2SLLMInput || group == RelayBudgetGroupS2SLLMOutput ||
+			group == RelayBudgetGroupS2STTSCharacters || group == RelayBudgetGroupS2SSTTDuration
 	case SessionKindEvaluation:
 		return group == RelayBudgetGroupEvaluationInput
 	}

@@ -107,6 +107,7 @@ _NEVER_RETRY = frozenset(
         "invalid_request",
         "authentication_failed",
         "insufficient_credit",
+        "spending_cap_reached",
         "budget_exhausted",
     }
 )

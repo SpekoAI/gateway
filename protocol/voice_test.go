@@ -21,6 +21,7 @@ func TestSpeechProtocolsAndPublicRoutes(t *testing.T) {
 		{protocol.SpeechProtocolXAIRealtimeV1, "/v1/realtime"},
 		{protocol.SpeechProtocolOpenAIRealtimeTranslationV1, "/v1/realtime/translations"},
 		{protocol.SpeechProtocolAlibabaLiveTranslateV1, "/v1/realtime/translations/qwen"},
+		{protocol.SpeechProtocolInworldRealtimeV1, "/v1/realtime"},
 	} {
 		if !protocol.ValidSpeechProtocol(tc.protocol) {
 			t.Fatalf("%s must be valid", tc.protocol)
@@ -55,6 +56,22 @@ func TestSpeechProtocolsAndPublicRoutes(t *testing.T) {
 	}
 	if types := protocol.ProviderControlTypes(translate); len(types) != 3 || types[0] != "input_audio_buffer.clear" {
 		t.Fatalf("livetranslate control types = %v", types)
+	}
+
+	// Inworld forwards every Realtime control plus response.speak, and
+	// response.speak stays Inworld-only.
+	inworld := protocol.SpeechProtocolInworldRealtimeV1
+	realtime := protocol.ProviderControlTypes(protocol.SpeechProtocolOpenAIRealtimeV1)
+	if got := protocol.ProviderControlTypes(inworld); len(got) != len(realtime)+1 {
+		t.Fatalf("inworld control types = %v, want realtime %v plus response.speak", got, realtime)
+	}
+	for _, name := range append(realtime, "response.speak") {
+		if !protocol.ProviderControlAllowed(inworld, name) {
+			t.Fatalf("inworld must allow %s", name)
+		}
+	}
+	if protocol.ProviderControlAllowed(protocol.SpeechProtocolOpenAIRealtimeV1, "response.speak") {
+		t.Fatal("openai realtime must refuse response.speak")
 	}
 }
 
@@ -264,6 +281,30 @@ func TestRelayPlanProtocolRules(t *testing.T) {
 	plan.Budgets = plan.Budgets[1:]
 	if err := plan.Validate(now); err == nil || !strings.Contains(err.Error(), "s2s_duration") {
 		t.Fatalf("s2s plan without s2s_duration accepted: %v", err)
+	}
+
+	// Inworld is metered per response.done: the four component groups
+	// stand in for s2s_duration, all together and alone.
+	plan.Protocol = protocol.SpeechProtocolInworldRealtimeV1
+	components := []protocol.RelayBudget{
+		{Group: protocol.RelayBudgetGroupS2SLLMInput, CeilingUnits: 128_000},
+		{Group: protocol.RelayBudgetGroupS2SLLMOutput, CeilingUnits: 4096},
+		{Group: protocol.RelayBudgetGroupS2STTSCharacters, CeilingUnits: 16_384},
+		{Group: protocol.RelayBudgetGroupS2SSTTDuration, CeilingUnits: 60},
+	}
+	plan.Budgets = components
+	if err := plan.Validate(now); err != nil {
+		t.Fatalf("component-metered plan rejected: %v", err)
+	}
+	plan.Budgets = components[:3]
+	if err := plan.Validate(now); err == nil || !strings.Contains(err.Error(), "together") {
+		t.Fatalf("partial component set accepted: %v", err)
+	}
+	for _, extra := range []protocol.RelayBudgetGroup{protocol.RelayBudgetGroupS2SDuration, protocol.RelayBudgetGroupBackendInput} {
+		plan.Budgets = append(append([]protocol.RelayBudget(nil), components...), protocol.RelayBudget{Group: extra, CeilingUnits: 1})
+		if err := plan.Validate(now); err == nil || !strings.Contains(err.Error(), "only the s2s component groups") {
+			t.Fatalf("component plan with %s accepted: %v", extra, err)
+		}
 	}
 
 	var sttPlan protocol.RelayPlan
