@@ -119,6 +119,11 @@ _PUNCTUATION = "\"'.,;:!?()[]{}«»“”‘’…-"
 class DialUnknown(Exception):
     """The dial ended before the server answered: it may have started a session."""
 
+    def __init__(self, error: Exception | None = None) -> None:
+        super().__init__()
+        # What a first dial raises to the app (a proxy's status and code).
+        self.error = error
+
 
 class DialRefused(Exception):
     """The server answered the dial with an error: no session started."""
@@ -508,6 +513,24 @@ class ContinuingSpeechSession:
                 "Relay speech input fell too far behind", retryable=False
             )
 
+    def _fail_oversize(self, entry: _Audio) -> bool:
+        """When the write of a chunk did not finish and the chunk is too large
+        to hold for a replay, fail the stream, as a failed write does on a
+        plain session: dropping it would leave a hole in the timeline."""
+        if (
+            self._delivered >= entry.end
+            or self._appended - self._delivered <= self._backlog_limit()
+        ):
+            return False
+        if entry in self._log:
+            self._log.remove(entry)
+        self._appended = entry.start
+        self._fatal = GatewayError(
+            "Relay speech input fell too far behind", retryable=False
+        )
+        self._input.set()
+        return True
+
     async def send_audio(self, data: bytes | bytearray | memoryview) -> None:
         chunk = bytes(data)
         async with self._lock:
@@ -525,21 +548,14 @@ class ContinuingSpeechSession:
             if self._draining:
                 self._queue.extend(self._pieces(entry))
             elif self._live and not self._recovering:
-                await self._deliver(entry)
-                if (
-                    self._delivered < entry.end
-                    and self._appended - self._delivered > self._backlog_limit()
-                ):
-                    # The write failed and the chunk is too large to hold for
-                    # a replay. As on a plain session, the failed write fails
-                    # the stream: dropping it would leave a hole in the
-                    # timeline.
-                    self._log.remove(entry)
-                    self._appended = entry.start
-                    self._fatal = GatewayError(
-                        "Relay speech input fell too far behind", retryable=False
-                    )
-                    self._input.set()
+                try:
+                    await self._deliver(entry)
+                except BaseException:
+                    # Cancelled mid-write: the same rule, then the cancel.
+                    self._fail_oversize(entry)
+                    raise
+                if self._fail_oversize(entry):
+                    assert self._fatal is not None
                     raise self._fatal
             self._enforce_cap()
 

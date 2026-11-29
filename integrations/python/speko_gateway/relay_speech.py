@@ -52,15 +52,10 @@ _EVENT_NAMES = {
 def _names_continuation(message: str) -> bool:
     """True when the message names the top-level continuation field, not a
     dotted path that ends in it."""
-    return re.search(r"(?<![\w.])\"?continuation\"?(?![\w.])", message) is not None
-
-
-def _has_key(value: Any, key: str) -> bool:
-    if isinstance(value, dict):
-        return key in value or any(_has_key(item, key) for item in value.values())
-    if isinstance(value, list):
-        return any(_has_key(item, key) for item in value)
-    return False
+    return (
+        re.search(r"(?<![\w./-])\"?continuation\"?(?![\w./-])", message)
+        is not None
+    )
 
 
 def _error(payload: dict[str, Any], *, status: int | None = None) -> GatewayError:
@@ -387,8 +382,8 @@ class RelaySpeechClient:
                 source="relay",
                 retryable=False,
             ) from None
-        except DialUnknown:
-            raise GatewayError(
+        except DialUnknown as unknown:
+            raise unknown.error or GatewayError(
                 "Relay speech connection failed", retryable=False
             ) from None
         return ContinuingSpeechSession(
@@ -447,9 +442,10 @@ class RelaySpeechClient:
                     rejects_continuation=code == "invalid_request"
                     and isinstance(message, str)
                     and _names_continuation(message)
-                    # A "continuation" key of the app's own options makes the
-                    # message ambiguous: no fallback then.
-                    and not _has_key(json.loads(text).get("options"), "continuation"),
+                    # Options of the app's own that mention continuation make
+                    # the message ambiguous: no fallback then.
+                    and "continuation"
+                    not in json.dumps(json.loads(text).get("options")).lower(),
                 )
             route = ready.get("route")
             if (
@@ -473,7 +469,7 @@ class RelaySpeechClient:
                     # No relay envelope: a proxy answered. A 5xx proves nothing
                     # about the request behind it.
                     if error.status >= 500:
-                        raise DialUnknown() from None
+                        raise DialUnknown(error) from None
                     raise
                 raise DialRefused(
                     error.code, getattr(error, "relay_retryable", False), error
