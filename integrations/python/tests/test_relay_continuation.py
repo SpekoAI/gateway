@@ -600,6 +600,35 @@ async def test_a_large_chunk_goes_out_on_a_healthy_socket():
             await client.aclose()
 
 
+async def test_a_failed_write_of_a_large_chunk_fails_the_stream():
+    # A chunk past the backlog limit cannot wait for a replay. When its write
+    # fails, send_audio fails, as on a plain session, and so does the stream.
+    chunk = block(0) * 460
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+
+            async def broken(_data):
+                raise ConnectionResetError("socket gone")
+
+            session._ws.send_bytes = broken
+            with pytest.raises(GatewayError, match="too far behind"):
+                await session.send_audio(chunk)
+            assert session._appended == 0
+            with pytest.raises(GatewayError, match="too far behind"):
+                await session.send_audio(block(1))
+            await session._ws.close()
+            with pytest.raises(GatewayError, match="too far behind"):
+                async for _ in session.events():
+                    pass
+        finally:
+            await client.aclose()
+    assert len(fake.dials) == 1
+
+
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3

@@ -227,7 +227,8 @@ class RelaySpeechClient:
         plain session either way. ``auto_reconnect=False`` opens a plain
         session that fails on a drop. The setting changes the configure
         bytes, so an ``idempotency_key`` replayed with a different setting
-        (or from an older client) gets ``idempotency_conflict``.
+        (or first used by an older client) gets ``idempotency_conflict``:
+        retry with the original key and the original setting.
         """
         if config.kind not in _EVENTS:
             raise ValueError("RelaySpeechClient supports only STT and TTS")
@@ -349,8 +350,9 @@ class RelaySpeechClient:
         media: dict[str, Any],
         idempotency_key: str | None,
     ) -> ContinuingSpeechSession | None:
-        """None when the server refused the first configure as invalid, as a
-        server that does not know the continuation field does."""
+        """None when the relay refused the first configure for its
+        continuation field, as one with a strict schema that does not know the
+        field does. Any other refusal raises the relay's own error."""
 
         async def dial(
             text: str, key: str, cancelled: Callable[[], bool]
@@ -363,7 +365,7 @@ class RelaySpeechClient:
                 first, idempotency_key or str(uuid.uuid4()), lambda: False
             )
         except DialRefused as refusal:
-            if refusal.code == "invalid_request":
+            if refusal.rejects_continuation:
                 return None
             raise refusal.error or GatewayError(
                 "Relay speech request failed",
@@ -422,10 +424,15 @@ class RelaySpeechClient:
             if ready["type"] == "error":
                 error = ready.get("error")
                 error = error if isinstance(error, dict) else {}
+                code = str(error.get("code") or "")
+                message = error.get("message")
                 raise DialRefused(
-                    str(error.get("code") or ""),
+                    code,
                     error.get("retryable") is True,
                     _error(ready),
+                    rejects_continuation=code == "invalid_request"
+                    and isinstance(message, str)
+                    and "continuation" in message.lower(),
                 )
             route = ready.get("route")
             if (

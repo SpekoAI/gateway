@@ -124,12 +124,20 @@ class DialRefused(Exception):
     """The server answered the dial with an error: no session started."""
 
     def __init__(
-        self, code: str, retryable: bool, error: Exception | None = None
+        self,
+        code: str,
+        retryable: bool,
+        error: Exception | None = None,
+        *,
+        rejects_continuation: bool = False,
     ) -> None:
         super().__init__(code)
         self.code, self.retryable = code, retryable
         # The refusal as the app sees it on a first dial (status, request_id).
         self.error = error
+        # An error frame answering the configure that names the continuation
+        # field: a relay whose strict schema does not know it.
+        self.rejects_continuation = rejects_continuation
 
 
 class DialCancelled(Exception):
@@ -337,6 +345,8 @@ class ContinuingSpeechSession:
         self._replay_end = 0
         self._recovering = False
         self._pinned = False
+        # Set when input was lost for good: the stream fails with it.
+        self._fatal: GatewayError | None = None
         self._queue: deque[_Audio | _Commit] = deque()
         self._draining = False
         self._drainer: asyncio.Task[None] | None = None
@@ -431,6 +441,8 @@ class ContinuingSpeechSession:
     # Controls -------------------------------------------------------------
 
     def _check_open(self) -> None:
+        if self._fatal is not None:
+            raise self._fatal
         if self._closed or self._finishing or self._ended:
             raise GatewayError("Relay speech session is closed", retryable=False)
 
@@ -483,13 +495,15 @@ class ContinuingSpeechSession:
         except (*_TIMEOUTS, ConnectionError, aiohttp.ClientError, RuntimeError):
             pass
 
+    def _backlog_limit(self) -> int:
+        return self._position(
+            self._limits.log_cap_ms + int(self._limits.outage_seconds * 1000)
+        )
+
     def _check_backlog(self, size: int) -> None:
         """Refuse a chunk that would leave more undelivered audio than the log
         cap plus the outage budget, counting the chunk itself."""
-        limit = self._position(
-            self._limits.log_cap_ms + int(self._limits.outage_seconds * 1000)
-        )
-        if self._appended + size - self._delivered > limit:
+        if self._appended + size - self._delivered > self._backlog_limit():
             raise GatewayError(
                 "Relay speech input fell too far behind", retryable=False
             )
@@ -512,6 +526,21 @@ class ContinuingSpeechSession:
                 self._queue.extend(self._pieces(entry))
             elif self._live and not self._recovering:
                 await self._deliver(entry)
+                if (
+                    self._delivered < entry.end
+                    and self._appended - self._delivered > self._backlog_limit()
+                ):
+                    # The write failed and the chunk is too large to hold for
+                    # a replay. As on a plain session, the failed write fails
+                    # the stream: dropping it would leave a hole in the
+                    # timeline.
+                    self._log.remove(entry)
+                    self._appended = entry.start
+                    self._fatal = GatewayError(
+                        "Relay speech input fell too far behind", retryable=False
+                    )
+                    self._input.set()
+                    raise self._fatal
             self._enforce_cap()
 
     async def commit_audio(self) -> str | None:
@@ -1079,6 +1108,8 @@ class ContinuingSpeechSession:
         return GatewayError(message, code=code, source="relay", retryable=False)
 
     async def _recover(self, cause: str) -> AsyncIterator[CanonicalEvent]:
+        if self._fatal is not None:
+            raise self._fatal
         self._live, self._recovering = False, True
         if self._drainer is not None:
             self._drainer.cancel()
@@ -1092,6 +1123,8 @@ class ContinuingSpeechSession:
         while not self._has_work():
             if self._closed:
                 return
+            if self._fatal is not None:
+                raise self._fatal
             if self._finishing:
                 raise GatewayError(
                     "Relay speech ended without final usage", retryable=False
