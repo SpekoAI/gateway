@@ -407,10 +407,11 @@ Stream continuation (STT):
   `idempotency_key` to those bytes. A retry of the same open with a
   different setting gets `idempotency_conflict`. That includes a retry, after
   upgrading, of an open first sent by an older client. To retry the same
-  operation, keep the original key and the original setting
-  (`auto_reconnect=False` for opens first sent before the upgrade). A new
-  key is a new request: it starts new billable work and does not resume the
-  old one.
+  operation, keep the original key and the original setting. An open that
+  relied on the old default (no `auto_reconnect` argument) retries with
+  `auto_reconnect=False`. One that passed `auto_reconnect=True` keeps it. A
+  new key is a new request: it starts new billable work and does not resume
+  the old one.
 
 How LiveKit STT behaves:
 
