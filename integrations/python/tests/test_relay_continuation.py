@@ -781,6 +781,54 @@ async def test_a_caller_key_without_the_flag_keeps_the_old_configure():
     assert ["continuation" in json.loads(dial.configure) for dial in fake.dials] == [False, True]
 
 
+async def test_closing_the_client_while_open_finishes_ends_the_reader():
+    # The client closes right after the dial answered, before open() has
+    # registered the session (on Python 3.11 wait_for leaves that gap): the
+    # session still learns of it, and its reader fails instead of hanging.
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        dial = client._dial
+
+        async def dial_then_close(*args, **kwargs):
+            answered = await dial(*args, **kwargs)
+            await client.aclose()
+            return answered
+
+        client._dial = dial_then_close  # type: ignore[method-assign]
+        session = await client.open(config())
+        assert isinstance(session, ContinuingSpeechSession)
+
+        async def read() -> None:
+            async for _ in session.events():
+                pass
+
+        with pytest.raises(GatewayError, match="client is closed"):
+            await asyncio.wait_for(read(), 1)
+
+
+async def test_giving_up_keeps_the_last_relay_request_id():
+    from speko_gateway._relay_continuation import DialRefused
+
+    # A retryable provider error, then refusals until the attempts run out:
+    # the final error still names the relay request, as the plain path does.
+    async def refuse(configure, key, cancelled):
+        raise DialRefused(
+            "provider_error",
+            True,
+            GatewayError("Relay speech request failed", code="provider_error", source="relay", request_id="req_last", retryable=False),
+        )
+
+    socket = StubSocket([{"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_first"}}])
+    session = stub_session(socket, dial=refuse)
+    await session.send_audio(block(1))
+    with pytest.raises(GatewayError) as failure:
+        async for _ in session.events():
+            pass
+    assert failure.value.request_id == "req_last"
+    assert not failure.value.retryable
+
+
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3

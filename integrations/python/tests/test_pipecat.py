@@ -1089,10 +1089,11 @@ async def test_stt_surfaces_continuation_and_failed_commits() -> None:
 class ScriptedSession(FakeGatewaySession):
     """Yields its events, then raises the given error, if any."""
 
-    def __init__(self, events: list[CanonicalEvent], error: BaseException | None = None) -> None:
+    def __init__(self, events: list[CanonicalEvent], error: BaseException | None = None, commit_ids: bool = True) -> None:
         super().__init__(events)
         self.error = error
         self.recovering = False
+        self.commit_ids = commit_ids
 
     async def events(self) -> AsyncIterator[CanonicalEvent]:
         for event in self._events:
@@ -1172,6 +1173,27 @@ async def test_stt_an_empty_commit_answer_releases_held_text() -> None:
         (TranscriptionFrame, "ready text"),
         (InterimTranscriptionFrame, "nex"),
         (TranscriptionFrame, "next utterance"),
+    ]
+    push_error.assert_not_awaited()
+
+
+async def test_stt_does_not_hold_text_when_commits_carry_no_ids() -> None:
+    # Without commit ids no answer can release held text: it goes out at once,
+    # as before continuation.
+    frames, push_error = await _run_stt(
+        ScriptedSession(
+            [
+                *_gap_events(),
+                CanonicalEvent(type="transcript.final", data={"text": "committed words"}),
+                CanonicalEvent(type="transcript.delta", data={"text": "next"}),
+            ],
+            commit_ids=False,
+        )
+    )
+    # Published as they arrived: the final first, then the next interim.
+    assert [(type(frame), frame.text) for frame in frames if frame.text] == [
+        (TranscriptionFrame, "committed words"),
+        (InterimTranscriptionFrame, "next"),
     ]
     push_error.assert_not_awaited()
 
