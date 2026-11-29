@@ -2353,6 +2353,62 @@ async def test_native_recognition_chunks_a_completed_audio_buffer_and_keeps_ever
             await client.aclose()
 
 
+async def test_native_recognition_continues_after_a_drop():
+    configures = []
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        configures.append(await ws.receive_json())
+        connection = len(configures)
+        await ws.send_json(
+            {
+                "type": "session.ready",
+                "request_id": f"request-{connection}",
+                "route": {
+                    "provider": "fixture",
+                    "model": "fixture-model",
+                    "region": "fixture-region",
+                },
+                "continuation": True,
+            }
+        )
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                if connection == 1:
+                    # Drop after the first audio reached the relay.
+                    await ws.close()
+                    break
+            elif json.loads(message.data)["type"] == "session.close":
+                await ws.send_json({"type": "transcript.final", "text": "recovered"})
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        model = STT(
+            client,
+            provider="fixture",
+            model="fixture-model",
+            credential_source="managed",
+            turn_vad=ControlledVAD(),
+            auto_reconnect=True,
+        )
+        try:
+            result = await asyncio.wait_for(model.recognize(frame()), 5)
+            assert result.alternatives[0].text == "recovered"
+        finally:
+            await model.aclose()
+            await client.aclose()
+    assert len(configures) == 2
+    assert configures[1]["continuation"]["of"] == "request-1"
+
+
 async def test_native_stt_publishes_interims_while_audio_is_still_streaming():
     source = ControlledVAD()
     observed = []

@@ -477,6 +477,20 @@ async def test_a_refused_open_raises_the_same_error_both_ways(refusal):
     assert seen[True][1:4] == expected
 
 
+def test_open_docstring_covers_what_continuation_costs_and_promises():
+    doc = " ".join(RelaySpeechClient.open.__doc__.split())
+    for fact in (
+        "on by default",
+        "billed again",
+        "session.gap",
+        "covered_ms",
+        "Deepgram Listen",
+        "mono PCM",
+        "auto_reconnect=False",
+    ):
+        assert fact in doc, fact
+
+
 async def test_redirect_is_refused_before_a_second_request():
     seen = []
 
