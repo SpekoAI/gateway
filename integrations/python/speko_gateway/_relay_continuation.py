@@ -1131,6 +1131,12 @@ class ContinuingSpeechSession:
                 )
             self._input.clear()
             await self._input.wait()
+        # A write in flight may still fail the stream (an oversize chunk that
+        # cannot wait for a replay): let it finish before opening a session.
+        async with self._lock:
+            pass
+        if self._fatal is not None:
+            raise self._fatal
         if self._closed:
             return
         # One budget per outage: repeated drops share it until a final on new

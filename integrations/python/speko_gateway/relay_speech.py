@@ -49,6 +49,20 @@ _EVENT_NAMES = {
 }
 
 
+def _names_continuation(message: str) -> bool:
+    """True when the message names the top-level continuation field, not a
+    dotted path that ends in it."""
+    return re.search(r"(?<![\w.])\"?continuation\"?(?![\w.])", message) is not None
+
+
+def _has_key(value: Any, key: str) -> bool:
+    if isinstance(value, dict):
+        return key in value or any(_has_key(item, key) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_key(item, key) for item in value)
+    return False
+
+
 def _error(payload: dict[str, Any], *, status: int | None = None) -> GatewayError:
     value = payload.get("error", payload)
     value = value if isinstance(value, dict) else {}
@@ -432,7 +446,10 @@ class RelaySpeechClient:
                     _error(ready),
                     rejects_continuation=code == "invalid_request"
                     and isinstance(message, str)
-                    and "continuation" in message.lower(),
+                    and _names_continuation(message)
+                    # A "continuation" key of the app's own options makes the
+                    # message ambiguous: no fallback then.
+                    and not _has_key(json.loads(text).get("options"), "continuation"),
                 )
             route = ready.get("route")
             if (
