@@ -505,7 +505,7 @@ class ContinuingSpeechSession:
                 "Relay speech input fell too far behind", retryable=False
             )
 
-    def _fail_oversize(self, entry: _Audio) -> bool:
+    async def _fail_oversize(self, entry: _Audio) -> bool:
         """When the write of a chunk did not finish and the chunk is too large
         to hold for a replay, fail the stream, as a failed write does on a
         plain session: dropping it would leave a hole in the timeline."""
@@ -521,6 +521,10 @@ class ContinuingSpeechSession:
             "Relay speech input fell too far behind", retryable=False
         )
         self._input.set()
+        # A socket still open (a cancelled write) would keep the reader
+        # waiting: close it so the reader fails the stream now.
+        self._live = False
+        await self._close_socket(self._ws)
         return True
 
     async def send_audio(self, data: bytes | bytearray | memoryview) -> None:
@@ -544,9 +548,9 @@ class ContinuingSpeechSession:
                     await self._deliver(entry)
                 except BaseException:
                     # Cancelled mid-write: the same rule, then the cancel.
-                    self._fail_oversize(entry)
+                    await self._fail_oversize(entry)
                     raise
-                if self._fail_oversize(entry):
+                if await self._fail_oversize(entry):
                     assert self._fatal is not None
                     raise self._fatal
             self._enforce_cap()
@@ -592,6 +596,8 @@ class ContinuingSpeechSession:
 
     async def finish(self) -> None:
         async with self._lock:
+            if self._fatal is not None:
+                raise self._fatal
             if self._closed or self._finishing:
                 return
             self._finishing = True

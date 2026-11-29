@@ -449,6 +449,18 @@ class RelaySpeechClient:
                 raise DialRefused(
                     error.code, getattr(error, "relay_retryable", False), error
                 ) from None
+            if isinstance(error, aiohttp.WSServerHandshakeError):
+                # Answered without an upgrade (a proxy's 200, say): the plain
+                # path's error, which a first dial raises as is.
+                raise DialUnknown(
+                    GatewayError(
+                        "Relay speech handshake failed",
+                        source="relay",
+                        code=f"http_{error.status}",
+                        status=error.status,
+                        retryable=False,
+                    )
+                ) from None
             if isinstance(
                 error,
                 (
