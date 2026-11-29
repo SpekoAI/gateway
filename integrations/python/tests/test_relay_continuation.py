@@ -829,6 +829,24 @@ async def test_giving_up_keeps_the_last_relay_request_id():
     assert not failure.value.retryable
 
 
+async def test_a_retryable_error_after_finish_with_nothing_to_replay_keeps_its_fields():
+    # All audio is covered and finish() went out; then the relay fails the
+    # session with a retryable error. Nothing is left to continue, so the
+    # stream fails with the relay's own error, code and request_id included.
+    socket = StubSocket([
+        {"type": "transcript.final", "text": "all of it", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = stub_session(socket)
+    await session.send_audio(block(1))
+    await session.finish()
+    with pytest.raises(GatewayError) as failure:
+        async for _ in session.events():
+            pass
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+
+
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3

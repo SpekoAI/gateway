@@ -1198,6 +1198,45 @@ async def test_stt_does_not_hold_text_when_commits_carry_no_ids() -> None:
     push_error.assert_not_awaited()
 
 
+async def test_stt_drops_held_text_at_a_clean_end() -> None:
+    # The stream ends (a cancel, or the relay closing) before any commit
+    # answered the held text: it is never published.
+    frames, push_error = await _run_stt(
+        ScriptedSession([*_gap_events(), CanonicalEvent(type="transcript.final", data={"text": "cancelled part"})])
+    )
+    assert not [frame for frame in frames if isinstance(frame, TranscriptionFrame)]
+    push_error.assert_not_awaited()
+
+
+async def test_stt_restart_does_not_carry_held_text_into_the_new_session() -> None:
+    class StuckSession(ScriptedSession):
+        async def events(self) -> AsyncIterator[CanonicalEvent]:
+            async for event in super().events():
+                yield event
+            await asyncio.Event().wait()
+
+    old = StuckSession([*_gap_events(), CanonicalEvent(type="transcript.final", data={"text": "old text"})])
+    new = ScriptedSession([CanonicalEvent(type="transcript.final", data={"text": "new text", "commit_id": "speko-c1"})])
+    service = SpekoSTTService(FakeGatewayClient(old, new), sample_rate=16_000)
+    service.push_frame = AsyncMock()  # type: ignore[method-assign]
+    service.push_error = AsyncMock()  # type: ignore[method-assign]
+    try:
+        await service._connect()
+        await asyncio.sleep(0.05)
+        # stop() gave up waiting and cancelled the reader.
+        service._receive_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await service._receive_task
+        service._session = None
+        service._receive_task = None
+        await service._connect()
+        await service._receive_task
+        texts = [call.args[0].text for call in service.push_frame.await_args_list if isinstance(call.args[0], TranscriptionFrame)]
+        assert texts == ["new text"]
+    finally:
+        await service.cleanup()
+
+
 async def test_stt_surfaces_the_stream_error_behind_a_failed_commit() -> None:
     # A provider error fails the pending commit first; the error itself, with
     # its request_id, still reaches the pipeline.
