@@ -740,6 +740,47 @@ async def test_a_cancelled_large_write_on_an_open_socket_fails_the_stream():
     assert len(fake.dials) == 1
 
 
+async def test_closing_the_client_ends_an_idle_reader():
+    # The socket goes with the client; with no audio to replay the reader
+    # would wait for input forever. It fails instead, as a plain one does.
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        session = await client.open(config())
+        assert isinstance(session, ContinuingSpeechSession)
+
+        async def read() -> None:
+            async for _ in session.events():
+                pass
+
+        reader = asyncio.create_task(read())
+        await asyncio.sleep(0.05)
+        await client.aclose()
+        with pytest.raises(GatewayError, match="client is closed"):
+            await asyncio.wait_for(reader, 1)
+    assert len(fake.dials) == 1
+
+
+async def test_a_caller_key_without_the_flag_keeps_the_old_configure():
+    # A caller-managed idempotency_key may retry an open sent before the
+    # upgrade: without an explicit flag its configure bytes stay as they were.
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            plain = await client.open(config(), idempotency_key="caller-key-1")
+            assert not isinstance(plain, ContinuingSpeechSession)
+            await plain.finish()
+            async for _ in plain.events():
+                pass
+            continuing = await client.open(config(), idempotency_key="caller-key-2", auto_reconnect=True)
+            assert isinstance(continuing, ContinuingSpeechSession)
+            await continuing.aclose()
+        finally:
+            await client.aclose()
+    assert ["continuation" in json.loads(dial.configure) for dial in fake.dials] == [False, True]
+
+
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3

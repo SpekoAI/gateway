@@ -1154,6 +1154,28 @@ async def test_stt_releases_held_text_when_the_commit_is_answered() -> None:
     push_error.assert_not_awaited()
 
 
+async def test_stt_an_empty_commit_answer_releases_held_text() -> None:
+    # The commit's answer carries no words of its own: the held text still
+    # goes out then, and the next utterance is not held behind it.
+    frames, push_error = await _run_stt(
+        ScriptedSession(
+            [
+                *_gap_events(),
+                CanonicalEvent(type="transcript.final", data={"text": "ready text"}),
+                CanonicalEvent(type="transcript.final", data={"text": "", "commit_id": "speko-c1"}),
+                CanonicalEvent(type="transcript.delta", data={"text": "nex"}),
+                CanonicalEvent(type="transcript.final", data={"text": "next utterance"}),
+            ]
+        )
+    )
+    assert [(type(frame), frame.text) for frame in frames if isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame)) and frame.text] == [
+        (TranscriptionFrame, "ready text"),
+        (InterimTranscriptionFrame, "nex"),
+        (TranscriptionFrame, "next utterance"),
+    ]
+    push_error.assert_not_awaited()
+
+
 async def test_stt_surfaces_the_stream_error_behind_a_failed_commit() -> None:
     # A provider error fails the pending commit first; the error itself, with
     # its request_id, still reaches the pipeline.
