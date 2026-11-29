@@ -400,12 +400,17 @@ Stream continuation (STT):
 - A drop on an idle stream does not open a new session until audio arrives.
   A stream gives up after 3 attempts or 30 s without a session.
 - `auto_reconnect=False` keeps a plain session: a drop fails the stream.
-- A relay that refuses the `continuation` field (`invalid_request` on the
-  first configure) gets a plain session instead.
-- The default changes the `session.configure` bytes. Retrying an open with an
-  `idempotency_key` first used by an older client, or with
-  `auto_reconnect=False`, gets `idempotency_conflict`. Retry with a new
-  key, or keep the setting the key was first used with.
+- A relay that refuses the `continuation` field (an `invalid_request`
+  error frame naming it, answering the first configure) gets a plain
+  session instead. Any other refusal fails the open with the relay's error.
+- The setting changes the `session.configure` bytes, and the relay ties an
+  `idempotency_key` to those bytes. A retry of the same open with a
+  different setting gets `idempotency_conflict`. That includes a retry, after
+  upgrading, of an open first sent by an older client. To retry the same
+  operation, keep the original key and the original setting
+  (`auto_reconnect=False` for opens first sent before the upgrade). A new
+  key is a new request: it starts new billable work and does not resume the
+  old one.
 
 How LiveKit STT behaves:
 
