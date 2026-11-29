@@ -301,7 +301,13 @@ class SpekoSTTService(PipecatSTTService):
                     continue
                 if event.type in _CONTINUATION_EVENTS:
                     await self._continuation_event(event)
-                    if event.type == "session.gap" and self._held is None:
+                    if (
+                        event.type == "session.gap"
+                        and self._held is None
+                        and getattr(self._session, "commit_ids", False)
+                    ):
+                        # Only an answer matched by its commit id can release
+                        # held text; without ids it goes out as it arrives.
                         self._held = []
                     continue
                 if event.type == "transcript.final" and event.data.get("commit_failed"):

@@ -155,6 +155,7 @@ class RelaySpeechClient:
         # Continuing sessions to end when the client closes: one with no
         # audio would otherwise wait for input forever.
         self._continuing: weakref.WeakSet[ContinuingSpeechSession] = weakref.WeakSet()
+        self._closing = False
         trace = aiohttp.TraceConfig()
 
         async def reject_redirect(*_: Any) -> None:
@@ -214,6 +215,9 @@ class RelaySpeechClient:
         )
 
     async def aclose(self) -> None:
+        # Set first: a session that open() registers after this (its dial
+        # answered just before) still learns of the close.
+        self._closing = True
         for session in list(self._continuing):
             session.client_closed()
         await self._session.close()
@@ -403,6 +407,8 @@ class RelaySpeechClient:
             channels=media["channels"],
         )
         self._continuing.add(session)
+        if self._closing:
+            session.client_closed()
         return session
 
     async def _dial(

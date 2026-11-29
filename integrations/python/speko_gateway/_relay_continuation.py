@@ -377,6 +377,8 @@ class ContinuingSpeechSession:
         self._dialing: asyncio.Future[Any] | None = None
         # The client that dials new sessions has closed.
         self._client_closed = False
+        # The last relay error of this outage: giving up names its request.
+        self._last_request_id = ""
         self._queue: deque[_Audio | _Commit] = deque()
         self._draining = False
         self._drainer: asyncio.Task[None] | None = None
@@ -667,6 +669,12 @@ class ContinuingSpeechSession:
                 await self._send_control({"type": "session.close"})
             # Otherwise the replay closes the session once it has caught up.
 
+    @property
+    def commit_ids(self) -> bool:
+        """Whether the current session echoes commit ids, so a commit's
+        answer can be told apart."""
+        return self._commit_ids
+
     def client_closed(self) -> None:
         """The client closed: no new session can be opened, so the reader
         fails at its next reconnect, or now if it is waiting for audio."""
@@ -720,6 +728,7 @@ class ContinuingSpeechSession:
                             code = error.get("code")
                             if error.get("retryable") is True and code not in _NEVER_RETRY:
                                 cause = str(code or "error")
+                                self._last_request_id = _relay_error(payload).request_id
                                 break
                             raise _relay_error(payload)
                         if kind == "session.closed":
@@ -1210,7 +1219,13 @@ class ContinuingSpeechSession:
         message = "Relay speech stream could not be continued"
         if last and last != code:
             message += f" (last failure: {last})"
-        return GatewayError(message, code=code, source="relay", retryable=False)
+        return GatewayError(
+            message,
+            code=code,
+            source="relay",
+            request_id=self._last_request_id,
+            retryable=False,
+        )
 
     async def _recover(self, cause: str) -> AsyncIterator[CanonicalEvent]:
         if self._fatal is not None:
@@ -1293,6 +1308,8 @@ class ContinuingSpeechSession:
                     continue
                 except DialRefused as refusal:
                     cause = refusal.code
+                    if isinstance(refusal.error, GatewayError) and refusal.error.request_id:
+                        self._last_request_id = refusal.error.request_id
                     if refusal.code == "request_in_progress":
                         self._attempts -= 1
                     elif refusal.code == "request_already_started":
