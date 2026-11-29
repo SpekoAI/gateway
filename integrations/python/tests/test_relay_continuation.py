@@ -1006,7 +1006,9 @@ async def test_cancel_during_dial_adopts_no_socket():
     await session.cancel()
     release.set()
     await asyncio.wait_for(reader, 2)
-    assert adopted.closed and adopted.sent == []
+    # cancel() abandons the dial before it returns (a real dial closes the
+    # socket it opened when cancelled): nothing is adopted or sent.
+    assert adopted.sent == []
     assert [event.type for event in collected] == ["session.reconnecting"]
     with pytest.raises(GatewayError):
         await session.send_audio(block(2))

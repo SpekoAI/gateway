@@ -116,6 +116,20 @@ _EVENTS = {"transcript.delta", "transcript.final", "usage.updated"}
 _PUNCTUATION = "\"'.,;:!?()[]{}«»“”‘’…-"
 
 
+async def _abandon(dial: asyncio.Future[Any]) -> None:
+    """Cancel a dial and close the socket it may already have opened."""
+    dial.cancel()
+    await asyncio.wait({dial})
+    if dial.cancelled() or dial.exception() is not None:
+        # Cancelled in time: a dial closes what it opened.
+        return
+    websocket, _ = dial.result()
+    try:
+        await asyncio.wait_for(websocket.close(), 1.0)
+    except (*_TIMEOUTS, ConnectionError, aiohttp.ClientError, RuntimeError):
+        pass
+
+
 def _retrieve(task: asyncio.Future[Any]) -> None:
     """Mark a background write's outcome as seen; send_audio or the stream
     reports it."""
@@ -355,6 +369,8 @@ class ContinuingSpeechSession:
         # commit to come can cover them. A later commit over one fails too.
         self._lost: list[tuple[int, int]] = []
         self._failing: set[str] = set()
+        # The reader's dial in flight, which aclose() cancels.
+        self._dialing: asyncio.Future[Any] | None = None
         self._queue: deque[_Audio | _Commit] = deque()
         self._draining = False
         self._drainer: asyncio.Task[None] | None = None
@@ -648,6 +664,8 @@ class ContinuingSpeechSession:
     async def aclose(self) -> None:
         self._closed = True
         self._input.set()
+        if self._dialing is not None:
+            self._dialing.cancel()
         if self._drainer is not None:
             self._drainer.cancel()
         await self._close_socket(self._ws)
@@ -743,6 +761,7 @@ class ContinuingSpeechSession:
 
     def _on_final(self, data: dict[str, Any]) -> list[CanonicalEvent]:
         events: list[CanonicalEvent] = []
+        failed_commit = False
         commit_id = data.get("commit_id")
         if isinstance(commit_id, str):
             if commit_id in self._failing:
@@ -758,6 +777,7 @@ class ContinuingSpeechSession:
                     )
                     del data["commit_id"]
                     commit_id = None
+                    failed_commit = True
             if commit_id is None:
                 pass
             elif commit_id in self._pending:
@@ -777,6 +797,9 @@ class ContinuingSpeechSession:
                 # unless it answers a commit.
                 data["text"] = ""
                 deliver = "commit_id" in data
+        if failed_commit:
+            # Answered without its transcript: its words lack their start.
+            deliver = False
         # Only words the app got move the replay point: a suppressed repeat,
         # however its end jittered, never does.
         emitted = _timed_segments(data) if deliver else None
@@ -1230,8 +1253,8 @@ class ContinuingSpeechSession:
                     raise self._give_up(cause)
                 self._attempts += 1
                 try:
-                    websocket, ready = await asyncio.wait_for(
-                        self._dial(configure, key, lambda: self._closed), remaining
+                    websocket, ready = await self._bounded_dial(
+                        configure, key, remaining
                     )
                 except DialCancelled:
                     return
@@ -1271,6 +1294,31 @@ class ContinuingSpeechSession:
                 return
         finally:
             self._pinned = False
+
+    async def _bounded_dial(
+        self, configure: str, key: str, remaining: float
+    ) -> tuple[Any, dict[str, Any]]:
+        """The dial as a task: aclose() cancels it at once, and asyncio.wait,
+        unlike wait_for on Python 3.10/3.11, never drops a cancel of the
+        reader that lands as the dial finishes."""
+        dial = asyncio.ensure_future(
+            self._dial(configure, key, lambda: self._closed)
+        )
+        self._dialing = dial
+        try:
+            done, _ = await asyncio.wait({dial}, timeout=remaining)
+        except BaseException:
+            await _abandon(dial)
+            raise
+        finally:
+            self._dialing = None
+        if not done:
+            await _abandon(dial)
+            raise asyncio.TimeoutError
+        if dial.cancelled():
+            # aclose() abandoned it.
+            raise DialCancelled()
+        return dial.result()
 
     async def _pause(self) -> None:
         assert self._deadline is not None
@@ -1318,22 +1366,32 @@ class ContinuingSpeechSession:
                 # The gaps first: a consumer that stops at a failed commit has
                 # already been told why. Every span of the lost range that no
                 # delivered audio closes is missing; the rest is not.
-                for hole in _holes(
+                holes = _holes(
                     self._delivered_spans(), self._ms(lost_from), self._ms(lost_to)
-                ):
+                )
+                for hole in holes:
                     events.append(_span_gap(*hole))
+                # Only audio no delivered final covers is missing: a commit
+                # fails for those holes alone, now or when taken later.
+                missing = [
+                    (self._position(from_ms), self._position(to_ms))
+                    for from_ms, to_ms in holes
+                ]
                 events.extend(
                     self._fail_commits(
                         [
                             commit
                             for commit in self._pending.values()
-                            if commit.position > lost_from
-                            and commit.audio_from < lost_to
+                            if any(
+                                commit.position > hole_from
+                                and commit.audio_from < hole_to
+                                for hole_from, hole_to in missing
+                            )
                         ],
                         "audio_fell_out_of_log",
                     )
                 )
-                self._lost.append((lost_from, lost_to))
+                self._lost.extend(missing)
                 self._trim = start
             self._commit_ids = ready.get("commit_ids") is True
             if not self._commit_ids:

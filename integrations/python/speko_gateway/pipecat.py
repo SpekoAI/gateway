@@ -291,14 +291,15 @@ class SpekoSTTService(PipecatSTTService):
                     continue
                 if event.type == "transcript.final" and event.data.get("commit_failed"):
                     # The commit was answered, but with no transcript: its
-                    # audio was lost. Say so without ending the stream.
+                    # audio was lost. End the stream, as LiveKit fails the
+                    # turn: what follows lacks the utterance's start.
                     self.continuation_counts["commit_failed"] += 1
                     await self.push_error(
                         "Speko Gateway STT commit failed "
                         f"({event.data['commit_failed']})",
-                        fatal=False,
+                        fatal=True,
                     )
-                    continue
+                    return
                 frame = _transcription_frame(
                     event,
                     user_id=self._user_id,
