@@ -1069,17 +1069,16 @@ async def test_stt_surfaces_continuation_and_failed_commits() -> None:
         await service._connect()
         await service._receive_task
         frames = [call.args[0] for call in service.push_frame.await_args_list]
-        # The interim is cleared on reconnecting; the failed commit is not a
-        # final but a non-fatal error; the stream goes on.
+        # The interim is cleared on reconnecting. A failed commit ends the
+        # stream, as in LiveKit: what follows lacks the utterance's start
+        # and is never published as a transcript.
         assert [(type(frame), frame.text) for frame in frames] == [
             (InterimTranscriptionFrame, "hel"),
             (InterimTranscriptionFrame, ""),
-            (TranscriptionFrame, "hello"),
-            (TranscriptionFrame, "after the replay"),
         ]
         service.push_error.assert_awaited_once()
         assert "audio_fell_out_of_log" in service.push_error.await_args.args[0]
-        assert service.push_error.await_args.kwargs["fatal"] is False
+        assert service.push_error.await_args.kwargs["fatal"] is True
         assert seen == ["session.reconnecting", "session.continued", "session.gap"]
         assert service.continuation_counts["session.gap"] == 1
         assert service.continuation_counts["commit_failed"] == 1

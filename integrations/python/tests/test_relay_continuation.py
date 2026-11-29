@@ -1081,10 +1081,10 @@ async def test_a_commit_after_a_gap_over_its_audio_fails():
     assert [event for event in events if event.type == "session.gap"]
     commit_id = await session.commit_audio()
     answered = session._on_final({"text": "the rest", "commit_id": commit_id})
-    assert answered[0].data == {
-        "text": "", "commit_id": commit_id, "commit_failed": "audio_fell_out_of_log"
-    }
-    assert all("commit_id" not in event.data for event in answered[1:])
+    # Answered without its transcript: the words lack their start.
+    assert [event.data for event in answered] == [
+        {"text": "", "commit_id": commit_id, "commit_failed": "audio_fell_out_of_log"}
+    ]
     # The next commit's audio starts after the gap: it is answered normally.
     await session.send_audio(block(3) * 10)
     later = await session.commit_audio()
@@ -1173,14 +1173,77 @@ async def test_a_failed_commit_still_moves_the_replay_point_and_resets_attempts(
         {"text": "the rest", "commit_id": commit_id, "covered_ms": 4_900,
          "segments": [{"text": "the rest", "start_ms": 4_100, "end_ms": 4_900}]}
     )
-    assert answered[0].data == {
-        "text": "", "commit_id": commit_id, "commit_failed": "audio_fell_out_of_log"
-    }
-    assert all("commit_id" not in event.data for event in answered[1:])
+    assert [event.data for event in answered] == [
+        {"text": "", "commit_id": commit_id, "commit_failed": "audio_fell_out_of_log"}
+    ]
     # The final is still evidence: covered_ms moves the replay point and a
     # final on new audio starts a new outage budget.
     assert session._trim > ms(4_000)
     assert session._attempts == 0
+    await session.aclose()
+
+
+async def test_lost_audio_that_finals_already_cover_fails_no_commit():
+    from speko_gateway._relay_continuation import _Audio, _Commit
+
+    # The first 2 s fell out of the log, but delivered finals cover them:
+    # nothing is missing, so no gap and no failed commit, pending or later.
+    session = stub_session(StubSocket())
+    pending = _Commit(ms(1_000), "speko-c1", 0)
+    session._commit_seq = 1
+    session._pending = {"speko-c1": pending}
+    session._log = [pending, _Audio(ms(2_000), block(1) * 20)]
+    session._appended = ms(4_000)
+    session._close(0, 2_000)
+    events, _ = await resume(session, 2_000)
+    assert not [event for event in events if event.type == "session.gap"]
+    assert not [event for event in finals(events) if "commit_failed" in event.data]
+    later = await session.commit_audio()
+    answered = session._on_final({"text": "fresh words", "commit_id": later})
+    assert all("commit_failed" not in event.data for event in answered)
+    await session.aclose()
+
+
+async def test_aclose_ends_a_reader_that_is_dialling():
+    async def hung_dial(configure, key, cancelled):
+        await asyncio.sleep(10)
+        raise AssertionError("the dial was not abandoned")
+
+    session = stub_session(StubSocket(), dial=hung_dial)
+    await session.send_audio(block(1))
+
+    async def read() -> None:
+        async for _ in session.events():
+            pass
+
+    reader = asyncio.create_task(read())
+    await asyncio.sleep(0.1)
+    await session.aclose()
+    done, _ = await asyncio.wait({reader}, timeout=0.5)
+    assert reader in done
+    assert reader.exception() is None
+
+
+async def test_a_reader_cancelled_as_the_dial_returns_stays_cancelled():
+    # asyncio.wait_for on Python 3.10/3.11 drops a cancel that lands as the
+    # awaited dial finishes; the reader must still end cancelled.
+    reader: asyncio.Task[None] | None = None
+
+    async def dial(configure, key, cancelled):
+        assert reader is not None
+        reader.cancel()
+        return StubSocket(), READY
+
+    session = stub_session(StubSocket(), dial=dial)
+    await session.send_audio(block(1))
+
+    async def read() -> None:
+        async for _ in session.events():
+            pass
+
+    reader = asyncio.create_task(read())
+    await asyncio.wait({reader}, timeout=2)
+    assert reader.done() and reader.cancelled()
     await session.aclose()
 
 
