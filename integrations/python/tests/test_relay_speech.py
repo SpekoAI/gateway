@@ -395,170 +395,45 @@ async def test_native_refusals_and_lost_terminal_usage_do_not_retry_or_leak_cont
     assert seen == [1]
 
 
-@pytest.mark.parametrize("auto_reconnect", [True, False])
-@pytest.mark.parametrize("where", ["handshake", "frame"])
-async def test_a_refused_open_keeps_status_and_request_id(where, auto_reconnect):
-    refusal = {
-        "error": {
-            "code": "insufficient_credit",
-            "message": "private",
-            "hint": "top up",
-            "retryable": False,
-            "request_id": "refused-request",
-        }
-    }
-
-    async def handle(request):
-        if where == "handshake":
-            return web.json_response(refusal, status=402)
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        await ws.receive_json()
-        await ws.send_json({"type": "error", **refusal})
-        await ws.close()
-        return ws
-
-    async with server(handle) as origin:
-        client = RelaySpeechClient(
-            api_key="sk_speko_agent_fixture",
-            session_id=str(uuid.uuid4()),
-            base_url=origin,
-        )
-        try:
-            with pytest.raises(GatewayError) as failure:
-                await client.open(config(), auto_reconnect=auto_reconnect)
-        finally:
-            await client.aclose()
-    assert failure.value.code == "insufficient_credit"
-    assert failure.value.request_id == "refused-request"
-    assert failure.value.status == (402 if where == "handshake" else None)
-    assert not failure.value.retryable
-
-
-async def test_a_server_that_refuses_the_continuation_field_gets_a_plain_session():
-    configures = []
-
-    async def handle(request):
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        configure = await ws.receive_json()
-        configures.append(configure)
-        if "continuation" in configure:
-            # An older relay with a strict schema.
-            await ws.send_json(
-                {
-                    "type": "error",
-                    "error": {
-                        "code": "invalid_request",
-                        "message": "unknown field continuation",
-                        "retryable": False,
-                    },
-                }
-            )
-            await ws.close()
-            return ws
-        await ready(ws)
-        async for message in ws:
-            if (
-                message.type is aiohttp.WSMsgType.TEXT
-                and json.loads(message.data)["type"] == "session.close"
-            ):
-                await ws.send_json({"type": "session.closed", "usage": {}})
-                await ws.close()
-        return ws
-
-    async with server(handle) as origin:
-        client = RelaySpeechClient(
-            api_key="sk_speko_agent_fixture",
-            session_id=str(uuid.uuid4()),
-            base_url=origin,
-        )
-        try:
-            session = await client.open(config())
-            assert session.metadata["request_id"] == "request-fixture"
-            assert not hasattr(session, "recovering")
-            await session.finish()
-            assert [event.type async for event in session.events()] == [
-                "usage.reported",
-                "session.closed",
-            ]
-        finally:
-            await client.aclose()
-    assert ["continuation" in configure for configure in configures] == [True, False]
-
-
-@pytest.mark.parametrize("where", ["handshake", "frame"])
-async def test_other_invalid_requests_do_not_fall_back(where):
-    dials = []
-    refusal = {
-        "error": {
-            "code": "invalid_request",
-            "message": "the session.configure frame is invalid: language",
-            "hint": "fix the request",
-            "retryable": False,
-            "request_id": "invalid-request",
-        }
-    }
-
-    async def handle(request):
-        dials.append(1)
-        if where == "handshake":
-            return web.json_response(refusal, status=400)
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        await ws.receive_json()
-        await ws.send_json({"type": "error", **refusal})
-        await ws.close()
-        return ws
-
-    async with server(handle) as origin:
-        client = RelaySpeechClient(
-            api_key="sk_speko_agent_fixture",
-            session_id=str(uuid.uuid4()),
-            base_url=origin,
-        )
-        try:
-            with pytest.raises(GatewayError) as failure:
-                await client.open(config())
-        finally:
-            await client.aclose()
-    assert dials == [1]
-    assert failure.value.code == "invalid_request"
-    assert failure.value.request_id == "invalid-request"
-    assert failure.value.status == (400 if where == "handshake" else None)
-
-
 @pytest.mark.parametrize(
-    "message",
-    [
-        "the session.configure frame is invalid: options.deepgram.continuation",
-        'json: unknown field "continuation"',
-    ],
+    "refusal",
+    ["handshake-402", "frame-invalid-request", "frame-names-continuation", "proxy-502"],
 )
-async def test_a_refusal_of_a_nested_continuation_option_does_not_fall_back(message):
+async def test_a_refused_open_raises_the_same_error_both_ways(refusal):
+    # A refused first open raises the relay's own error, unchanged, after one
+    # dial, whatever auto_reconnect says: no fallback, no second attempt.
     dials = []
+
+    def envelope(code, message):
+        return {
+            "error": {
+                "code": code,
+                "message": message,
+                "hint": "owned remediation",
+                "retryable": False,
+                "request_id": f"refused-{len(dials)}",
+            }
+        }
 
     async def handle(request):
         dials.append(1)
+        if refusal == "proxy-502":
+            return web.Response(status=502, text="bad gateway")
+        if refusal == "handshake-402":
+            return web.json_response(envelope("insufficient_credit", "private"), status=402)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         await ws.receive_json()
-        await ws.send_json(
-            {
-                "type": "error",
-                "error": {
-                    "code": "invalid_request",
-                    "message": message,
-                    "retryable": False,
-                    "request_id": f"invalid-request-{len(dials)}",
-                },
-            }
+        message = (
+            'json: unknown field "continuation"'
+            if refusal == "frame-names-continuation"
+            else "the session.configure frame is invalid: language"
         )
+        await ws.send_json({"type": "error", **envelope("invalid_request", message)})
         await ws.close()
         return ws
 
-    nested = config()
-    nested.request["stt"] = {"provider_options": {"deepgram": {"continuation": 1}}}
+    seen = {}
     async with server(handle) as origin:
         client = RelaySpeechClient(
             api_key="sk_speko_agent_fixture",
@@ -566,74 +441,30 @@ async def test_a_refusal_of_a_nested_continuation_option_does_not_fall_back(mess
             base_url=origin,
         )
         try:
-            with pytest.raises(GatewayError) as failure:
-                await client.open(nested)
+            for auto_reconnect in (False, True):
+                dials.clear()
+                with pytest.raises(GatewayError) as failure:
+                    await client.open(config(), auto_reconnect=auto_reconnect)
+                assert dials == [1]
+                error = failure.value
+                assert not error.retryable
+                seen[auto_reconnect] = (
+                    str(error),
+                    error.code,
+                    error.status,
+                    error.request_id,
+                    error.source,
+                )
         finally:
             await client.aclose()
-    assert dials == [1]
-    assert failure.value.request_id == "invalid-request-1"
-
-
-@pytest.mark.parametrize("auto_reconnect", [True, False])
-async def test_a_proxy_5xx_on_the_first_open_keeps_status_and_code(auto_reconnect):
-    async def handle(request):
-        return web.Response(status=502, text="bad gateway")
-
-    async with server(handle) as origin:
-        client = RelaySpeechClient(
-            api_key="sk_speko_agent_fixture",
-            session_id=str(uuid.uuid4()),
-            base_url=origin,
-        )
-        try:
-            with pytest.raises(GatewayError) as failure:
-                await client.open(config(), auto_reconnect=auto_reconnect)
-        finally:
-            await client.aclose()
-    assert failure.value.status == 502
-    assert failure.value.code == "http_502"
-
-
-async def test_a_refusal_naming_an_option_like_continuation_does_not_fall_back():
-    dials = []
-
-    async def handle(request):
-        dials.append(1)
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        await ws.receive_json()
-        await ws.send_json(
-            {
-                "type": "error",
-                "error": {
-                    "code": "invalid_request",
-                    "message": "the session.configure frame is invalid: "
-                    "unknown option enable-continuation",
-                    "retryable": False,
-                    "request_id": f"invalid-request-{len(dials)}",
-                },
-            }
-        )
-        await ws.close()
-        return ws
-
-    nested = config()
-    nested.request["stt"] = {
-        "provider_options": {"deepgram": {"enable-continuation": True}}
-    }
-    async with server(handle) as origin:
-        client = RelaySpeechClient(
-            api_key="sk_speko_agent_fixture",
-            session_id=str(uuid.uuid4()),
-            base_url=origin,
-        )
-        try:
-            with pytest.raises(GatewayError) as failure:
-                await client.open(nested)
-        finally:
-            await client.aclose()
-    assert dials == [1]
-    assert failure.value.request_id == "invalid-request-1"
+    assert seen[True] == seen[False]
+    expected = {
+        "handshake-402": ("insufficient_credit", 402, "refused-1"),
+        "frame-invalid-request": ("invalid_request", None, "refused-1"),
+        "frame-names-continuation": ("invalid_request", None, "refused-1"),
+        "proxy-502": ("http_502", 502, ""),
+    }[refusal]
+    assert seen[True][1:4] == expected
 
 
 async def test_redirect_is_refused_before_a_second_request():

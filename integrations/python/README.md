@@ -400,9 +400,8 @@ Stream continuation (STT):
 - A drop on an idle stream does not open a new session until audio arrives.
   A stream gives up after 3 attempts or 30 s without a session.
 - `auto_reconnect=False` keeps a plain session: a drop fails the stream.
-- A relay that refuses the `continuation` field (an `invalid_request`
-  error frame naming it, answering the first configure) gets a plain
-  session instead. Any other refusal fails the open with the relay's error.
+- A refused first open raises the relay's own error (status, code,
+  request_id), the same as with `auto_reconnect=False`.
 - The setting changes the `session.configure` bytes, and the relay ties an
   `idempotency_key` to those bytes. A retry of the same open with a
   different setting gets `idempotency_conflict`. That includes a retry, after

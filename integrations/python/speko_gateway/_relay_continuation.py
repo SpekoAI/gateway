@@ -129,20 +129,12 @@ class DialRefused(Exception):
     """The server answered the dial with an error: no session started."""
 
     def __init__(
-        self,
-        code: str,
-        retryable: bool,
-        error: Exception | None = None,
-        *,
-        rejects_continuation: bool = False,
+        self, code: str, retryable: bool, error: Exception | None = None
     ) -> None:
         super().__init__(code)
         self.code, self.retryable = code, retryable
         # The refusal as the app sees it on a first dial (status, request_id).
         self.error = error
-        # An error frame answering the configure that names the continuation
-        # field: a relay whose strict schema does not know it.
-        self.rejects_continuation = rejects_continuation
 
 
 class DialCancelled(Exception):

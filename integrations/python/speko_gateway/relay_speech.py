@@ -49,15 +49,6 @@ _EVENT_NAMES = {
 }
 
 
-def _names_continuation(message: str) -> bool:
-    """True when the message names the top-level continuation field, not a
-    dotted path that ends in it."""
-    return (
-        re.search(r"(?<![\w./-])\"?continuation\"?(?![\w./-])", message)
-        is not None
-    )
-
-
 def _error(payload: dict[str, Any], *, status: int | None = None) -> GatewayError:
     value = payload.get("error", payload)
     value = value if isinstance(value, dict) else {}
@@ -284,13 +275,9 @@ class RelaySpeechClient:
             and media["sample_rate_hz"] > 0
             and media["channels"] > 0
         ):
-            continuing = await self._open_continuing(
+            return await self._open_continuing(
                 config.kind, configure, provider, model, media, idempotency_key
             )
-            if continuing is not None:
-                return continuing
-            # The server refused the continuation field (an older, strict
-            # schema): open the plain session below instead.
         text_limit = request.get("max_input_characters")
         if text_limit is not None and (type(text_limit) is not int or text_limit <= 0):
             raise ValueError("max_input_characters must be a positive integer")
@@ -358,10 +345,9 @@ class RelaySpeechClient:
         model: str,
         media: dict[str, Any],
         idempotency_key: str | None,
-    ) -> ContinuingSpeechSession | None:
-        """None when the relay refused the first configure for its
-        continuation field, as one with a strict schema that does not know the
-        field does. Any other refusal raises the relay's own error."""
+    ) -> ContinuingSpeechSession:
+        """A refused first dial raises the relay's own error, as the plain
+        path does."""
 
         async def dial(
             text: str, key: str, cancelled: Callable[[], bool]
@@ -374,8 +360,6 @@ class RelaySpeechClient:
                 first, idempotency_key or str(uuid.uuid4()), lambda: False
             )
         except DialRefused as refusal:
-            if refusal.rejects_continuation:
-                return None
             raise refusal.error or GatewayError(
                 "Relay speech request failed",
                 code=refusal.code,
@@ -433,19 +417,10 @@ class RelaySpeechClient:
             if ready["type"] == "error":
                 error = ready.get("error")
                 error = error if isinstance(error, dict) else {}
-                code = str(error.get("code") or "")
-                message = error.get("message")
                 raise DialRefused(
-                    code,
+                    str(error.get("code") or ""),
                     error.get("retryable") is True,
                     _error(ready),
-                    rejects_continuation=code == "invalid_request"
-                    and isinstance(message, str)
-                    and _names_continuation(message)
-                    # Options of the app's own that mention continuation make
-                    # the message ambiguous: no fallback then.
-                    and "continuation"
-                    not in json.dumps(json.loads(text).get("options")).lower(),
                 )
             route = ready.get("route")
             if (
