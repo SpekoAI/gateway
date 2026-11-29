@@ -677,7 +677,9 @@ async def test_a_cancelled_large_write_does_not_continue():
         try:
             session = await client.open(config())
             assert isinstance(session, ContinuingSpeechSession)
-            session._limits = FAST
+            # The cancel does not stop a started write; its own bound
+            # (write_timeout) decides when it has failed.
+            session._limits = Limits(retry_delay=0.01, replay_speed=50, write_timeout=0.3)
 
             async def read() -> None:
                 async for event in session.events():
@@ -712,7 +714,9 @@ async def test_a_cancelled_large_write_on_an_open_socket_fails_the_stream():
         try:
             session = await client.open(config())
             assert isinstance(session, ContinuingSpeechSession)
-            session._limits = FAST
+            # The cancel does not stop a started write; its own bound
+            # (write_timeout) decides when it has failed.
+            session._limits = Limits(retry_delay=0.01, replay_speed=50, write_timeout=0.3)
 
             async def read() -> None:
                 async for _ in session.events():

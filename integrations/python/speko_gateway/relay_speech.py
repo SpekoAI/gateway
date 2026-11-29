@@ -232,9 +232,10 @@ class RelaySpeechClient:
         last timed final or an overlap. TTS and other encodings open a plain
         session either way. ``auto_reconnect=False`` opens a plain session
         that fails on a drop. The setting changes the configure
-        bytes, so an ``idempotency_key`` replayed with a different setting
-        (or first used by an older client) gets ``idempotency_conflict``:
-        retry with the original key and the original setting.
+        bytes, so an ``idempotency_key`` replayed with the other setting
+        gets ``idempotency_conflict``: retry with the original key and the
+        original setting. A key first used on the old default (no argument,
+        which was off) retries with ``auto_reconnect=False``.
         """
         if config.kind not in _EVENTS:
             raise ValueError("RelaySpeechClient supports only STT and TTS")

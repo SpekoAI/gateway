@@ -116,6 +116,13 @@ _EVENTS = {"transcript.delta", "transcript.final", "usage.updated"}
 _PUNCTUATION = "\"'.,;:!?()[]{}«»“”‘’…-"
 
 
+def _retrieve(task: asyncio.Future[Any]) -> None:
+    """Mark a background write's outcome as seen; send_audio or the stream
+    reports it."""
+    if not task.cancelled():
+        task.exception()
+
+
 class DialUnknown(Exception):
     """The dial ended before the server answered: it may have started a session."""
 
@@ -533,7 +540,9 @@ class ContinuingSpeechSession:
 
     async def send_audio(self, data: bytes | bytearray | memoryview) -> None:
         chunk = bytes(data)
-        async with self._lock:
+        await self._lock.acquire()
+        handed_off = False
+        try:
             self._check_open()
             if not chunk:
                 return
@@ -547,27 +556,34 @@ class ContinuingSpeechSession:
             self._input.set()
             if self._draining:
                 self._queue.extend(self._pieces(entry))
-            elif self._live and not self._recovering:
+            elif immediate:
+                # aiohttp hands a frame to the transport before its first
+                # await, so a cancel cannot take a started write back. The
+                # write runs on, bounded by write_timeout, and its own outcome
+                # decides the chunk; the lock is held until it ends, so
+                # nothing overtakes it and no reconnect starts under it.
+                write = asyncio.ensure_future(self._write_audio(entry))
+                write.add_done_callback(_retrieve)
                 try:
-                    await self._deliver(entry)
-                except BaseException:
-                    # Cancelled mid-write: the same rule, then the cancel.
-                    if (
-                        not await self._fail_oversize(entry)
-                        and self._delivered < entry.end
-                        and self._log
-                        and self._log[-1] is entry
-                    ):
-                        # Cancelled before its write finished: as on a plain
-                        # session, the chunk was not sent. It leaves the log,
-                        # so no replay sends it to a new session.
-                        self._log.pop()
-                        self._appended = entry.start
+                    await asyncio.shield(write)
+                except asyncio.CancelledError:
+                    if not write.done():
+                        write.add_done_callback(lambda _: self._lock.release())
+                        handed_off = True
                     raise
-                if await self._fail_oversize(entry):
-                    assert self._fatal is not None
-                    raise self._fatal
+                return
             self._enforce_cap()
+        finally:
+            if not handed_off:
+                self._lock.release()
+
+    async def _write_audio(self, entry: _Audio) -> None:
+        """Write one chunk to the live socket (under the lock)."""
+        await self._deliver(entry)
+        if await self._fail_oversize(entry):
+            assert self._fatal is not None
+            raise self._fatal
+        self._enforce_cap()
 
     async def commit_audio(self) -> str | None:
         async with self._lock:
@@ -733,9 +749,18 @@ class ContinuingSpeechSession:
                 self._failing.discard(commit_id)
                 commit = self._pending.get(commit_id)
                 if commit is not None:
+                    # Answered with commit_failed first. The final is still
+                    # evidence (covered_ms, a final on new audio), so it goes
+                    # through below like a final without an id.
                     self._log = [entry for entry in self._log if entry is not commit]
-                    return self._fail_commits([commit], "audio_fell_out_of_log")
-            if commit_id in self._pending:
+                    events.extend(
+                        self._fail_commits([commit], "audio_fell_out_of_log")
+                    )
+                    del data["commit_id"]
+                    commit_id = None
+            if commit_id is None:
+                pass
+            elif commit_id in self._pending:
                 commit = self._pending.pop(commit_id)
                 self._log = [entry for entry in self._log if entry is not commit]
             elif self._ours(commit_id):
