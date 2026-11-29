@@ -30,9 +30,15 @@ from .probe import report_leg as _report_probe_leg
 _DEFAULT_RELAY_URL = "https://router.speko.dev"
 _TERMINAL_EVENTS = {"response.completed", "error"}
 _REGISTERED_RESPONSE_LIMIT = 1024 * 1024
+# Renderings sent with a claimed attempt id (contracts graph-model-request-binding.md): every
+# cursor-v2 graph request, and cursor v3's localized say line and collect-ahead capture.
 _ATTEMPT_RENDERINGS = {
     "agent-graph/openai-responses/v2",
     "agent-graph/anthropic-messages/v2",
+    "agent-graph-localize-say/openai-responses/v1",
+    "agent-graph-localize-say/anthropic-messages/v1",
+    "agent-graph-collect-ahead/openai-responses/v1",
+    "agent-graph-collect-ahead/anthropic-messages/v1",
 }
 _REGISTERED_EVENTS = {
     "response.created",
