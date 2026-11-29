@@ -344,6 +344,10 @@ class ContinuingSpeechSession:
         self._pinned = False
         # Set when input was lost for good: the stream fails with it.
         self._fatal: GatewayError | None = None
+        # Spans of audio that fell out of the log during an outage, until no
+        # commit to come can cover them. A later commit over one fails too.
+        self._lost: list[tuple[int, int]] = []
+        self._failing: set[str] = set()
         self._queue: deque[_Audio | _Commit] = deque()
         self._draining = False
         self._drainer: asyncio.Task[None] | None = None
@@ -548,7 +552,17 @@ class ContinuingSpeechSession:
                     await self._deliver(entry)
                 except BaseException:
                     # Cancelled mid-write: the same rule, then the cancel.
-                    await self._fail_oversize(entry)
+                    if (
+                        not await self._fail_oversize(entry)
+                        and self._delivered < entry.end
+                        and self._log
+                        and self._log[-1] is entry
+                    ):
+                        # Cancelled before its write finished: as on a plain
+                        # session, the chunk was not sent. It leaves the log,
+                        # so no replay sends it to a new session.
+                        self._log.pop()
+                        self._appended = entry.start
                     raise
                 if await self._fail_oversize(entry):
                     assert self._fatal is not None
@@ -577,6 +591,15 @@ class ContinuingSpeechSession:
             self._log.append(commit)
             if commit_id is not None:
                 self._pending[commit_id] = commit
+                if any(
+                    commit.audio_from < lost_to and commit.position > lost_from
+                    for lost_from, lost_to in self._lost
+                ):
+                    # Part of its own audio fell out during an outage: its
+                    # answer cannot be the whole transcript.
+                    self._failing.add(commit_id)
+            # Later commits start here: older lost spans no longer matter.
+            self._lost = [span for span in self._lost if span[1] > self._last_commit]
             self._input.set()
             # A commit never overtakes audio queued before it.
             if self._draining:
@@ -706,6 +729,12 @@ class ContinuingSpeechSession:
         events: list[CanonicalEvent] = []
         commit_id = data.get("commit_id")
         if isinstance(commit_id, str):
+            if commit_id in self._failing:
+                self._failing.discard(commit_id)
+                commit = self._pending.get(commit_id)
+                if commit is not None:
+                    self._log = [entry for entry in self._log if entry is not commit]
+                    return self._fail_commits([commit], "audio_fell_out_of_log")
             if commit_id in self._pending:
                 commit = self._pending.pop(commit_id)
                 self._log = [entry for entry in self._log if entry is not commit]
@@ -1279,6 +1308,7 @@ class ContinuingSpeechSession:
                         "audio_fell_out_of_log",
                     )
                 )
+                self._lost.append((lost_from, lost_to))
                 self._trim = start
             self._commit_ids = ready.get("commit_ids") is True
             if not self._commit_ids:
