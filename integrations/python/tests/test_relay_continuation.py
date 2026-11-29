@@ -1065,6 +1065,52 @@ async def test_overflow_fails_only_commits_whose_own_audio_fell_out():
     await session.aclose()
 
 
+async def test_a_commit_after_a_gap_over_its_audio_fails():
+    from speko_gateway._relay_continuation import _Audio
+
+    # The first 2 s fell out of the log during the outage. A commit taken
+    # after the reconnect still covers them: it fails like a pending one.
+    session = stub_session(StubSocket())
+    session._log = [_Audio(ms(2_000), block(1) * 20)]
+    session._appended = ms(4_000)
+    events, _ = await resume(session, 2_000)
+    assert [event for event in events if event.type == "session.gap"]
+    commit_id = await session.commit_audio()
+    answered = session._on_final({"text": "the rest", "commit_id": commit_id})
+    assert [event.data for event in answered] == [
+        {"text": "", "commit_id": commit_id, "commit_failed": "audio_fell_out_of_log"}
+    ]
+    # The next commit's audio starts after the gap: it is answered normally.
+    await session.send_audio(block(3) * 10)
+    later = await session.commit_audio()
+    answered = session._on_final({"text": "fresh words", "commit_id": later})
+    assert all("commit_failed" not in event.data for event in answered)
+    await session.aclose()
+
+
+async def test_a_chunk_cancelled_before_its_write_is_not_kept():
+    class SlowSocket(StubSocket):
+        async def send_bytes(self, data: bytes) -> None:
+            await asyncio.sleep(5)
+            await super().send_bytes(data)
+
+    session = stub_session(SlowSocket())
+    sending = asyncio.create_task(session.send_audio(block(1)))
+    await asyncio.sleep(0.05)
+    sending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sending
+    # As on a plain session, a cancelled send did not send the chunk: it is
+    # not in the log, so no replay sends it to a new session.
+    assert session._appended == 0
+    assert not session._log
+    session._ws = StubSocket()
+    await session.send_audio(block(2))
+    assert session._log[0].start == 0
+    assert session._ws.sent == [block(2)]
+    await session.aclose()
+
+
 async def test_offset_is_the_replay_start_after_overflow():
     values = list(range(1, 31))
     fake = FakeRelay(final_every=100, drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 25 * BLOCK)
