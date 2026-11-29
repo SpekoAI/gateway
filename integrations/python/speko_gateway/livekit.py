@@ -626,9 +626,7 @@ class STT(stt.STT):
             provider=self._provider_name,
             credential_source=self._credential_source,
             stt_options=self._stt_options,
-            # recognize() sends one completed buffer at once, past what the
-            # continuation log holds, so it opens a plain session.
-            auto_reconnect=self._auto_reconnect and not recognize,
+            auto_reconnect=self._auto_reconnect,
             on_continuation=self._on_continuation,
         )
         if isinstance(self._client, RelaySpeechClient):

@@ -222,10 +222,16 @@ class RelaySpeechClient:
         """Open a native relay speech session.
 
         ``auto_reconnect`` is on by default: a dropped STT stream on 16-bit
-        PCM continues in a new session that replays the buffered audio; see
-        ``speko_gateway._relay_continuation``. TTS and other encodings open a
-        plain session either way. ``auto_reconnect=False`` opens a plain
-        session that fails on a drop. The setting changes the configure
+        PCM continues in a new session that replays the buffered audio and
+        drops the words already delivered at the seam; see
+        ``speko_gateway._relay_continuation``. Replayed audio is billed again,
+        as audio of the new session. ``session.gap`` marks audio whose
+        transcript cannot be trusted: the seam could not be proven, or the
+        audio fell out of the buffer. Exact seams (``covered_ms``) come only
+        from Deepgram Listen on mono PCM; other providers continue from the
+        last timed final or an overlap. TTS and other encodings open a plain
+        session either way. ``auto_reconnect=False`` opens a plain session
+        that fails on a drop. The setting changes the configure
         bytes, so an ``idempotency_key`` replayed with a different setting
         (or first used by an older client) gets ``idempotency_conflict``:
         retry with the original key and the original setting.

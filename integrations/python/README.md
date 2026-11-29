@@ -378,7 +378,8 @@ Stream continuation (STT):
 
 - `auto_reconnect` is on by default in `RelaySpeechClient.open`, the
   LiveKit `STT` and the Pipecat `SpekoSTTService`. It covers live STT on
-  `pcm_s16le`. TTS, other encodings and `recognize()` open a plain session.
+  `pcm_s16le`, LiveKit `recognize()` included. TTS and other encodings open
+  a plain session.
 - When the socket drops, the client opens a new session that continues the
   old one. It replays the buffered audio (about 15 s) from the last point the
   transcript is known to cover and drops the words it already delivered at
