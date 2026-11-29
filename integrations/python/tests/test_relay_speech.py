@@ -528,6 +528,52 @@ async def test_other_invalid_requests_do_not_fall_back(where):
     assert failure.value.status == (400 if where == "handshake" else None)
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "the session.configure frame is invalid: options.deepgram.continuation",
+        'json: unknown field "continuation"',
+    ],
+)
+async def test_a_refusal_of_a_nested_continuation_option_does_not_fall_back(message):
+    dials = []
+
+    async def handle(request):
+        dials.append(1)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(
+            {
+                "type": "error",
+                "error": {
+                    "code": "invalid_request",
+                    "message": message,
+                    "retryable": False,
+                    "request_id": f"invalid-request-{len(dials)}",
+                },
+            }
+        )
+        await ws.close()
+        return ws
+
+    nested = config()
+    nested.request["stt"] = {"provider_options": {"deepgram": {"continuation": 1}}}
+    async with server(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        try:
+            with pytest.raises(GatewayError) as failure:
+                await client.open(nested)
+        finally:
+            await client.aclose()
+    assert dials == [1]
+    assert failure.value.request_id == "invalid-request-1"
+
+
 async def test_redirect_is_refused_before_a_second_request():
     seen = []
 
