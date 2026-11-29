@@ -1109,7 +1109,7 @@ def _gap_events() -> list[CanonicalEvent]:
     ]
 
 
-async def _run_stt(session: FakeGatewaySession) -> tuple[list[Any], AsyncMock]:
+async def _run_stt(session: FakeGatewaySession) -> tuple[list[object], AsyncMock]:
     service = SpekoSTTService(FakeGatewayClient(session), sample_rate=16_000)
     service.push_frame = AsyncMock()  # type: ignore[method-assign]
     service.push_error = AsyncMock()  # type: ignore[method-assign]
@@ -1158,7 +1158,7 @@ async def test_stt_surfaces_the_stream_error_behind_a_failed_commit() -> None:
     # A provider error fails the pending commit first; the error itself, with
     # its request_id, still reaches the pipeline.
     error = GatewayError("provider failed", code="provider_error", request_id="req_x", retryable=False)
-    frames, push_error = await _run_stt(
+    _, push_error = await _run_stt(
         ScriptedSession(
             [CanonicalEvent(type="transcript.final", data={"text": "", "commit_id": "speko-c1", "commit_failed": "provider_error"})],
             error,

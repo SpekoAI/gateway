@@ -143,6 +143,9 @@ class SpekoSTTService(PipecatSTTService):
         self._session: SpeechSession | None = None
         self._receive_task: asyncio.Task[None] | None = None
         self._audio_since_commit = False
+        # Text held back after a session.gap until the next commit is
+        # answered: it may belong to an utterance whose start was lost.
+        self._held: list[Any] | None = None
 
     async def start(self, frame: StartFrame) -> None:
         await super().start(frame)
@@ -266,8 +269,18 @@ class SpekoSTTService(PipecatSTTService):
 
     async def _commit_audio(self) -> None:
         if self._session is not None and self._audio_since_commit:
-            await self._session.commit_audio()
+            commit_id = await self._session.commit_audio()
             self._audio_since_commit = False
+            if commit_id is None:
+                # No id to match the answer by: the held text cannot be
+                # judged, so it goes out as before.
+                await self._release_held()
+
+    async def _release_held(self) -> None:
+        held, self._held = self._held, None
+        for frame in held or ():
+            await self.emit_stt_usage_metrics()
+            await self.push_frame(frame)
 
     async def _receive_events(self) -> None:
         assert self._session is not None
@@ -288,27 +301,51 @@ class SpekoSTTService(PipecatSTTService):
                     continue
                 if event.type in _CONTINUATION_EVENTS:
                     await self._continuation_event(event)
+                    if event.type == "session.gap" and self._held is None:
+                        self._held = []
                     continue
                 if event.type == "transcript.final" and event.data.get("commit_failed"):
-                    # The commit was answered, but with no transcript: its
-                    # audio was lost. End the stream, as LiveKit fails the
-                    # turn: what follows lacks the utterance's start.
                     self.continuation_counts["commit_failed"] += 1
+                    reason = event.data["commit_failed"]
+                    if reason == "audio_fell_out_of_log":
+                        # Its audio was lost: end the stream, as LiveKit
+                        # fails the turn. The held text lacks the utterance's
+                        # start and is never published.
+                        self._held = None
+                        await self.push_error(
+                            f"Speko Gateway STT commit failed ({reason})",
+                            fatal=True,
+                        )
+                        return
+                    # The stream is failing or closing: keep reading, so its
+                    # own error reaches the pipeline with the exception.
                     await self.push_error(
-                        "Speko Gateway STT commit failed "
-                        f"({event.data['commit_failed']})",
-                        fatal=True,
+                        f"Speko Gateway STT commit failed ({reason})",
+                        fatal=False,
                     )
-                    return
+                    continue
                 frame = _transcription_frame(
                     event,
                     user_id=self._user_id,
                     language=self._language,
                 )
-                if frame is not None:
-                    if isinstance(frame, TranscriptionFrame):
-                        await self.emit_stt_usage_metrics()
-                    await self.push_frame(frame)
+                if frame is None:
+                    continue
+                if self._held is not None:
+                    if not isinstance(frame, TranscriptionFrame):
+                        # Interim text of a possibly broken utterance.
+                        continue
+                    self._held.append(frame)
+                    if isinstance(event.data.get("commit_id"), str):
+                        # The commit was answered: the utterance is whole.
+                        await self._release_held()
+                    continue
+                if isinstance(frame, TranscriptionFrame):
+                    await self.emit_stt_usage_metrics()
+                await self.push_frame(frame)
+            # A clean end without a commit answer: nothing proved the held
+            # text broken.
+            await self._release_held()
         except asyncio.CancelledError:
             raise
         except (GatewayError, OSError) as error:
@@ -361,7 +398,8 @@ class SpekoSTTService(PipecatSTTService):
         try:
             if graceful:
                 if self._audio_since_commit:
-                    await session.commit_audio()
+                    if await session.commit_audio() is None:
+                        await self._release_held()
                     self._audio_since_commit = False
                 await session.finish()
                 if task is not None:
