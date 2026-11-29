@@ -487,8 +487,11 @@ def test_open_docstring_covers_what_continuation_costs_and_promises():
         "Deepgram Listen",
         "mono PCM",
         "auto_reconnect=False",
+        "old default",
     ):
         assert fact in doc, fact
+    # An older client's explicit auto_reconnect=True sends the same bytes.
+    assert "older client" not in doc
 
 
 async def test_redirect_is_refused_before_a_second_request():

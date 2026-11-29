@@ -1077,9 +1077,10 @@ async def test_a_commit_after_a_gap_over_its_audio_fails():
     assert [event for event in events if event.type == "session.gap"]
     commit_id = await session.commit_audio()
     answered = session._on_final({"text": "the rest", "commit_id": commit_id})
-    assert [event.data for event in answered] == [
-        {"text": "", "commit_id": commit_id, "commit_failed": "audio_fell_out_of_log"}
-    ]
+    assert answered[0].data == {
+        "text": "", "commit_id": commit_id, "commit_failed": "audio_fell_out_of_log"
+    }
+    assert all("commit_id" not in event.data for event in answered[1:])
     # The next commit's audio starts after the gap: it is answered normally.
     await session.send_audio(block(3) * 10)
     later = await session.commit_audio()
@@ -1088,11 +1089,19 @@ async def test_a_commit_after_a_gap_over_its_audio_fails():
     await session.aclose()
 
 
-async def test_a_chunk_cancelled_before_its_write_is_not_kept():
+@pytest.mark.parametrize("stall", ["before_write", "in_drain"])
+async def test_a_cancelled_send_still_finishes_its_write(stall):
+    # aiohttp hands a frame to the transport before its first await (the
+    # drain), so a cancel cannot take the bytes back. The write runs on and
+    # its own outcome decides the chunk: here it succeeds, so the chunk is
+    # delivered and keeps its place on the timeline.
     class SlowSocket(StubSocket):
         async def send_bytes(self, data: bytes) -> None:
-            await asyncio.sleep(5)
-            await super().send_bytes(data)
+            if stall == "in_drain":
+                await super().send_bytes(data)
+            await asyncio.sleep(0.2)
+            if stall == "before_write":
+                await super().send_bytes(data)
 
     session = stub_session(SlowSocket())
     sending = asyncio.create_task(session.send_audio(block(1)))
@@ -1100,14 +1109,74 @@ async def test_a_chunk_cancelled_before_its_write_is_not_kept():
     sending.cancel()
     with pytest.raises(asyncio.CancelledError):
         await sending
-    # As on a plain session, a cancelled send did not send the chunk: it is
-    # not in the log, so no replay sends it to a new session.
-    assert session._appended == 0
-    assert not session._log
-    session._ws = StubSocket()
     await session.send_audio(block(2))
-    assert session._log[0].start == 0
-    assert session._ws.sent == [block(2)]
+    assert session._ws.sent == [block(1), block(2)]
+    assert [entry.start for entry in session._log] == [0, BLOCK]
+    assert session._delivered == 2 * BLOCK
+    await session.aclose()
+
+
+async def test_a_send_cancelled_during_a_reconnect_still_replays_its_chunk():
+    # The socket drops under a write and the caller cancels it while the
+    # reader waits to dial: the chunk was not delivered, so the new session
+    # gets it; it never opens with nothing to replay.
+    fake = FakeRelay()
+    events: list[Any] = []
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+            session._limits = FAST
+
+            async def read() -> None:
+                async for event in session.events():
+                    events.append(event)
+                    if event.type == "session.continued":
+                        return
+
+            reader = asyncio.create_task(read())
+            await asyncio.sleep(0.05)
+            socket = session._ws
+
+            async def failing(_data):
+                await socket.close()
+                await asyncio.sleep(0.3)
+                raise ConnectionResetError("socket gone")
+
+            socket.send_bytes = failing
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await asyncio.wait_for(session.send_audio(block(1) * 5), 0.1)
+            await asyncio.wait_for(reader, 3)
+        finally:
+            await client.aclose()
+    continued = [event for event in events if event.type == "session.continued"]
+    assert continued and continued[0].data["replayed_ms"] > 0
+
+
+async def test_a_failed_commit_still_moves_the_replay_point_and_resets_attempts():
+    from speko_gateway._relay_continuation import _Audio
+
+    session = stub_session(StubSocket())
+    session._log = [_Audio(ms(2_000), block(1) * 20)]
+    session._appended = ms(4_000)
+    await resume(session, 2_000)
+    await session.send_audio(block(3) * 10)
+    commit_id = await session.commit_audio()
+    await asyncio.sleep(0.3)  # the replay and the new audio go out
+    session._attempts = 2
+    answered = session._on_final(
+        {"text": "the rest", "commit_id": commit_id, "covered_ms": 4_900,
+         "segments": [{"text": "the rest", "start_ms": 4_100, "end_ms": 4_900}]}
+    )
+    assert answered[0].data == {
+        "text": "", "commit_id": commit_id, "commit_failed": "audio_fell_out_of_log"
+    }
+    assert all("commit_id" not in event.data for event in answered[1:])
+    # The final is still evidence: covered_ms moves the replay point and a
+    # final on new audio starts a new outage budget.
+    assert session._trim > ms(4_000)
+    assert session._attempts == 0
     await session.aclose()
 
 
