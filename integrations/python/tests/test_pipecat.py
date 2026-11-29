@@ -1086,6 +1086,89 @@ async def test_stt_surfaces_continuation_and_failed_commits() -> None:
         await service.cleanup()
 
 
+class ScriptedSession(FakeGatewaySession):
+    """Yields its events, then raises the given error, if any."""
+
+    def __init__(self, events: list[CanonicalEvent], error: BaseException | None = None) -> None:
+        super().__init__(events)
+        self.error = error
+        self.recovering = False
+
+    async def events(self) -> AsyncIterator[CanonicalEvent]:
+        for event in self._events:
+            yield event
+        if self.error is not None:
+            raise self.error
+
+
+def _gap_events() -> list[CanonicalEvent]:
+    return [
+        CanonicalEvent(type="session.reconnecting", data={"cause": "socket_closed"}),
+        CanonicalEvent(type="session.continued", data={"request_id": "req_1", "route": {}, "replayed_ms": 900, "exact": False}),
+        CanonicalEvent(type="session.gap", data={"from_ms": 0, "to_ms": 400}),
+    ]
+
+
+async def _run_stt(session: FakeGatewaySession) -> tuple[list[Any], AsyncMock]:
+    service = SpekoSTTService(FakeGatewayClient(session), sample_rate=16_000)
+    service.push_frame = AsyncMock()  # type: ignore[method-assign]
+    service.push_error = AsyncMock()  # type: ignore[method-assign]
+    try:
+        await service._connect()
+        await service._receive_task
+        return [call.args[0] for call in service.push_frame.await_args_list], service.push_error
+    finally:
+        await service.cleanup()
+
+
+async def test_stt_holds_text_after_a_gap_until_the_commit_fails() -> None:
+    # The rest of an utterance whose start was lost arrives before the VAD
+    # commits it: it is never published, and the failed commit ends the stream.
+    frames, push_error = await _run_stt(
+        ScriptedSession(
+            [
+                *_gap_events(),
+                CanonicalEvent(type="transcript.final", data={"text": "rest of it"}),
+                CanonicalEvent(type="transcript.final", data={"text": "", "commit_id": "speko-c1", "commit_failed": "audio_fell_out_of_log"}),
+            ]
+        )
+    )
+    assert not [frame for frame in frames if isinstance(frame, TranscriptionFrame)]
+    push_error.assert_awaited_once()
+    assert push_error.await_args.kwargs["fatal"] is True
+
+
+async def test_stt_releases_held_text_when_the_commit_is_answered() -> None:
+    # A gap that spared this utterance: its commit is answered, and the held
+    # text goes out in order before the answer.
+    frames, push_error = await _run_stt(
+        ScriptedSession(
+            [
+                *_gap_events(),
+                CanonicalEvent(type="transcript.final", data={"text": "first part"}),
+                CanonicalEvent(type="transcript.final", data={"text": "second part", "commit_id": "speko-c1"}),
+            ]
+        )
+    )
+    assert [frame.text for frame in frames if isinstance(frame, TranscriptionFrame)] == ["first part", "second part"]
+    push_error.assert_not_awaited()
+
+
+async def test_stt_surfaces_the_stream_error_behind_a_failed_commit() -> None:
+    # A provider error fails the pending commit first; the error itself, with
+    # its request_id, still reaches the pipeline.
+    error = GatewayError("provider failed", code="provider_error", request_id="req_x", retryable=False)
+    frames, push_error = await _run_stt(
+        ScriptedSession(
+            [CanonicalEvent(type="transcript.final", data={"text": "", "commit_id": "speko-c1", "commit_failed": "provider_error"})],
+            error,
+        )
+    )
+    fatal = [call for call in push_error.await_args_list if call.kwargs.get("fatal")]
+    assert len(fatal) == 1
+    assert fatal[0].kwargs["exception"] is error
+
+
 async def test_stt_finish_waits_while_the_stream_is_continued(monkeypatch: pytest.MonkeyPatch) -> None:
     from speko_gateway import pipecat
 
