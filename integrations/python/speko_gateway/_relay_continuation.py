@@ -703,6 +703,7 @@ class ContinuingSpeechSession:
         try:
             while True:
                 cause = "socket_closed"
+                relay_error: GatewayError | None = None
                 messages = self._ws.__aiter__()
                 try:
                     while True:
@@ -728,7 +729,8 @@ class ContinuingSpeechSession:
                             code = error.get("code")
                             if error.get("retryable") is True and code not in _NEVER_RETRY:
                                 cause = str(code or "error")
-                                self._last_request_id = _relay_error(payload).request_id
+                                relay_error = _relay_error(payload)
+                                self._last_request_id = relay_error.request_id
                                 break
                             raise _relay_error(payload)
                         if kind == "session.closed":
@@ -755,7 +757,7 @@ class ContinuingSpeechSession:
                     cause = "socket_error"
                 if self._closed:
                     return
-                async for event in self._recover(cause):
+                async for event in self._recover(cause, relay_error):
                     yield event
         except Exception as error:
             # Whatever ends the stream, every commit still waiting is answered.
@@ -1227,7 +1229,9 @@ class ContinuingSpeechSession:
             retryable=False,
         )
 
-    async def _recover(self, cause: str) -> AsyncIterator[CanonicalEvent]:
+    async def _recover(
+        self, cause: str, relay_error: GatewayError | None = None
+    ) -> AsyncIterator[CanonicalEvent]:
         if self._fatal is not None:
             raise self._fatal
         self._live, self._recovering = False, True
@@ -1248,7 +1252,9 @@ class ContinuingSpeechSession:
             if self._client_closed:
                 raise _client_closed_error()
             if self._finishing:
-                raise GatewayError(
+                # Nothing left to continue: the relay's own error, when it
+                # sent one, is what ended the stream.
+                raise relay_error or GatewayError(
                     "Relay speech ended without final usage", retryable=False
                 )
             self._input.clear()

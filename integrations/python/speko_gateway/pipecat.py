@@ -201,6 +201,8 @@ class SpekoSTTService(PipecatSTTService):
     async def _connect(self) -> None:
         if self._session is not None:
             return
+        # Held text belongs to the session it came from.
+        self._held = None
         # Native relay readiness is its actual session.ready admission.
         if not isinstance(self._client, RelaySpeechClient):
             await self._client.wait_until_ready(timeout=self._ready_timeout)
@@ -351,9 +353,9 @@ class SpekoSTTService(PipecatSTTService):
                 if isinstance(frame, TranscriptionFrame):
                     await self.emit_stt_usage_metrics()
                 await self.push_frame(frame)
-            # A clean end without a commit answer: nothing proved the held
-            # text broken.
-            await self._release_held()
+            # A clean end (a cancel, or the relay closing) before any commit
+            # answered the held text: it is never published.
+            self._held = None
         except asyncio.CancelledError:
             raise
         except (GatewayError, OSError) as error:
