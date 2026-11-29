@@ -702,6 +702,40 @@ async def test_a_cancelled_large_write_does_not_continue():
     assert not [event for event in events if event.type == "session.continued"]
 
 
+async def test_a_cancelled_large_write_on_an_open_socket_fails_the_stream():
+    # The caller gives up on the oversize write while the socket is still
+    # open: the stream fails at once, and finish() cannot report success.
+    chunk = block(0) * 460
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+            session._limits = FAST
+
+            async def read() -> None:
+                async for _ in session.events():
+                    pass
+
+            reader = asyncio.create_task(read())
+            await asyncio.sleep(0.05)
+
+            async def hung(_data):
+                await asyncio.sleep(5)
+
+            session._ws.send_bytes = hung
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await asyncio.wait_for(session.send_audio(chunk), 0.1)
+            with pytest.raises(GatewayError, match="too far behind"):
+                await asyncio.wait_for(reader, 2)
+            with pytest.raises(GatewayError):
+                await session.finish()
+        finally:
+            await client.aclose()
+    assert len(fake.dials) == 1
+
+
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3

@@ -397,7 +397,13 @@ async def test_native_refusals_and_lost_terminal_usage_do_not_retry_or_leak_cont
 
 @pytest.mark.parametrize(
     "refusal",
-    ["handshake-402", "frame-invalid-request", "frame-names-continuation", "proxy-502"],
+    [
+        "handshake-402",
+        "frame-invalid-request",
+        "frame-names-continuation",
+        "proxy-502",
+        "proxy-200",
+    ],
 )
 async def test_a_refused_open_raises_the_same_error_both_ways(refusal):
     # A refused first open raises the relay's own error, unchanged, after one
@@ -419,6 +425,9 @@ async def test_a_refused_open_raises_the_same_error_both_ways(refusal):
         dials.append(1)
         if refusal == "proxy-502":
             return web.Response(status=502, text="bad gateway")
+        if refusal == "proxy-200":
+            # A proxy that answers without upgrading the socket.
+            return web.Response(status=200, text="ok")
         if refusal == "handshake-402":
             return web.json_response(envelope("insufficient_credit", "private"), status=402)
         ws = web.WebSocketResponse()
@@ -463,6 +472,7 @@ async def test_a_refused_open_raises_the_same_error_both_ways(refusal):
         "frame-invalid-request": ("invalid_request", None, "refused-1"),
         "frame-names-continuation": ("invalid_request", None, "refused-1"),
         "proxy-502": ("http_502", 502, ""),
+        "proxy-200": ("http_200", 200, ""),
     }[refusal]
     assert seen[True][1:4] == expected
 
