@@ -218,6 +218,15 @@ class LiveKitTTSStream:
                 )
 
 
+def _commit_failed() -> GatewayError:
+    return GatewayError(
+        "Speko Gateway STT commit failed",
+        code="commit_failed",
+        source="relay",
+        retryable=False,
+    )
+
+
 class LiveKitSTTStream:
     def __init__(
         self,
@@ -268,6 +277,7 @@ class LiveKitSTTStream:
         await self._session.aclose()
 
     async def events(self) -> AsyncIterator[LiveKitSpeechEvent]:
+        failed_commit = False
         async for event in self._session.events():
             if event.type == "error":
                 raise _stream_error(event)
@@ -289,17 +299,19 @@ class LiveKitSTTStream:
                 yield LiveKitSpeechEvent(type=event.type)
                 continue
             if event.type == "transcript.final" and event.data.get("commit_failed"):
-                # A commit answered without its transcript: its audio was lost.
-                # Fail the turn rather than finish it with words missing.
+                # A commit answered without its transcript. Lost audio fails
+                # the turn now rather than finish it with words missing. A
+                # stream that is failing raises its own error next, which
+                # wins; a clean end still fails the turn below.
                 self.continuation_counts["commit_failed"] += 1
-                raise GatewayError(
-                    "Speko Gateway STT commit failed",
-                    code="commit_failed",
-                    source="relay",
-                    retryable=False,
-                )
+                if event.data["commit_failed"] == "audio_fell_out_of_log":
+                    raise _commit_failed()
+                failed_commit = True
+                continue
             for mapped in _speech_events(event, local_speakers=self._local_speakers):
                 yield self._scoped(mapped)
+        if failed_commit:
+            raise _commit_failed()
 
     def _continuation_event(self, event: CanonicalEvent) -> None:
         self.continuation_counts[event.type] += 1

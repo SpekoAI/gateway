@@ -14,6 +14,7 @@ import logging
 import re
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 from urllib.parse import urlsplit
@@ -151,6 +152,9 @@ class RelaySpeechClient:
         self._api_key = api_key
         self._platform_session_id = session_id
         self._setup_timeout = setup_timeout
+        # Continuing sessions to end when the client closes: one with no
+        # audio would otherwise wait for input forever.
+        self._continuing: weakref.WeakSet[ContinuingSpeechSession] = weakref.WeakSet()
         trace = aiohttp.TraceConfig()
 
         async def reject_redirect(*_: Any) -> None:
@@ -210,6 +214,8 @@ class RelaySpeechClient:
         )
 
     async def aclose(self) -> None:
+        for session in list(self._continuing):
+            session.client_closed()
         await self._session.close()
 
     async def open(
@@ -217,7 +223,7 @@ class RelaySpeechClient:
         config: SessionConfig,
         *,
         idempotency_key: str | None = None,
-        auto_reconnect: bool = True,
+        auto_reconnect: bool | None = None,
     ) -> RelaySpeechSession | ContinuingSpeechSession:
         """Open a native relay speech session.
 
@@ -231,11 +237,12 @@ class RelaySpeechClient:
         from Deepgram Listen on mono PCM; other providers continue from the
         last timed final or an overlap. TTS and other encodings open a plain
         session either way. ``auto_reconnect=False`` opens a plain session
-        that fails on a drop. The setting changes the configure
-        bytes, so an ``idempotency_key`` replayed with the other setting
-        gets ``idempotency_conflict``: retry with the original key and the
-        original setting. A key first used on the old default (no argument,
-        which was off) retries with ``auto_reconnect=False``.
+        that fails on a drop. The setting changes the configure bytes, and
+        the relay ties an ``idempotency_key`` to them. So an open that passes
+        its own ``idempotency_key`` and no ``auto_reconnect`` keeps the old
+        default (a plain session): a retry of an open sent before the upgrade
+        matches. Pass ``auto_reconnect=True`` with a key to continue; a key
+        replayed with the other setting gets ``idempotency_conflict``.
         """
         if config.kind not in _EVENTS:
             raise ValueError("RelaySpeechClient supports only STT and TTS")
@@ -272,6 +279,11 @@ class RelaySpeechClient:
             configure["voice"] = request.get("voice", "")
         if request.get(config.kind):
             configure["options"] = request[config.kind]
+        if auto_reconnect is None:
+            # On by default. An open with the caller's own idempotency_key may
+            # retry one sent before the upgrade: its configure bytes stay as
+            # they were unless the caller asks for continuation.
+            auto_reconnect = idempotency_key is None
         media = config.media or {}
         if (
             auto_reconnect
@@ -377,7 +389,7 @@ class RelaySpeechClient:
             raise unknown.error or GatewayError(
                 "Relay speech connection failed", retryable=False
             ) from None
-        return ContinuingSpeechSession(
+        session = ContinuingSpeechSession(
             dial=dial,
             configure=configure,
             websocket=websocket,
@@ -390,6 +402,8 @@ class RelaySpeechClient:
             sample_rate=media["sample_rate_hz"],
             channels=media["channels"],
         )
+        self._continuing.add(session)
+        return session
 
     async def _dial(
         self,

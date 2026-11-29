@@ -130,6 +130,10 @@ async def _abandon(dial: asyncio.Future[Any]) -> None:
         pass
 
 
+def _client_closed_error() -> GatewayError:
+    return GatewayError("Relay speech client is closed", retryable=False)
+
+
 def _retrieve(task: asyncio.Future[Any]) -> None:
     """Mark a background write's outcome as seen; send_audio or the stream
     reports it."""
@@ -371,6 +375,8 @@ class ContinuingSpeechSession:
         self._failing: set[str] = set()
         # The reader's dial in flight, which aclose() cancels.
         self._dialing: asyncio.Future[Any] | None = None
+        # The client that dials new sessions has closed.
+        self._client_closed = False
         self._queue: deque[_Audio | _Commit] = deque()
         self._draining = False
         self._drainer: asyncio.Task[None] | None = None
@@ -660,6 +666,14 @@ class ContinuingSpeechSession:
             if not self._recovering:
                 await self._send_control({"type": "session.close"})
             # Otherwise the replay closes the session once it has caught up.
+
+    def client_closed(self) -> None:
+        """The client closed: no new session can be opened, so the reader
+        fails at its next reconnect, or now if it is waiting for audio."""
+        self._client_closed = True
+        self._input.set()
+        if self._dialing is not None:
+            self._dialing.cancel()
 
     async def aclose(self) -> None:
         self._closed = True
@@ -1216,6 +1230,8 @@ class ContinuingSpeechSession:
                 return
             if self._fatal is not None:
                 raise self._fatal
+            if self._client_closed:
+                raise _client_closed_error()
             if self._finishing:
                 raise GatewayError(
                     "Relay speech ended without final usage", retryable=False
@@ -1228,6 +1244,8 @@ class ContinuingSpeechSession:
             pass
         if self._fatal is not None:
             raise self._fatal
+        if self._client_closed:
+            raise _client_closed_error()
         if self._closed:
             return
         # One budget per outage: repeated drops share it until a final on new
@@ -1246,6 +1264,8 @@ class ContinuingSpeechSession:
             while True:
                 if self._closed:
                     return
+                if self._client_closed:
+                    raise _client_closed_error()
                 remaining = self._deadline - time.monotonic()
                 if remaining <= 0:
                     raise self._give_up("outage_timeout", cause)
@@ -1257,6 +1277,8 @@ class ContinuingSpeechSession:
                         configure, key, remaining
                     )
                 except DialCancelled:
+                    if self._client_closed and not self._closed:
+                        raise _client_closed_error() from None
                     return
                 except (DialUnknown, *_TIMEOUTS) as error:
                     if not isinstance(error, DialUnknown) and (

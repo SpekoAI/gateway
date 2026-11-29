@@ -329,16 +329,18 @@ class SpekoSTTService(PipecatSTTService):
                     user_id=self._user_id,
                     language=self._language,
                 )
-                if frame is None:
-                    continue
                 if self._held is not None:
-                    if not isinstance(frame, TranscriptionFrame):
-                        # Interim text of a possibly broken utterance.
-                        continue
-                    self._held.append(frame)
-                    if isinstance(event.data.get("commit_id"), str):
-                        # The commit was answered: the utterance is whole.
+                    if isinstance(frame, TranscriptionFrame):
+                        self._held.append(frame)
+                    # Interim text of a possibly broken utterance is dropped.
+                    if event.type == "transcript.final" and isinstance(
+                        event.data.get("commit_id"), str
+                    ):
+                        # The commit was answered, with or without words of
+                        # its own: the utterance is whole.
                         await self._release_held()
+                    continue
+                if frame is None:
                     continue
                 if isinstance(frame, TranscriptionFrame):
                     await self.emit_stt_usage_metrics()

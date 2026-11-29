@@ -404,14 +404,13 @@ Stream continuation (STT):
 - A refused first open raises the relay's own error (status, code,
   request_id), the same as with `auto_reconnect=False`.
 - The setting changes the `session.configure` bytes, and the relay ties an
-  `idempotency_key` to those bytes. A retry of the same open with a
-  different setting gets `idempotency_conflict`. That includes a retry, after
-  upgrading, of an open first sent by an older client. To retry the same
-  operation, keep the original key and the original setting. An open that
-  relied on the old default (no `auto_reconnect` argument) retries with
-  `auto_reconnect=False`. One that passed `auto_reconnect=True` keeps it. A
+  `idempotency_key` to those bytes. An open that passes its own
+  `idempotency_key` and no `auto_reconnect` argument keeps the old default
+  (a plain session), so a retry of an open sent before the upgrade matches.
+  Pass `auto_reconnect=True` with a key to continue. A retry with the other
+  setting gets `idempotency_conflict`: keep the original key and setting. A
   new key is a new request: it starts new billable work and does not resume
-  the old one.
+  the old one. The LiveKit and Pipecat classes pass no key, so they continue.
 
 How LiveKit STT behaves:
 
