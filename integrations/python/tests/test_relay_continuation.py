@@ -210,6 +210,7 @@ async def run(
     commits: tuple[int, ...] = (),
     limits: Limits = FAST,
     pace: float = 0.002,
+    reconnect: bool | None = True,
 ) -> tuple[list[Any], list[str], ContinuingSpeechSession]:
     """Stream the blocks, commit after the given block indexes, finish, and
     return every event and every commit id."""
@@ -223,7 +224,7 @@ async def run(
             base_url=origin,
         )
         try:
-            session = await client.open(config(), auto_reconnect=True)
+            session = await client.open(config(), auto_reconnect=reconnect)
             assert isinstance(session, ContinuingSpeechSession)
             session._limits = limits
 
@@ -275,6 +276,60 @@ def assert_commits_once(events: list[Any], commit_ids: list[str]) -> None:
 
 
 VALUES = list(range(1, 41))  # 4 s, 40 distinct words
+
+
+async def test_by_default_an_exact_session_continues():
+    # Deepgram-like: finals carry covered_ms, so the default continues.
+    fake = FakeRelay(drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 15 * BLOCK)
+    events, _, _ = await run(fake, VALUES, reconnect=None)
+    assert words(events) == expected(VALUES)
+    assert [event.data["exact"] for event in events if event.type == "session.continued"] == [True]
+
+
+async def test_by_default_a_session_without_covered_ms_fails_like_a_plain_one():
+    # No covered_ms before the drop: the default does not continue. The
+    # stream fails as a plain session's does, with no continuation events
+    # and no new dial.
+    fake = FakeRelay(covered=False, drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 15 * BLOCK)
+    with pytest.raises(GatewayError, match="ended without final usage"):
+        await run(fake, VALUES, reconnect=None)
+    assert len(fake.dials) == 1
+
+
+async def test_by_default_a_relay_error_without_covered_ms_ends_the_stream():
+    # A retryable relay error before any covered_ms: the relay's own error
+    # ends the stream, as on a plain session, and no commit_failed goes out.
+    socket = StubSocket([
+        {"type": "transcript.final", "text": "words"},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = ContinuingSpeechSession(
+        dial=None,  # type: ignore[arg-type]
+        configure={"type": "session.configure"},
+        websocket=socket,  # type: ignore[arg-type]
+        ready=READY,
+        metadata={"request_id": "req_0", "route": {"provider": "fixture"}},
+        sample_rate=RATE,
+        channels=1,
+        limits=FAST,
+        exact_only=True,
+    )
+    await session.send_audio(block(1))
+    await session.commit_audio()
+    seen = []
+    with pytest.raises(GatewayError) as failure:
+        async for event in session.events():
+            seen.append(event)
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert [event.type for event in seen] == ["transcript.final"]
+
+
+async def test_explicit_auto_reconnect_continues_without_covered_ms():
+    fake = FakeRelay(covered=False, drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 15 * BLOCK)
+    events, _, _ = await run(fake, VALUES, reconnect=True)
+    assert [event for event in events if event.type == "session.continued"]
+    assert len(fake.dials) == 2
 
 
 async def test_no_drop_baseline():
@@ -1496,6 +1551,26 @@ async def test_an_empty_answer_without_covered_ms_keeps_the_replay_point():
     commit_id = await session.commit_audio()
     session._on_final({"text": "", "commit_id": commit_id})
     assert session._trim == 0
+    await session.aclose()
+
+
+async def test_in_a_covered_session_only_covered_ms_moves_the_replay_point():
+    # The stream has covered_ms and the new session confirmed continuation:
+    # a final without covered_ms, timed or not, never moves the replay point.
+    session = stub_session(StubSocket())
+    for _ in range(30):
+        await session.send_audio(block(1))
+    session._on_final({"text": "w1", "covered_ms": 1_000})
+    assert session._trim == ms(1_000)
+    session._live, session._recovering = False, True
+    await resume(session, 1_000)
+    for _ in range(100):
+        if session._delivered == ms(3_000):
+            break
+        await asyncio.sleep(0.01)
+    session._on_final({"text": "more words", "segments": [seg("more words", 1_000, 2_500)]})
+    session._on_final({"text": "untimed words"})
+    assert session._trim == ms(1_000)
     await session.aclose()
 
 
