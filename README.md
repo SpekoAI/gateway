@@ -184,6 +184,7 @@ without a restart.
 | `SPEKO_WORKLOAD_ID` | unset | Stable ID of the agent or service that uses this Gateway |
 | `SPEKO_WORKLOAD_TYPE` | `agent` when an ID is set | Workload category in the Speko dashboard |
 | `SPEKO_INSTANCE_HEARTBEAT_INTERVAL` | `20s` | How often a managed Gateway reports its session counts |
+| `SPEKO_DRAIN_TIMEOUT` | `20s` | On SIGTERM, how long open sessions may finish before they are aborted and their usage is reported. Keep it at least 10 s below your orchestrator's grace period (Kubernetes `terminationGracePeriodSeconds`, default 30 s) |
 | `SPEKO_WARM_PLAN_TARGET` | `4` | Session plans kept ready per route. `0` turns prefetching off |
 | `SPEKO_WARM_ROUTES` | unset | Routes to prefetch at startup |
 | `SPEKO_WARM_TTS_MAX_CHARACTERS` | `100000` | Character allowance of prefetched TTS plans |

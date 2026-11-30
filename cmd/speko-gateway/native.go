@@ -65,5 +65,5 @@ func runNative() error {
 	process, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	log.Printf("routing=native-relay")
-	return serveGateway(process, server, listener, nil, nil, 0, nil)
+	return serveGateway(process, server, listener, nil, nil, 0, nil, 30*time.Second)
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -340,7 +341,9 @@ func (s *Server) BeginDrain() {
 }
 
 // Drain stops new session creation, allows existing sessions to finish, and
-// returns once all are gone or ctx expires. Existing WebSockets remain active.
+// returns once all are gone or ctx expires. Existing WebSockets remain active
+// until then. On ctx expiry, open sessions are aborted (recording
+// usage.finalized) before Drain returns.
 func (s *Server) Drain(ctx context.Context) error {
 	s.BeginDrain()
 	s.mu.Lock()
@@ -350,8 +353,25 @@ func (s *Server) Drain(ctx context.Context) error {
 	case <-drained:
 		return nil
 	case <-ctx.Done():
+		if aborted := s.abortOpenSessions(); aborted > 0 {
+			log.Printf("drain timed out; aborted %d open sessions to finalize their usage", aborted)
+		}
 		return ctx.Err()
 	}
+}
+
+// abortOpenSessions aborts every registered session and returns the count.
+func (s *Server) abortOpenSessions() int {
+	s.mu.Lock()
+	open := make([]*runtimepkg.Session, 0, len(s.sessions))
+	for _, local := range s.sessions {
+		open = append(open, local.session)
+	}
+	s.mu.Unlock()
+	for _, session := range open {
+		session.Abort()
+	}
+	return len(open)
 }
 
 func (s *Server) health(writer http.ResponseWriter, _ *http.Request) {

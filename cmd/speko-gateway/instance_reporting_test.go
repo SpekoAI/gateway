@@ -228,7 +228,9 @@ func TestServingGatewayClosesLifetimeOnEveryExit(t *testing.T) {
 			done := make(chan error, 1)
 			warmStopped := make(chan struct{})
 			warm := func(ctx context.Context) { <-ctx.Done(); close(warmStopped) }
-			go func() { done <- serveGateway(ctx, server, listener, reporter, heartbeat, time.Millisecond, warm) }()
+			go func() {
+				done <- serveGateway(ctx, server, listener, reporter, heartbeat, time.Millisecond, warm, defaultDrainTimeout)
+			}()
 			select {
 			case <-first:
 			case <-time.After(5 * time.Second):

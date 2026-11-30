@@ -18,7 +18,11 @@ type gatewayProcess interface {
 	Drain(context.Context) error
 }
 
-func serveGateway(ctx context.Context, server gatewayProcess, listener net.Listener, reporter *instanceReporter, heartbeat func() controlplane.InstanceHeartbeat, interval time.Duration, warm func(context.Context)) error {
+// defaultDrainTimeout stays under Kubernetes' default 30 s grace period so
+// the rest of shutdown finishes before SIGKILL.
+const defaultDrainTimeout = 20 * time.Second
+
+func serveGateway(ctx context.Context, server gatewayProcess, listener net.Listener, reporter *instanceReporter, heartbeat func() controlplane.InstanceHeartbeat, interval time.Duration, warm func(context.Context), drainTimeout time.Duration) error {
 	background, cancel := context.WithCancel(ctx)
 	defer cancel()
 	serveErrors, serveDone := make(chan error, 1), make(chan struct{})
@@ -62,7 +66,7 @@ func serveGateway(ctx context.Context, server gatewayProcess, listener net.Liste
 		}
 		finalCancel()
 	}
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
 	drainErr := server.Drain(drainCtx)
 	drainCancel()
 	if reporter != nil {
