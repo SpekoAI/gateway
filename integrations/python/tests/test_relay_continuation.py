@@ -1078,6 +1078,75 @@ async def test_an_unknown_terminal_relay_code_reaches_neither_the_error_nor_comm
     assert failed and all("made_up_code" not in reason for reason in failed)
 
 
+async def test_a_commit_failed_field_from_the_relay_never_reaches_the_app():
+    # commit_failed is the SDK's own marker, not part of the Router schema:
+    # one sent by the relay is dropped, so it can neither be logged nor end
+    # an integration's stream.
+    socket = StubSocket([
+        {"type": "transcript.final", "text": "words", "commit_failed": "audio_fell_out_of_log\nforged"},
+    ])
+    session = stub_session(socket)
+    events = session.events()
+    first = await events.__anext__()
+    await events.aclose()
+    assert first.type == "transcript.final"
+    assert "commit_failed" not in first.data
+
+
+async def test_continuation_events_carry_only_the_requested_provider_and_model():
+    # region and attempt_id are free-form Router text that integrations log:
+    # events carry only provider and model, which admission checked against
+    # the request.
+    session = stub_session(StubSocket())
+    await session.send_audio(block(1))
+    ready = {
+        **READY,
+        "request_id": "req_1",
+        "route": {"provider": "fixture", "model": "m", "region": "any~text", "attempt_id": "free=form"},
+    }
+    session._live, session._recovering = False, True
+    events, _ = await resume(session, 0, ready)
+    continued = [event for event in events if event.type == "session.continued"]
+    assert continued[0].data["route"] == {"provider": "fixture", "model": "m"}
+    await session.aclose()
+
+
+async def test_reading_after_a_failed_write_is_bounded_in_total():
+    # A steady stream of frames after a write timed out must not hold the
+    # reconnect off: the drain window is one deadline, not one per frame.
+    class Chatty(StubSocket):
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            await asyncio.Event().wait()
+
+        async def _messages(self):
+            while not self.closed:
+                await asyncio.sleep(0.1)
+                yield aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps({"type": "usage.updated", "usage": {}}), None)
+            yield aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, None, None)
+
+    session = stub_session(Chatty(), write_timeout=0.05)
+    reconnecting = asyncio.Event()
+
+    async def read() -> None:
+        async for event in session.events():
+            if event.type == "session.reconnecting":
+                reconnecting.set()
+                return
+
+    reader = asyncio.create_task(read())
+    loop = asyncio.get_running_loop()
+    await session.send_audio(block(1))
+    dropped = loop.time()
+    try:
+        await asyncio.wait_for(reconnecting.wait(), 2)
+        assert loop.time() - dropped < 0.5
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        await session.aclose()
+
+
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3
