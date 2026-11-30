@@ -1324,6 +1324,47 @@ async def test_stt_drops_held_text_paused_inside_push_frame_when_cancel_begins()
         await service.cleanup()
 
 
+async def test_stt_stops_the_reader_before_pipecat_waits_on_its_process_task_at_cancel() -> None:
+    # Pipecat's CancelFrame handling first waits for the frame processing
+    # task to stop, and only then calls cancel(). A held-text release already
+    # inside push_frame must not finish meanwhile and reach the next processor.
+    from pipecat.frames.frames import CancelFrame
+
+    class Stuck(ScriptedSession):
+        async def events(self) -> AsyncIterator[CanonicalEvent]:
+            async for event in super().events():
+                yield event
+            await asyncio.Event().wait()
+
+    session = Stuck([
+        *_gap_events(),
+        CanonicalEvent(type="transcript.final", data={"text": "held part"}),
+        CanonicalEvent(type="transcript.final", data={"text": "answer", "commit_id": "speko-c1"}),
+    ])
+    service = SpekoSTTService(FakeGatewayClient(session), sample_rate=16_000)
+    service.push_error = AsyncMock()  # type: ignore[method-assign]
+    delivered: list[str] = []
+    pushing = asyncio.Event()
+
+    async def push_frame(frame: object, *args: object, **kwargs: object) -> None:
+        if isinstance(frame, TranscriptionFrame):
+            pushing.set()
+            await asyncio.sleep(0.05)
+            delivered.append(frame.text)
+
+    async def slow_process_task_cancel() -> None:
+        await asyncio.sleep(0.1)
+
+    service.push_frame = push_frame  # type: ignore[method-assign]
+    service._FrameProcessor__cancel_process_task = slow_process_task_cancel  # type: ignore[attr-defined]
+    try:
+        await service._connect()
+        await asyncio.wait_for(pushing.wait(), 1)
+        await service.process_frame(CancelFrame(), FrameDirection.DOWNSTREAM)
+        assert delivered == []
+    finally:
+        await service.cleanup()
+
 async def test_stt_restart_does_not_carry_held_text_into_the_new_session() -> None:
     class StuckSession(ScriptedSession):
         async def events(self) -> AsyncIterator[CanonicalEvent]:

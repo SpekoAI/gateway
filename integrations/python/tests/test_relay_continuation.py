@@ -1007,6 +1007,77 @@ async def test_continuation_events_carry_only_the_schema_route():
     await session.aclose()
 
 
+async def test_a_first_replay_write_timeout_keeps_messages_already_received():
+    # After a drop, the first replay write on the new session times out while
+    # its final covering the replay and the relay's error already arrived.
+    # They are not discarded: nothing is replayed again after finish() and
+    # the relay's own error ends the stream.
+    class HungWithMessages(StubSocket):
+        def __init__(self, incoming: list[dict[str, Any]]) -> None:
+            super().__init__()
+            self.queue: asyncio.Queue[Any] = asyncio.Queue()
+            for value in incoming:
+                self.queue.put_nowait(value)
+
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            # Like aiohttp's close(): unread messages are read and discarded.
+            self.closed = True
+            while not self.queue.empty():
+                self.queue.get_nowait()
+            self.queue.put_nowait(None)
+
+        async def _messages(self):
+            while True:
+                value = await self.queue.get()
+                if value is None:
+                    yield aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, None, None)
+                    return
+                yield aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(value), None)
+
+    second = HungWithMessages([
+        {"type": "transcript.final", "text": "all of it", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    dials: list[str] = []
+
+    async def dial(configure, key, cancelled):
+        dials.append(configure)
+        if len(dials) > 1:
+            raise AssertionError("no second dial expected")
+        return second, {**READY, "request_id": "req_1"}
+
+    session = stub_session(StubSocket(), dial=dial, write_timeout=0.05)
+    await session.send_audio(block(1))
+    await session.finish()
+    with pytest.raises(GatewayError) as failure:
+        async for _ in session.events():
+            pass
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert len(dials) == 1
+
+
+async def test_an_unknown_terminal_relay_code_reaches_neither_the_error_nor_commits():
+    socket = StubSocket([
+        {"type": "error", "error": {"code": "made_up_code", "retryable": False}},
+    ])
+    session = stub_session(socket)
+    await session.send_audio(block(1))
+    await session.commit_audio()
+    events: list[Any] = []
+    with pytest.raises(GatewayError) as failure:
+        async for event in session.events():
+            events.append(event)
+    assert "made_up_code" not in (failure.value.code or "")
+    assert "made_up_code" not in str(failure.value)
+    failed = [event.data["commit_failed"] for event in events if event.data.get("commit_failed")]
+    assert failed and all("made_up_code" not in reason for reason in failed)
+
+
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3
