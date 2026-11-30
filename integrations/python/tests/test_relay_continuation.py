@@ -1486,6 +1486,19 @@ async def test_commit_ids_reach_the_app_once():
     assert "commit_id" not in again[-1].data
 
 
+async def test_an_empty_answer_without_covered_ms_keeps_the_replay_point():
+    # The Router answers input.commit with its own empty final: no words, no
+    # covered_ms. After 7 s of audio it must not move the replay point (to
+    # 5 s before arrival), or a reconnect would skip the start of speech.
+    session = stub_session(StubSocket())
+    for _ in range(70):
+        await session.send_audio(block(1))
+    commit_id = await session.commit_audio()
+    session._on_final({"text": "", "commit_id": commit_id})
+    assert session._trim == 0
+    await session.aclose()
+
+
 async def test_session_closed_resolves_pending_commits():
     socket = StubSocket([{"type": "session.closed", "usage": {"duration_ms": 100}}])
     session = stub_session(socket)
