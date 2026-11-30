@@ -932,10 +932,12 @@ async def test_an_invalid_dial_refusal_code_never_reaches_the_error():
     assert "\n" not in str(failure.value) and "<x>" not in str(failure.value)
 
 
-async def test_a_write_timeout_keeps_messages_already_received():
+@pytest.mark.parametrize("pause", [0, 0.3])
+async def test_a_write_timeout_keeps_messages_already_received(pause):
     # The write times out while the final covering it and the relay's error
     # are already received. Closing the socket must not swallow them: after
-    # finish() nothing is replayed and the relay's own error ends the stream.
+    # finish() nothing is replayed and the relay's own error ends the stream,
+    # also when the app starts reading only after the drain window.
     class DropsUnreadOnClose(StubSocket):
         def __init__(self, incoming: list[dict[str, Any]]) -> None:
             super().__init__()
@@ -969,6 +971,7 @@ async def test_a_write_timeout_keeps_messages_already_received():
     session = stub_session(socket, write_timeout=0.05)
     await session.send_audio(block(1))
     await session.finish()
+    await asyncio.sleep(pause)
     with pytest.raises(GatewayError) as failure:
         async for _ in session.events():
             pass
