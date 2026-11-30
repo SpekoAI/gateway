@@ -1903,7 +1903,8 @@ async def test_session_close_after_the_replay_is_bounded():
     session._finishing = True
     drainer = session._drainer
     await asyncio.wait_for(drainer, 1)
-    assert socket.closed
+    # A drop: the reader takes what already arrived, then closes the socket.
+    assert not session._live and session._write_dropped.is_set()
     await session.aclose()
 
 
@@ -1959,7 +1960,8 @@ async def test_asyncio_timeouts_are_caught_on_python_3_10():
     socket = Times()
     session = stub_session(socket)
     await session.send_audio(block(1))
-    assert session._live is False and socket.closed
+    # A drop: the reader takes what already arrived, then closes the socket.
+    assert session._live is False and session._write_dropped.is_set()
 
 
 async def test_a_restarted_session_is_put_on_the_stream_timeline():

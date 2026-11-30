@@ -428,6 +428,12 @@ class SpekoSTTService(PipecatSTTService):
                 # Held text stays held, so a queued answer joins it and is
                 # dropped with it rather than going out alone.
                 self._cancelling = True
+                # Stop the reader first: a frame it is pushing (push_frame
+                # awaits before handing it on) must not reach the next
+                # processor ahead of the CancelFrame.
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
                 try:
                     await session.cancel()
                 except (GatewayError, OSError):

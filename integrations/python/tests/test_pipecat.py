@@ -1308,7 +1308,7 @@ async def test_stt_drops_held_text_paused_inside_push_frame_when_cancel_begins()
     delivered: list[str] = []
     pushing = asyncio.Event()
 
-    async def push_frame(frame: Any, *args: Any, **kwargs: Any) -> None:
+    async def push_frame(frame: object, *args: object, **kwargs: object) -> None:
         if isinstance(frame, TranscriptionFrame):
             pushing.set()
             await asyncio.sleep(0.05)

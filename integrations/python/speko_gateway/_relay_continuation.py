@@ -111,6 +111,37 @@ _NEVER_RETRY = frozenset(
     }
 )
 _REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+# The Router's closed error code set (relayapi.ErrorCodes). Only these name a
+# cause in events and errors: they reach integration logs.
+_RELAY_CODES = frozenset(
+    {
+        "authentication_failed",
+        "insufficient_credit",
+        "capability_unsupported",
+        "invalid_request",
+        "route_not_found",
+        "method_not_allowed",
+        "rate_limited",
+        "concurrency_exhausted",
+        "provider_error",
+        "provider_unavailable",
+        "relay_error",
+        "idempotency_conflict",
+        "request_in_progress",
+        "request_already_started",
+        "budget_exhausted",
+        "lease_expired",
+        "payload_too_large",
+        "unsupported_media",
+        "request_timeout",
+    }
+)
+# Route fields of session.ready (relayapi Route); nothing else is passed on.
+_ROUTE_FIELDS = ("provider", "model", "region", "attempt_id")
+_ROUTE_VALUE = re.compile(r"[!-~]{1,256}")
+# After a write timed out, the reader still takes what already arrived for
+# this long before it treats the socket as dropped.
+_DRAIN_SECONDS = 0.25
 _COMMIT_ID = re.compile(r"speko-c([0-9]+)")
 _EVENTS = {"transcript.delta", "transcript.final", "usage.updated"}
 _PUNCTUATION = "\"'.,;:!?()[]{}«»“”‘’…-"
@@ -386,6 +417,8 @@ class ContinuingSpeechSession:
         self._queue: deque[_Audio | _Commit] = deque()
         self._draining = False
         self._drainer: asyncio.Task[None] | None = None
+        # Set when a write on the current socket timed out.
+        self._write_dropped = asyncio.Event()
 
     @property
     def recovering(self) -> bool:
@@ -523,9 +556,11 @@ class ContinuingSpeechSession:
         return await asyncio.wait_for(operation, self._limits.write_timeout)
 
     async def _write_timed_out(self) -> None:
-        # A drop: close the socket so the reader sees it end and continues.
+        # A drop. The socket is not closed here: closing reads and discards
+        # what already arrived (a covered_ms, the relay's own error). The
+        # reader takes that first, then closes the socket and continues.
         self._live = False
-        await self._close_socket(self._ws)
+        self._write_dropped.set()
 
     async def _close_socket(self, websocket: aiohttp.ClientWebSocketResponse) -> None:
         try:
@@ -714,8 +749,11 @@ class ContinuingSpeechSession:
                 try:
                     while True:
                         try:
-                            message = await messages.__anext__()
+                            message = await self._next_message(messages)
                         except StopAsyncIteration:
+                            break
+                        if message is None:
+                            # A write timed out and nothing more arrived.
                             break
                         if message.type is not aiohttp.WSMsgType.TEXT:
                             if message.type in (
@@ -730,17 +768,16 @@ class ContinuingSpeechSession:
                         payload = _payload(message.data)
                         kind = payload["type"]
                         if kind == "error":
-                            error = payload.get("error")
-                            error = error if isinstance(error, dict) else {}
-                            code = error.get("code")
-                            if error.get("retryable") is True and code not in _NEVER_RETRY:
-                                relay_error = _relay_error(payload)
-                                # Only a well-formed code names the cause: it
-                                # reaches events and integration logs.
-                                cause = relay_error.code or "error"
+                            # The checked error: a raw code may be any JSON.
+                            relay_error = _relay_error(payload)
+                            code = relay_error.code
+                            if relay_error.relay_retryable and code not in _NEVER_RETRY:  # type: ignore[attr-defined]
+                                # Only a known code names the cause: it reaches
+                                # events and integration logs.
+                                cause = _cause(code)
                                 self._last_request_id = relay_error.request_id
                                 break
-                            raise _relay_error(payload)
+                            raise relay_error
                         if kind == "session.closed":
                             if not isinstance(payload.get("usage"), dict):
                                 raise GatewayError(
@@ -777,6 +814,29 @@ class ContinuingSpeechSession:
             raise
         finally:
             await self.aclose()
+
+    async def _next_message(self, messages: Any) -> aiohttp.WSMessage | None:
+        """The next message; None once a write on this socket timed out and
+        nothing more arrived within _DRAIN_SECONDS."""
+        receive = asyncio.ensure_future(messages.__anext__())
+        try:
+            if not self._write_dropped.is_set():
+                dropped = asyncio.ensure_future(self._write_dropped.wait())
+                try:
+                    await asyncio.wait(
+                        {receive, dropped}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    dropped.cancel()
+            if not receive.done():
+                await asyncio.wait({receive}, timeout=_DRAIN_SECONDS)
+        except BaseException:
+            receive.cancel()
+            raise
+        if not receive.done():
+            receive.cancel()
+            return None
+        return receive.result()
 
     def _on_event(self, kind: str, payload: dict[str, Any]) -> list[CanonicalEvent]:
         data = {key: value for key, value in payload.items() if key != "type"}
@@ -1321,7 +1381,7 @@ class ContinuingSpeechSession:
                     await self._pause()
                     continue
                 except DialRefused as refusal:
-                    cause = refusal.code
+                    cause = _cause(refusal.code)
                     if isinstance(refusal.error, GatewayError) and refusal.error.request_id:
                         self._last_request_id = refusal.error.request_id
                     if refusal.code == "request_in_progress":
@@ -1335,7 +1395,7 @@ class ContinuingSpeechSession:
                         self._attempts -= 1
                         key = str(uuid.uuid4())
                     elif refusal.code in _NEVER_RETRY or not refusal.retryable:
-                        raise self._give_up(refusal.code) from None
+                        raise self._give_up(cause) from None
                     else:
                         key = str(uuid.uuid4())
                     await self._pause()
@@ -1452,6 +1512,7 @@ class ContinuingSpeechSession:
                 # fail those commits and send their markers without ids.
                 events.extend(self._fail_pending("commit_ids_not_echoed"))
             self._ws, self._live = websocket, True
+            self._write_dropped.clear()
             self._confirmed = confirmed
             self._session_start_ms = self._ms(start)
             self._base = 0 if confirmed else start
@@ -1553,8 +1614,17 @@ class ContinuingSpeechSession:
             )
         kind = "session.continued" if confirmed else "session.restarted"
         data: dict[str, Any] = {
-            "request_id": ready["request_id"],
-            "route": dict(ready["route"]),
+            "request_id": (
+                ready["request_id"]
+                if _REQUEST_ID.fullmatch(ready["request_id"])
+                else ""
+            ),
+            "route": {
+                name: ready["route"][name]
+                for name in _ROUTE_FIELDS
+                if isinstance(ready["route"].get(name), str)
+                and _ROUTE_VALUE.fullmatch(ready["route"][name])
+            },
             "replayed_ms": replayed_ms,
         }
         if confirmed:
@@ -1599,6 +1669,10 @@ def _payload(raw: Any) -> dict[str, Any]:
     if not isinstance(value, dict) or not isinstance(value.get("type"), str):
         raise GatewayError("Relay speech protocol failed", retryable=False)
     return value
+
+
+def _cause(code: str) -> str:
+    return code if code in _RELAY_CODES else "error"
 
 
 def _relay_error(payload: dict[str, Any]) -> GatewayError:
