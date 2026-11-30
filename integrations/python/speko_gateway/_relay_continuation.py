@@ -416,10 +416,10 @@ class ContinuingSpeechSession:
         self._drainer: asyncio.Task[None] | None = None
         # Set when a write on the current socket timed out.
         self._write_dropped = asyncio.Event()
-        # End of the one drain window, set when the reader first sees the
-        # drop (not at the failure, so an app reading late still gets what
-        # already arrived).
-        self._drain_until: float | None = None
+        # What is left of the drain budget: only time the reader spends
+        # waiting on the socket counts, so app pauses never drop what
+        # already arrived, while a steady stream of frames still runs it out.
+        self._drain_left = _DRAIN_SECONDS
 
     @property
     def recovering(self) -> bool:
@@ -822,7 +822,7 @@ class ContinuingSpeechSession:
 
     async def _next_message(self, messages: Any) -> aiohttp.WSMessage | None:
         """The next message; None once a write on this socket timed out and
-        _DRAIN_SECONDS have passed since the reader first saw it."""
+        the reader has waited _DRAIN_SECONDS in total for more."""
         receive = asyncio.ensure_future(messages.__anext__())
         try:
             if not self._write_dropped.is_set():
@@ -834,12 +834,12 @@ class ContinuingSpeechSession:
                 finally:
                     dropped.cancel()
             if not receive.done():
-                # One window for the whole drain, not one per frame.
-                now = asyncio.get_running_loop().time()
-                if self._drain_until is None:
-                    self._drain_until = now + _DRAIN_SECONDS
-                if self._drain_until > now:
-                    await asyncio.wait({receive}, timeout=self._drain_until - now)
+                # One budget for the whole drain, not one per frame.
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                if self._drain_left > 0:
+                    await asyncio.wait({receive}, timeout=self._drain_left)
+                self._drain_left -= loop.time() - started
         except BaseException:
             receive.cancel()
             raise
@@ -1529,7 +1529,7 @@ class ContinuingSpeechSession:
                 events.extend(self._fail_pending("commit_ids_not_echoed"))
             self._ws, self._live = websocket, True
             self._write_dropped.clear()
-            self._drain_until = None
+            self._drain_left = _DRAIN_SECONDS
             self._confirmed = confirmed
             self._session_start_ms = self._ms(start)
             self._base = 0 if confirmed else start
