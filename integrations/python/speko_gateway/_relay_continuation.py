@@ -136,9 +136,6 @@ _RELAY_CODES = frozenset(
         "request_timeout",
     }
 )
-# Route fields of session.ready (relayapi Route); nothing else is passed on.
-_ROUTE_FIELDS = ("provider", "model", "region", "attempt_id")
-_ROUTE_VALUE = re.compile(r"[!-~]{1,256}")
 # After a write timed out, the reader still takes what already arrived for
 # this long before it treats the socket as dropped.
 _DRAIN_SECONDS = 0.25
@@ -417,8 +414,10 @@ class ContinuingSpeechSession:
         self._queue: deque[_Audio | _Commit] = deque()
         self._draining = False
         self._drainer: asyncio.Task[None] | None = None
-        # Set when a write on the current socket timed out.
+        # Set when a write on the current socket failed; the reader then
+        # takes what already arrived until _drop_deadline.
         self._write_dropped = asyncio.Event()
+        self._drop_deadline: float | None = None
 
     @property
     def recovering(self) -> bool:
@@ -536,8 +535,7 @@ class ContinuingSpeechSession:
                 )
         except (ConnectionError, aiohttp.ClientError, RuntimeError):
             # A drop: the reader takes what already arrived, then continues.
-            self._live = False
-            self._write_dropped.set()
+            self._signal_drop()
         except _TIMEOUTS:
             await self._write_timed_out()
 
@@ -548,8 +546,7 @@ class ContinuingSpeechSession:
             await self._bounded(self._ws.send_json(value))
         except (ConnectionError, aiohttp.ClientError, RuntimeError):
             # A drop: the reader takes what already arrived, then continues.
-            self._live = False
-            self._write_dropped.set()
+            self._signal_drop()
         except _TIMEOUTS:
             await self._write_timed_out()
 
@@ -559,12 +556,19 @@ class ContinuingSpeechSession:
         all wait on."""
         return await asyncio.wait_for(operation, self._limits.write_timeout)
 
+    def _signal_drop(self) -> None:
+        """A failed write: the reader takes what already arrived, for at most
+        _DRAIN_SECONDS in total, then closes the socket and continues."""
+        self._live = False
+        if self._drop_deadline is None:
+            self._drop_deadline = asyncio.get_running_loop().time() + _DRAIN_SECONDS
+        self._write_dropped.set()
+
     async def _write_timed_out(self) -> None:
         # A drop. The socket is not closed here: closing reads and discards
         # what already arrived (a covered_ms, the relay's own error). The
         # reader takes that first, then closes the socket and continues.
-        self._live = False
-        self._write_dropped.set()
+        self._signal_drop()
 
     async def _close_socket(self, websocket: aiohttp.ClientWebSocketResponse) -> None:
         try:
@@ -833,7 +837,11 @@ class ContinuingSpeechSession:
                 finally:
                     dropped.cancel()
             if not receive.done():
-                await asyncio.wait({receive}, timeout=_DRAIN_SECONDS)
+                # One deadline for the whole drain, not one per frame.
+                assert self._drop_deadline is not None
+                remaining = self._drop_deadline - asyncio.get_running_loop().time()
+                if remaining > 0:
+                    await asyncio.wait({receive}, timeout=remaining)
         except BaseException:
             receive.cancel()
             raise
@@ -843,7 +851,13 @@ class ContinuingSpeechSession:
         return receive.result()
 
     def _on_event(self, kind: str, payload: dict[str, Any]) -> list[CanonicalEvent]:
-        data = {key: value for key, value in payload.items() if key != "type"}
+        # commit_failed is the SDK's own marker, never the relay's: one sent by
+        # the relay could be logged or end an integration's stream.
+        data = {
+            key: value
+            for key, value in payload.items()
+            if key not in ("type", "commit_failed")
+        }
         if self._base and kind != "usage.updated":
             # A plain new session counts from 0: put its times on the stream's
             # timeline, as a continued session does itself.
@@ -1517,6 +1531,7 @@ class ContinuingSpeechSession:
                 events.extend(self._fail_pending("commit_ids_not_echoed"))
             self._ws, self._live = websocket, True
             self._write_dropped.clear()
+            self._drop_deadline = None
             self._confirmed = confirmed
             self._session_start_ms = self._ms(start)
             self._base = 0 if confirmed else start
@@ -1624,11 +1639,12 @@ class ContinuingSpeechSession:
                 if _REQUEST_ID.fullmatch(ready["request_id"])
                 else ""
             ),
+            # Only what admission checked against the request: region and
+            # attempt_id are free-form Router text that integrations log.
             "route": {
                 name: ready["route"][name]
-                for name in _ROUTE_FIELDS
+                for name in ("provider", "model")
                 if isinstance(ready["route"].get(name), str)
-                and _ROUTE_VALUE.fullmatch(ready["route"][name])
             },
             "replayed_ms": replayed_ms,
         }

@@ -1003,7 +1003,7 @@ async def test_continuation_events_carry_only_the_schema_route():
     session._live, session._recovering = False, True
     events, _ = await resume(session, 0, ready)
     continued = [event for event in events if event.type == "session.continued"]
-    assert continued[0].data["route"] == {"provider": "fixture", "model": "m", "region": "r1", "attempt_id": "a1"}
+    assert continued[0].data["route"] == {"provider": "fixture", "model": "m"}
     await session.aclose()
 
 
