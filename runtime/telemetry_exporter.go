@@ -218,8 +218,11 @@ func (e *TelemetryExporter) run() {
 				}
 				break
 			}
+			// Shutdown carries every session's terminal usage at once, often
+			// one batch per session token, so wait for a delivery slot here
+			// instead of shedding: Close's ctx still bounds the process.
 			for _, entry := range pending {
-				e.dispatch(entry.batch)
+				e.flush <- entry.batch
 			}
 			close(e.flush)
 			flusher.Wait()

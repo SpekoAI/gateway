@@ -133,6 +133,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	drainTimeout, err := durationEnv("SPEKO_DRAIN_TIMEOUT", defaultDrainTimeout)
+	if err != nil {
+		return err
+	}
 
 	deepgramAdapter, err := deepgram.New(deepgram.Config{})
 	if err != nil {
@@ -528,7 +532,7 @@ func run() error {
 		}
 		warmPlans.Run(ctx)
 	}
-	return serveGateway(processCtx, server, listener, reporter, heartbeat, heartbeatInterval, warm)
+	return serveGateway(processCtx, server, listener, reporter, heartbeat, heartbeatInterval, warm, drainTimeout)
 }
 
 func instanceHeartbeat(stats gateway.Stats, telemetryDropped uint64, descriptor protocol.RuntimeDescriptor, workload *protocol.Workload, startedAt time.Time) controlplane.InstanceHeartbeat {
