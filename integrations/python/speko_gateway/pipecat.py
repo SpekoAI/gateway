@@ -91,13 +91,14 @@ class SpekoSTTService(PipecatSTTService):
         ready_timeout: float = 15.0,
         session_id: str = "",
         fallback_to_auto_on_no_eligible_route: bool = False,
-        auto_reconnect: bool = True,
+        auto_reconnect: bool | None = None,
         on_continuation: Callable[[CanonicalEvent], None] | None = None,
         **kwargs: Any,
     ) -> None:
-        # auto_reconnect (on by default) continues a dropped relay STT stream in
-        # a new session (speko_gateway._relay_continuation). Clients other than
-        # RelaySpeechClient ignore it.
+        # auto_reconnect continues a dropped relay STT stream in a new session
+        # (speko_gateway._relay_continuation). Not passed (None): only a
+        # stream with exact seams (covered_ms) continues; True: every stream.
+        # Clients other than RelaySpeechClient ignore it.
         # on_continuation receives its session.reconnecting, continued,
         # restarted and gap events; continuation_counts counts them.
         native_settings = kwargs.pop("settings", None)

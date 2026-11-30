@@ -1681,7 +1681,7 @@ async def test_a_send_cancelled_during_a_reconnect_still_replays_its_chunk():
     async with relay(fake) as origin:
         client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
         try:
-            session = await client.open(config())
+            session = await client.open(config(), auto_reconnect=True)
             assert isinstance(session, ContinuingSpeechSession)
             session._limits = FAST
 

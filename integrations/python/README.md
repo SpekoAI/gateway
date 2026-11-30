@@ -376,10 +376,17 @@ What to supply:
 
 Stream continuation (STT):
 
-- `auto_reconnect` is on by default in `RelaySpeechClient.open`, the
-  LiveKit `STT` and the Pipecat `SpekoSTTService`. It covers live STT on
+- `RelaySpeechClient.open`, the LiveKit `STT` and the Pipecat
+  `SpekoSTTService` take `auto_reconnect`. It covers live STT on
   `pcm_s16le`, LiveKit `recognize()` included. TTS and other encodings open
   a plain session.
+- Not passed (the default): a dropped stream continues only when it is exact,
+  that is, a final has carried `covered_ms` before the drop (Deepgram Listen
+  on mono PCM today). Otherwise the drop fails the stream with its original
+  error, as with `auto_reconnect=False`. The continuation ask still goes out
+  in `session.configure`, so the relay sends `covered_ms`.
+- `auto_reconnect=True` continues every stream, with the limits below for
+  streams without `covered_ms`.
 - When the socket drops, the client opens a new session that continues the
   old one. It replays the buffered audio (about 15 s) from the last point the
   transcript is known to cover and drops the words it already delivered at
@@ -391,13 +398,16 @@ Stream continuation (STT):
   `on_continuation` receives these events.
 - Replayed audio is billed again, as audio of the new session.
 - Exact seam points (`covered_ms`) come only from Deepgram Listen on mono
-  PCM. With other providers the replay starts at the end of the last timed
-  final, or, for finals without times, about 5 s back, with repeated words
-  dropped by matching. `exact` on `session.continued` is false then.
-- Known limit: when a provider's finals carry no times and no `covered_ms`,
-  the replay point is a guess (5 s before the last final arrived). A final
-  that arrives more than 5 s late can then lose speech without a
-  `session.gap`.
+  PCM. In such a stream only `covered_ms` moves the replay point; a final
+  without it (an empty commit answer included) never does.
+- With `auto_reconnect=True` and other providers the replay starts at the
+  end of the last timed final, or, for finals without times, about 5 s back,
+  with repeated words dropped by matching. `exact` on `session.continued`
+  is false then. Known limits there: when finals carry no times, the replay
+  point is a guess (5 s before the last final arrived), and a final that
+  arrives more than 5 s late can lose speech without a `session.gap`. Empty
+  commit answers and out-of-order finals (OpenAI) can move the replay point
+  or merge turns across a replay.
 - A drop on an idle stream does not open a new session until audio arrives.
   A stream gives up after 3 attempts or 30 s without a session.
 - `auto_reconnect=False` keeps a plain session: a drop fails the stream.
@@ -410,7 +420,8 @@ Stream continuation (STT):
   Pass `auto_reconnect=True` with a key to continue. A retry with the other
   setting gets `idempotency_conflict`: keep the original key and setting. A
   new key is a new request: it starts new billable work and does not resume
-  the old one. The LiveKit and Pipecat classes pass no key, so they continue.
+  the old one. The LiveKit and Pipecat classes pass no key, so they send the
+  continuation ask and continue exact streams by default.
 
 How LiveKit STT behaves:
 
@@ -597,9 +608,9 @@ has prepared and registered for one piece of work. Use the first for a
 
 - `RelaySpeechClient`, `RelayTTSClient` and the registered-request methods
   never retry, follow redirects or fall back to another provider or
-  transport. The one exception is STT stream continuation (`auto_reconnect`,
-  on by default), which opens a new session for the same provider and model
-  after a drop. The same holds for `RelayLLMClient` on the native socket. A
+  transport. The one exception is STT stream continuation (`auto_reconnect`;
+  by default only for streams with `covered_ms`), which opens a new session
+  for the same provider and model after a drop. The same holds for `RelayLLMClient` on the native socket. A
   retry hint, a timeout or a transport error does not prove that the
   provider was not called.
 - With `RelaySpeechClient`, the LiveKit classes turn off LiveKit's automatic

@@ -480,7 +480,8 @@ async def test_a_refused_open_raises_the_same_error_both_ways(refusal):
 def test_open_docstring_covers_what_continuation_costs_and_promises():
     doc = " ".join(RelaySpeechClient.open.__doc__.split())
     for fact in (
-        "on by default",
+        "Not passed",
+        "fails the stream",
         "billed again",
         "session.gap",
         "covered_ms",

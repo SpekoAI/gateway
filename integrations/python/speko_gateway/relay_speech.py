@@ -234,16 +234,18 @@ class RelaySpeechClient:
     ) -> RelaySpeechSession | ContinuingSpeechSession:
         """Open a native relay speech session.
 
-        ``auto_reconnect`` is on by default: a dropped STT stream on 16-bit
-        PCM continues in a new session that replays the buffered audio and
-        drops the words already delivered at the seam; see
-        ``speko_gateway._relay_continuation``. Replayed audio is billed again,
-        as audio of the new session. ``session.gap`` marks audio whose
-        transcript cannot be trusted: the seam could not be proven, or the
-        audio fell out of the buffer. Exact seams (``covered_ms``) come only
-        from Deepgram Listen on mono PCM; other providers continue from the
-        last timed final or an overlap. TTS and other encodings open a plain
-        session either way. ``auto_reconnect=False`` opens a plain session
+        ``auto_reconnect`` continues a dropped STT stream on 16-bit PCM in a
+        new session that replays the buffered audio and drops the words
+        already delivered at the seam; see ``speko_gateway._relay_continuation``.
+        Not passed (``None``), only an exact stream continues: one that has
+        had a final with ``covered_ms`` (Deepgram Listen on mono PCM); before
+        that a drop fails the stream with its original error, as a plain
+        session does. ``True`` continues every stream; without ``covered_ms``
+        it continues from the last timed final or an overlap, and empty commit
+        answers or out-of-order finals can move the replay point or merge
+        turns. Replayed audio is billed again, as audio of the new session.
+        ``session.gap`` marks audio whose transcript cannot be trusted. TTS
+        and other encodings open a plain session either way. ``auto_reconnect=False`` opens a plain session
         that fails on a drop. For PCM STT the setting changes the
         ``session.configure`` bytes (TTS and other encodings send the same
         bytes either way), and the relay ties an ``idempotency_key`` to them. So an open that passes
@@ -287,10 +289,12 @@ class RelaySpeechClient:
             configure["voice"] = request.get("voice", "")
         if request.get(config.kind):
             configure["options"] = request[config.kind]
+        # Not passed: continue only exact sessions (covered_ms). An open with
+        # the caller's own idempotency_key may retry one sent before the
+        # upgrade: its configure bytes stay as they were unless the caller
+        # asks for continuation.
+        exact_only = auto_reconnect is None
         if auto_reconnect is None:
-            # On by default. An open with the caller's own idempotency_key may
-            # retry one sent before the upgrade: its configure bytes stay as
-            # they were unless the caller asks for continuation.
             auto_reconnect = idempotency_key is None
         media = config.media or {}
         if (
@@ -303,7 +307,13 @@ class RelaySpeechClient:
             and media["channels"] > 0
         ):
             return await self._open_continuing(
-                config.kind, configure, provider, model, media, idempotency_key
+                config.kind,
+                configure,
+                provider,
+                model,
+                media,
+                idempotency_key,
+                exact_only=exact_only,
             )
         text_limit = request.get("max_input_characters")
         if text_limit is not None and (type(text_limit) is not int or text_limit <= 0):
@@ -372,6 +382,8 @@ class RelaySpeechClient:
         model: str,
         media: dict[str, Any],
         idempotency_key: str | None,
+        *,
+        exact_only: bool = False,
     ) -> ContinuingSpeechSession:
         """A refused first dial raises the relay's own error, as the plain
         path does."""
@@ -409,6 +421,7 @@ class RelaySpeechClient:
             },
             sample_rate=media["sample_rate_hz"],
             channels=media["channels"],
+            exact_only=exact_only,
         )
         self._continuing.add(session)
         if self._closing:

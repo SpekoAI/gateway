@@ -65,7 +65,7 @@ class LiveKitSTTBridge:
         provider: str = "auto",
         credential_source: CredentialSource = "auto",
         stt_options: dict[str, Any] | None = None,
-        auto_reconnect: bool = True,
+        auto_reconnect: bool | None = None,
         on_continuation: Callable[[CanonicalEvent], None] | None = None,
     ) -> None:
         self._client = client

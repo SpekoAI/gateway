@@ -150,19 +150,25 @@ This repository contributes the verifier (`runtime.RelayPlanVerifier`), the
 relay-route adapter arms (credential kind `relay_access` beside `bearer`;
 BYOK unchanged) and the public `relayapi` wire contract.
 
-- `auto_reconnect` is on by default (`auto_reconnect=False` turns it off).
-  With it, the Python relay STT client re-sends buffered PCM to a new relay
-  session after a drop: from `covered_ms`, else from the end of the last
-  timed final, else 5 s before a final arrived. Replayed audio is billed
-  again. Only the Deepgram Listen adapter sends `covered_ms`, on mono finals.
+- By default (no `auto_reconnect` argument) the Python relay STT client
+  continues a dropped stream only when the stream has had `covered_ms`
+  (today only the Deepgram Listen adapter sends it, on mono finals). It
+  re-sends buffered PCM to a new relay session from `covered_ms`; finals
+  without `covered_ms` never move that point. Otherwise a drop fails the
+  stream, as with `auto_reconnect=False`.
+- `auto_reconnect=True` continues every stream: without `covered_ms` the
+  replay starts at the end of the last timed final, else 5 s before a final
+  arrived. Replayed audio is billed again.
 - The buffer keeps about `log_cap_ms` (15 s by default) of sent audio. It can
   hold more while a new session is being dialled, and it goes only to the
   relay. Audio after the replay point that fell out of it is reported as
   `session.gap` (except what delivered finals already cover), silence or
   not.
-- Known limit: when a provider sends neither `covered_ms` nor segment times,
-  the replay point is a guess (5 s before the last final arrived), so a final
-  that arrives more than 5 s late can lose speech without a `session.gap`.
+- Known limits of `auto_reconnect=True` without `covered_ms`: when a provider
+  sends no segment times either, the replay point is a guess (5 s before the
+  last final arrived), so a final that arrives more than 5 s late can lose
+  speech without a `session.gap`. Empty commit answers and out-of-order
+  finals (OpenAI) can move the replay point or merge turns across a replay.
 
 ## Telemetry and billing
 

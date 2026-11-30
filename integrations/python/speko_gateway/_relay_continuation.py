@@ -338,8 +338,15 @@ class ContinuingSpeechSession:
         sample_rate: int,
         channels: int,
         limits: Limits | None = None,
+        exact_only: bool = False,
     ) -> None:
         self._dial, self._configure = dial, configure
+        # The default (the caller did not pass auto_reconnect): continue only
+        # a stream that has had covered_ms, an exact seam. Before that a drop
+        # fails the stream as a plain session's does.
+        self._exact_only = exact_only
+        # Some session of this stream has sent covered_ms.
+        self._exact_seen = False
         self._ws, self.metadata = websocket, metadata
         self._limits = limits or Limits()
         self._frame = 2 * channels
@@ -750,6 +757,7 @@ class ContinuingSpeechSession:
             while True:
                 cause = "socket_closed"
                 relay_error: GatewayError | None = None
+                socket_error: BaseException | None = None
                 messages = self._ws.__aiter__()
                 try:
                     while True:
@@ -803,10 +811,30 @@ class ContinuingSpeechSession:
                             )
                         for event in self._on_event(kind, payload):
                             yield event
-                except (aiohttp.ClientError, ConnectionError, *_TIMEOUTS):
+                except (aiohttp.ClientError, ConnectionError, *_TIMEOUTS) as error:
                     cause = "socket_error"
+                    socket_error = error
                 if self._closed:
                     return
+                if self._exact_only and not self._exact_seen:
+                    # Not exact: the drop ends the stream as on a plain
+                    # session, with its own error and no commit_failed. The
+                    # stream's own end (a write that cannot wait for a
+                    # replay, a closed client) still comes first.
+                    async with self._lock:
+                        pass
+                    if self._fatal is not None:
+                        raise self._fatal
+                    if self._client_closed:
+                        raise _client_closed_error()
+                    self._pending.clear()
+                    if relay_error is not None:
+                        raise relay_error
+                    if socket_error is not None:
+                        raise socket_error
+                    raise GatewayError(
+                        "Relay speech ended without final usage", retryable=False
+                    )
                 async for event in self._recover(cause, relay_error):
                     yield event
         except Exception as error:
@@ -930,7 +958,7 @@ class ContinuingSpeechSession:
             # audio after it is not closed yet, whatever finals say. Behind
             # the last final's end (beyond rounding) the seam rules take the
             # overlap, so the replay is not exact.
-            self._session_covered = True
+            self._session_covered = self._exact_seen = True
             position = self._position(covered)
             behind = (
                 self._final_end_ms is not None
@@ -946,7 +974,14 @@ class ContinuingSpeechSession:
             covered = None
             # A final with no words (the Router's empty answer to a commit)
             # says nothing about what audio was heard: it keeps the point.
-            if not self._session_covered and isinstance(text, str) and _words(text):
+            # In a covered stream only covered_ms moves it (a confirmed
+            # session's finals without it, before its first covered_ms, too).
+            if (
+                not self._session_covered
+                and not (self._exact_seen and self._confirmed)
+                and isinstance(text, str)
+                and _words(text)
+            ):
                 self._advance(overlap_start, exact=False)
                 if emitted:
                     # No covered_ms: audio up to the final's end is closed.
