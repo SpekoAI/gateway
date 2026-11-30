@@ -980,6 +980,56 @@ async def test_a_write_timeout_keeps_messages_already_received(pause):
     assert socket.sent == [block(1)]
 
 
+async def test_a_pause_between_finals_after_a_failed_write_drops_nothing_buffered():
+    # The write times out with two finals and the relay's error already
+    # received. The app pauses on the first final for longer than the drain
+    # window: the second final and the error are still delivered, nothing is
+    # replayed.
+    class DropsUnreadOnClose(StubSocket):
+        def __init__(self, incoming: list[dict[str, Any]]) -> None:
+            super().__init__()
+            self.queue: asyncio.Queue[Any] = asyncio.Queue()
+            for value in incoming:
+                self.queue.put_nowait(value)
+
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            self.closed = True
+            while not self.queue.empty():
+                self.queue.get_nowait()
+            self.queue.put_nowait(None)
+
+        async def _messages(self):
+            while True:
+                value = await self.queue.get()
+                if value is None:
+                    yield aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, None, None)
+                    return
+                yield aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(value), None)
+
+    socket = DropsUnreadOnClose([
+        {"type": "transcript.final", "text": "first", "covered_ms": 50},
+        {"type": "transcript.final", "text": "second", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = stub_session(socket, write_timeout=0.05)
+    await session.send_audio(block(1))
+    await session.finish()
+    texts = []
+    with pytest.raises(GatewayError) as failure:
+        async for event in session.events():
+            if event.type == "transcript.final":
+                texts.append(event.data["text"])
+                await asyncio.sleep(0.3)
+    assert texts == ["first", "second"]
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert socket.sent == [block(1)]
+
+
 @pytest.mark.parametrize("code", ["made_up_code", ["provider_error"], {"x": 1}])
 async def test_only_a_known_relay_error_code_names_the_reconnect_cause(code):
     # Unknown codes, even well formed, and non-string codes (which must not
