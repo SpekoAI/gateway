@@ -289,6 +289,9 @@ class SpekoSTTService(PipecatSTTService):
             return
         for frame in held or ():
             await self.emit_stt_usage_metrics()
+            if self._cancelling:
+                # Cancellation began while the metrics went out.
+                return
             await self.push_frame(frame)
 
     async def _receive_events(self) -> None:

@@ -330,8 +330,9 @@ class ContinuingSpeechSession:
         self._commit_ids = ready.get("commit_ids") is True
         self._appended = 0
         self._delivered = 0
-        # End of the audio whose write has started: a final may acknowledge
-        # it before the write returns.
+        # End of the audio handed to the current socket: a final may
+        # acknowledge it before the write returns, or after the write failed
+        # past the handover. Reset when a new session is adopted.
         self._writing = 0
         self._trim = 0
         self._exact = True
@@ -504,9 +505,6 @@ class ContinuingSpeechSession:
             self._live = False
         except _TIMEOUTS:
             await self._write_timed_out()
-        finally:
-            # A write that did not finish acknowledges nothing past delivery.
-            self._writing = self._delivered
 
     async def _send_control(self, value: dict[str, Any]) -> None:
         if self._closed or not self._live:
@@ -736,8 +734,10 @@ class ContinuingSpeechSession:
                             error = error if isinstance(error, dict) else {}
                             code = error.get("code")
                             if error.get("retryable") is True and code not in _NEVER_RETRY:
-                                cause = str(code or "error")
                                 relay_error = _relay_error(payload)
+                                # Only a well-formed code names the cause: it
+                                # reaches events and integration logs.
+                                cause = relay_error.code or "error"
                                 self._last_request_id = relay_error.request_id
                                 break
                             raise _relay_error(payload)

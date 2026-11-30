@@ -443,12 +443,13 @@ class RelaySpeechClient:
                 raise DialUnknown()
             ready = _json(message)
             if ready["type"] == "error":
-                error = ready.get("error")
-                error = error if isinstance(error, dict) else {}
+                refused = _error(ready)
+                # Only a well-formed code goes on: it names the cause in
+                # errors and logs.
                 raise DialRefused(
-                    str(error.get("code") or ""),
-                    error.get("retryable") is True,
-                    _error(ready),
+                    refused.code or "error",
+                    refused.relay_retryable,  # type: ignore[attr-defined]
+                    refused,
                 )
             route = ready.get("route")
             if (
