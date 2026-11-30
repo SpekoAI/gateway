@@ -65,6 +65,9 @@ class FakeRelay:
     timed: bool = True
     # False: session.ready does not promise to echo commit ids.
     commit_ids: bool = True
+    # empty_answer(connection) -> True answers input.commit with an empty
+    # final (no words, no covered_ms) and keeps the words, as OpenAI does.
+    empty_answer: Callable[[int], bool] = lambda _: False
     # Seconds a dial waits before session.ready, by dial index.
     ready_delay: Callable[[int], float] = lambda _: 0.0
     # Per connection: ("bytes", monotonic time, total) and ("commit", total).
@@ -164,6 +167,12 @@ class FakeRelay:
                 if self.drop(connection, "commit", 0):
                     await ws.close()
                     return ws
+                if self.empty_answer(connection):
+                    answer: dict[str, Any] = {"type": "transcript.final", "text": ""}
+                    if control.get("commit_id") is not None and self.commit_ids:
+                        answer["commit_id"] = control["commit_id"]
+                    await ws.send_json(answer)
+                    continue
                 await final(control.get("commit_id"))
             elif control["type"] == "session.close":
                 if pending:
@@ -275,6 +284,22 @@ def assert_commits_once(events: list[Any], commit_ids: list[str]) -> None:
 
 
 VALUES = list(range(1, 41))  # 4 s, 40 distinct words
+
+
+async def test_an_empty_commit_answer_keeps_the_commit_for_the_replay():
+    # OpenAI-like: the commit is answered with an empty final (no words, no
+    # covered_ms), the words come later. The drop comes before them: the
+    # replay re-sends the commit after its own audio, so the turn still ends
+    # there instead of merging into the next one.
+    fake = FakeRelay(
+        covered=False,
+        final_every=100,
+        empty_answer=lambda conn: conn == 0,
+        drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 20 * BLOCK,
+    )
+    events, commits, _ = await run(fake, VALUES, commits=(9,))
+    assert ("commit", 10 * BLOCK) in fake.received[1]
+    assert finals(events)[-2].data["text"].split() == expected(VALUES[:10])
 
 
 async def test_no_drop_baseline():
@@ -1496,6 +1521,25 @@ async def test_an_empty_answer_without_covered_ms_keeps_the_replay_point():
     commit_id = await session.commit_audio()
     session._on_final({"text": "", "commit_id": commit_id})
     assert session._trim == 0
+    await session.aclose()
+
+
+async def test_an_empty_commit_answer_keeps_the_commit_in_the_replay_log():
+    # The answer says nothing about what was heard: the commit stays in the
+    # log, without its answered id, and the replay sends it after its audio.
+    session = stub_session(StubSocket())
+    for _ in range(70):
+        await session.send_audio(block(1))
+    commit_id = await session.commit_audio()
+    session._on_final({"text": "", "commit_id": commit_id})
+    session._live, session._recovering = False, True
+    _, socket = await resume(session, 0)
+    for _ in range(200):
+        if {"type": "input.commit"} in socket.sent:
+            break
+        await asyncio.sleep(0.01)
+    assert {"type": "input.commit"} in socket.sent
+    assert sum(len(item) for item in socket.sent if isinstance(item, bytes)) == ms(7_000)
     await session.aclose()
 
 
