@@ -368,9 +368,6 @@ class ContinuingSpeechSession:
         self._session_covered = False
         self._log: list[_Audio | _Commit] = []
         self._pending: dict[str, _Commit] = {}
-        # Commits answered without words, oldest first: each stays in the log
-        # for a replay until a later final brings words for it.
-        self._owed: deque[_Commit] = deque()
         self._commit_seq = 0
         self._last_commit = 0
         self._history: deque[_Final] = deque(maxlen=32)
@@ -874,16 +871,6 @@ class ContinuingSpeechSession:
     def _on_final(self, data: dict[str, Any]) -> list[CanonicalEvent]:
         events: list[CanonicalEvent] = []
         failed_commit = False
-        raw_text = data.get("text")
-        has_words = isinstance(raw_text, str) and bool(_words(raw_text))
-        raw_covered = data.get("covered_ms")
-        has_covered = (
-            self._confirmed and type(raw_covered) is int and raw_covered >= 0
-        )
-        # Words a commit answered empty is still owed: the oldest one kept.
-        self._owed = deque(
-            commit for commit in self._owed if any(entry is commit for entry in self._log)
-        )
         commit_id = data.get("commit_id")
         if isinstance(commit_id, str):
             if commit_id in self._failing:
@@ -904,24 +891,10 @@ class ContinuingSpeechSession:
                 pass
             elif commit_id in self._pending:
                 commit = self._pending.pop(commit_id)
-                if not has_covered and (not has_words or self._owed):
-                    # An empty answer (OpenAI's, the Router's own) says
-                    # nothing about what was heard, and words while an
-                    # earlier commit still waits for its own are that
-                    # commit's (the Router pairs a final with the open
-                    # commit). Either way this commit stays in the log,
-                    # without its answered id, until words come for it.
-                    commit.commit_id = None
-                    self._owed.append(commit)
-                else:
-                    self._log = [entry for entry in self._log if entry is not commit]
+                self._log = [entry for entry in self._log if entry is not commit]
             elif self._ours(commit_id):
                 # Already answered or failed: the app never sees an id twice.
                 del data["commit_id"]
-        if has_words and not has_covered and data.get("interim") is not True and self._owed:
-            # A final with words: the oldest commit answered empty has them.
-            acknowledged = self._owed.popleft()
-            self._log = [entry for entry in self._log if entry is not acknowledged]
         arrived = self._delivered
         deliver = True
         text = data.get("text")

@@ -28,7 +28,6 @@ from speko_gateway._relay_continuation import (
     REPLAY_SPEED,
     ContinuingSpeechSession,
     Limits,
-    _Commit,
     align,
 )
 from speko_gateway.client import SessionConfig
@@ -66,9 +65,6 @@ class FakeRelay:
     timed: bool = True
     # False: session.ready does not promise to echo commit ids.
     commit_ids: bool = True
-    # empty_answer(connection) -> True answers input.commit with an empty
-    # final (no words, no covered_ms) and keeps the words, as OpenAI does.
-    empty_answer: Callable[[int], bool] = lambda _: False
     # Seconds a dial waits before session.ready, by dial index.
     ready_delay: Callable[[int], float] = lambda _: 0.0
     # Per connection: ("bytes", monotonic time, total) and ("commit", total).
@@ -168,12 +164,6 @@ class FakeRelay:
                 if self.drop(connection, "commit", 0):
                     await ws.close()
                     return ws
-                if self.empty_answer(connection):
-                    answer: dict[str, Any] = {"type": "transcript.final", "text": ""}
-                    if control.get("commit_id") is not None and self.commit_ids:
-                        answer["commit_id"] = control["commit_id"]
-                    await ws.send_json(answer)
-                    continue
                 await final(control.get("commit_id"))
             elif control["type"] == "session.close":
                 if pending:
@@ -285,22 +275,6 @@ def assert_commits_once(events: list[Any], commit_ids: list[str]) -> None:
 
 
 VALUES = list(range(1, 41))  # 4 s, 40 distinct words
-
-
-async def test_an_empty_commit_answer_keeps_the_commit_for_the_replay():
-    # OpenAI-like: the commit is answered with an empty final (no words, no
-    # covered_ms), the words come later. The drop comes before them: the
-    # replay re-sends the commit after its own audio, so the turn still ends
-    # there instead of merging into the next one.
-    fake = FakeRelay(
-        covered=False,
-        final_every=100,
-        empty_answer=lambda conn: conn == 0,
-        drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 20 * BLOCK,
-    )
-    events, _, _ = await run(fake, VALUES, commits=(9,))
-    assert ("commit", 10 * BLOCK) in fake.received[1]
-    assert finals(events)[-2].data["text"].split() == expected(VALUES[:10])
 
 
 async def test_no_drop_baseline():
@@ -1522,74 +1496,6 @@ async def test_an_empty_answer_without_covered_ms_keeps_the_replay_point():
     commit_id = await session.commit_audio()
     session._on_final({"text": "", "commit_id": commit_id})
     assert session._trim == 0
-    await session.aclose()
-
-
-async def test_an_empty_commit_answer_keeps_the_commit_in_the_replay_log():
-    # The answer says nothing about what was heard: the commit stays in the
-    # log, without its answered id, and the replay sends it after its audio.
-    session = stub_session(StubSocket())
-    for _ in range(70):
-        await session.send_audio(block(1))
-    commit_id = await session.commit_audio()
-    session._on_final({"text": "", "commit_id": commit_id})
-    session._live, session._recovering = False, True
-    _, socket = await resume(session, 0)
-    for _ in range(200):
-        if {"type": "input.commit"} in socket.sent:
-            break
-        await asyncio.sleep(0.01)
-    assert {"type": "input.commit"} in socket.sent
-    assert sum(len(item) for item in socket.sent if isinstance(item, bytes)) == ms(7_000)
-    await session.aclose()
-
-
-async def test_the_words_after_an_empty_commit_answer_acknowledge_the_kept_commit():
-    # OpenAI: the commit is answered empty, its words come in the next final
-    # (no id). That final acknowledges the kept commit: it leaves the log, so
-    # a replay is not split at a turn the app already has.
-    session = stub_session(StubSocket())
-    for _ in range(10):
-        await session.send_audio(block(1))
-    commit_id = await session.commit_audio()
-    session._on_final({"text": "", "commit_id": commit_id})
-    session._on_final({"text": "first turn"})
-    assert [entry for entry in session._log if isinstance(entry, _Commit)] == []
-    session._live, session._recovering = False, True
-    _, socket = await resume(session, 0)
-    await asyncio.sleep(0.2)
-    assert {"type": "input.commit"} not in socket.sent
-    await session.aclose()
-
-
-async def test_a_late_final_answering_the_next_commit_keeps_that_commit():
-    # The first turn's commit was answered empty; its late words come back
-    # with the second commit's id (the Router pairs any final with the open
-    # commit). The words acknowledge the first commit; the second stays in
-    # the log for a replay, so turns two and three do not merge.
-    session = stub_session(StubSocket())
-    for _ in range(10):
-        await session.send_audio(block(1))
-    first = await session.commit_audio()
-    session._on_final({"text": "", "commit_id": first})
-    for _ in range(10):
-        await session.send_audio(block(1))
-    second = await session.commit_audio()
-    answered = session._on_final({"text": "first turn", "commit_id": second})
-    assert answered[-1].data["commit_id"] == second
-    commits = [entry for entry in session._log if isinstance(entry, _Commit)]
-    assert [(entry.position, entry.commit_id) for entry in commits] == [(ms(2_000), None)]
-    for _ in range(10):
-        await session.send_audio(block(1))
-    session._live, session._recovering = False, True
-    _, socket = await resume(session, 0)
-    for _ in range(200):
-        if {"type": "input.commit"} in socket.sent:
-            break
-        await asyncio.sleep(0.01)
-    index = socket.sent.index({"type": "input.commit"})
-    assert sum(len(item) for item in socket.sent[:index] if isinstance(item, bytes)) == ms(2_000)
-    assert socket.sent.count({"type": "input.commit"}) == 1
     await session.aclose()
 
 
