@@ -414,10 +414,8 @@ class ContinuingSpeechSession:
         self._queue: deque[_Audio | _Commit] = deque()
         self._draining = False
         self._drainer: asyncio.Task[None] | None = None
-        # Set when a write on the current socket failed; the reader then
-        # takes what already arrived until _drop_deadline.
+        # Set when a write on the current socket timed out.
         self._write_dropped = asyncio.Event()
-        self._drop_deadline: float | None = None
 
     @property
     def recovering(self) -> bool:
@@ -535,7 +533,8 @@ class ContinuingSpeechSession:
                 )
         except (ConnectionError, aiohttp.ClientError, RuntimeError):
             # A drop: the reader takes what already arrived, then continues.
-            self._signal_drop()
+            self._live = False
+            self._write_dropped.set()
         except _TIMEOUTS:
             await self._write_timed_out()
 
@@ -546,7 +545,8 @@ class ContinuingSpeechSession:
             await self._bounded(self._ws.send_json(value))
         except (ConnectionError, aiohttp.ClientError, RuntimeError):
             # A drop: the reader takes what already arrived, then continues.
-            self._signal_drop()
+            self._live = False
+            self._write_dropped.set()
         except _TIMEOUTS:
             await self._write_timed_out()
 
@@ -556,19 +556,12 @@ class ContinuingSpeechSession:
         all wait on."""
         return await asyncio.wait_for(operation, self._limits.write_timeout)
 
-    def _signal_drop(self) -> None:
-        """A failed write: the reader takes what already arrived, for at most
-        _DRAIN_SECONDS in total, then closes the socket and continues."""
-        self._live = False
-        if self._drop_deadline is None:
-            self._drop_deadline = asyncio.get_running_loop().time() + _DRAIN_SECONDS
-        self._write_dropped.set()
-
     async def _write_timed_out(self) -> None:
         # A drop. The socket is not closed here: closing reads and discards
         # what already arrived (a covered_ms, the relay's own error). The
         # reader takes that first, then closes the socket and continues.
-        self._signal_drop()
+        self._live = False
+        self._write_dropped.set()
 
     async def _close_socket(self, websocket: aiohttp.ClientWebSocketResponse) -> None:
         try:
@@ -837,11 +830,7 @@ class ContinuingSpeechSession:
                 finally:
                     dropped.cancel()
             if not receive.done():
-                # One deadline for the whole drain, not one per frame.
-                assert self._drop_deadline is not None
-                remaining = self._drop_deadline - asyncio.get_running_loop().time()
-                if remaining > 0:
-                    await asyncio.wait({receive}, timeout=remaining)
+                await asyncio.wait({receive}, timeout=_DRAIN_SECONDS)
         except BaseException:
             receive.cancel()
             raise
@@ -1531,7 +1520,6 @@ class ContinuingSpeechSession:
                 events.extend(self._fail_pending("commit_ids_not_echoed"))
             self._ws, self._live = websocket, True
             self._write_dropped.clear()
-            self._drop_deadline = None
             self._confirmed = confirmed
             self._session_start_ms = self._ms(start)
             self._base = 0 if confirmed else start

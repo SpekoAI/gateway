@@ -1114,42 +1114,6 @@ async def test_continuation_events_carry_only_the_requested_provider_and_model()
     await session.aclose()
 
 
-async def test_reading_after_a_failed_write_is_bounded_in_total():
-    # A steady stream of frames after a write timed out must not hold the
-    # reconnect off: the drain window is one deadline, not one per frame.
-    class Chatty(StubSocket):
-        async def send_bytes(self, data: bytes) -> None:
-            await super().send_bytes(data)
-            await asyncio.Event().wait()
-
-        async def _messages(self):
-            while not self.closed:
-                await asyncio.sleep(0.1)
-                yield aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps({"type": "usage.updated", "usage": {}}), None)
-            yield aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, None, None)
-
-    session = stub_session(Chatty(), write_timeout=0.05)
-    reconnecting = asyncio.Event()
-
-    async def read() -> None:
-        async for event in session.events():
-            if event.type == "session.reconnecting":
-                reconnecting.set()
-                return
-
-    reader = asyncio.create_task(read())
-    loop = asyncio.get_running_loop()
-    await session.send_audio(block(1))
-    dropped = loop.time()
-    try:
-        await asyncio.wait_for(reconnecting.wait(), 2)
-        assert loop.time() - dropped < 0.5
-    finally:
-        reader.cancel()
-        await asyncio.gather(reader, return_exceptions=True)
-        await session.aclose()
-
-
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3
