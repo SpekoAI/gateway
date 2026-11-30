@@ -297,7 +297,7 @@ async def test_an_empty_commit_answer_keeps_the_commit_for_the_replay():
         empty_answer=lambda conn: conn == 0,
         drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 20 * BLOCK,
     )
-    events, commits, _ = await run(fake, VALUES, commits=(9,))
+    events, _, _ = await run(fake, VALUES, commits=(9,))
     assert ("commit", 10 * BLOCK) in fake.received[1]
     assert finals(events)[-2].data["text"].split() == expected(VALUES[:10])
 

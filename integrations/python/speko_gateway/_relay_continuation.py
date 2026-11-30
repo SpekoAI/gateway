@@ -891,7 +891,19 @@ class ContinuingSpeechSession:
                 pass
             elif commit_id in self._pending:
                 commit = self._pending.pop(commit_id)
-                self._log = [entry for entry in self._log if entry is not commit]
+                covered = data.get("covered_ms")
+                text = data.get("text")
+                if (
+                    not (isinstance(text, str) and _words(text))
+                    and not (self._confirmed and type(covered) is int and covered >= 0)
+                ):
+                    # An empty answer (OpenAI's, the Router's own) says
+                    # nothing about what was heard: the commit stays in the
+                    # log, without its answered id, and a replay re-sends it
+                    # after its audio until a final acknowledges that audio.
+                    commit.commit_id = None
+                else:
+                    self._log = [entry for entry in self._log if entry is not commit]
             elif self._ours(commit_id):
                 # Already answered or failed: the app never sees an id twice.
                 del data["commit_id"]
