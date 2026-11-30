@@ -932,6 +932,81 @@ async def test_an_invalid_dial_refusal_code_never_reaches_the_error():
     assert "\n" not in str(failure.value) and "<x>" not in str(failure.value)
 
 
+async def test_a_write_timeout_keeps_messages_already_received():
+    # The write times out while the final covering it and the relay's error
+    # are already received. Closing the socket must not swallow them: after
+    # finish() nothing is replayed and the relay's own error ends the stream.
+    class DropsUnreadOnClose(StubSocket):
+        def __init__(self, incoming: list[dict[str, Any]]) -> None:
+            super().__init__()
+            self.queue: asyncio.Queue[Any] = asyncio.Queue()
+            for value in incoming:
+                self.queue.put_nowait(value)
+
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            # Like aiohttp's close(): unread messages are read and discarded.
+            self.closed = True
+            while not self.queue.empty():
+                self.queue.get_nowait()
+            self.queue.put_nowait(None)
+
+        async def _messages(self):
+            while True:
+                value = await self.queue.get()
+                if value is None:
+                    yield aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, None, None)
+                    return
+                yield aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(value), None)
+
+    socket = DropsUnreadOnClose([
+        {"type": "transcript.final", "text": "all of it", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = stub_session(socket, write_timeout=0.05)
+    await session.send_audio(block(1))
+    await session.finish()
+    with pytest.raises(GatewayError) as failure:
+        async for _ in session.events():
+            pass
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert socket.sent == [block(1)]
+
+
+@pytest.mark.parametrize("code", ["made_up_code", ["provider_error"], {"x": 1}])
+async def test_only_a_known_relay_error_code_names_the_reconnect_cause(code):
+    # Unknown codes, even well formed, and non-string codes (which must not
+    # crash the reader) name no cause: it reaches integration logs.
+    socket = StubSocket([
+        {"type": "error", "error": {"code": code, "retryable": True}},
+    ])
+    session = stub_session(socket)
+    events = session.events()
+    first = await events.__anext__()
+    await events.aclose()
+    assert first.type == "session.reconnecting"
+    assert first.data["cause"] == "error"
+
+
+async def test_continuation_events_carry_only_the_schema_route():
+    session = stub_session(StubSocket())
+    await session.send_audio(block(1))
+    ready = {
+        **READY,
+        "request_id": "req_1",
+        "route": {"provider": "fixture", "model": "m", "region": "r1", "attempt_id": "a1", "note": "x\ny"},
+    }
+    session._live, session._recovering = False, True
+    events, _ = await resume(session, 0, ready)
+    continued = [event for event in events if event.type == "session.continued"]
+    assert continued[0].data["route"] == {"provider": "fixture", "model": "m", "region": "r1", "attempt_id": "a1"}
+    await session.aclose()
+
+
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3
