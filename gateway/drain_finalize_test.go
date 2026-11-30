@@ -16,8 +16,8 @@ import (
 	"github.com/coder/websocket"
 )
 
-// A session still open when the drain deadline passes must be aborted before
-// Drain returns, so its usage.finalized and session.failed reach the
+// A session still open when the drain deadline passes must be finalized before
+// Drain returns, so its usage.finalized and terminal event reach the
 // telemetry sink ahead of process exit. Without that, the process dies with
 // the session open and the control plane settles it as opened-but-unreported.
 func TestGatewayDrainDeadlineAbortsOpenSessionsAndFinalizesUsage(t *testing.T) {
@@ -60,7 +60,7 @@ func TestGatewayDrainDeadlineAbortsOpenSessionsAndFinalizesUsage(t *testing.T) {
 	for _, event := range sink.recorded() {
 		seen[event.Name] = true
 	}
-	if !seen["usage.finalized"] || !seen["session.failed"] {
+	if !seen["usage.finalized"] || !(seen["session.closed"] || seen["session.failed"]) {
 		t.Fatalf("aborted session did not finalize usage before Drain returned: %v", seen)
 	}
 

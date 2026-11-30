@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -379,5 +380,35 @@ func TestTelemetryExporterKeepsOccurrenceIDsAndExactBytesAcrossRetries(t *testin
 	}
 	if stats := exporter.Stats(); stats.Retried != 1 || stats.Exported != 3 || stats.Dropped != 0 {
 		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+// Gateway shutdown finalizes every open session at once, and each session
+// usually has its own telemetry token, so Close must deliver more destination
+// batches than the delivery queue holds instead of shedding the overflow.
+func TestTelemetryExporterCloseDeliversEveryPendingDestinationBatch(t *testing.T) {
+	t.Parallel()
+	capture := &telemetryCapture{}
+	server := httptest.NewServer(capture.handler(t))
+	t.Cleanup(server.Close)
+	exporter, err := runtimepkg.NewTelemetryExporter(runtimepkg.TelemetryExporterConfig{})
+	if err != nil {
+		t.Fatalf("new exporter: %v", err)
+	}
+	const sessions = 40
+	for i := range sessions {
+		token := fmt.Sprintf("token-%d", i)
+		event := telemetryTestEvent("usage.finalized", fmt.Sprintf("att-%d", i), server.URL+"/v1/runtime-events", token, json.RawMessage(`{}`))
+		if !exporter.TryRecord(event) {
+			t.Fatalf("TryRecord(%d) = false", i)
+		}
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := exporter.Close(closeCtx); err != nil {
+		t.Fatalf("close exporter: %v", err)
+	}
+	if stats := exporter.Stats(); stats.Exported != sessions || stats.Dropped != 0 {
+		t.Fatalf("stats = %+v, want %d exported and none dropped", stats, sessions)
 	}
 }

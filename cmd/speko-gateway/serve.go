@@ -18,9 +18,10 @@ type gatewayProcess interface {
 	Drain(context.Context) error
 }
 
-// defaultDrainTimeout stays under Kubernetes' default 30 s grace period so
-// the rest of shutdown finishes before SIGKILL.
-const defaultDrainTimeout = 20 * time.Second
+// defaultDrainTimeout fits the whole shutdown into Kubernetes' default 30 s
+// grace period at worst case: final heartbeat 5 s + drain 8 s + session close
+// grace 2 s + deregistration 5 s + telemetry flush 10 s.
+const defaultDrainTimeout = 8 * time.Second
 
 func serveGateway(ctx context.Context, server gatewayProcess, listener net.Listener, reporter *instanceReporter, heartbeat func() controlplane.InstanceHeartbeat, interval time.Duration, warm func(context.Context), drainTimeout time.Duration) error {
 	background, cancel := context.WithCancel(ctx)
