@@ -838,12 +838,15 @@ class ContinuingSpeechSession:
                 async for event in self._recover(cause, relay_error):
                     yield event
         except Exception as error:
-            # Whatever ends the stream, every commit still waiting is answered.
+            # Whatever ends the stream, every commit still waiting is answered,
+            # except where the default ends a stream that is not exact: there
+            # the error alone ends it, as on a plain session.
             self._ended = True
-            for event in self._fail_pending(
-                str(getattr(error, "code", "") or "stream_failed")
-            ):
-                yield event
+            if not (self._exact_only and not self._exact_seen):
+                for event in self._fail_pending(
+                    str(getattr(error, "code", "") or "stream_failed")
+                ):
+                    yield event
             raise
         finally:
             await self.aclose()
@@ -899,6 +902,7 @@ class ContinuingSpeechSession:
     def _on_final(self, data: dict[str, Any]) -> list[CanonicalEvent]:
         events: list[CanonicalEvent] = []
         failed_commit = False
+        answered: _Commit | None = None
         commit_id = data.get("commit_id")
         if isinstance(commit_id, str):
             if commit_id in self._failing:
@@ -918,8 +922,7 @@ class ContinuingSpeechSession:
             if commit_id is None:
                 pass
             elif commit_id in self._pending:
-                commit = self._pending.pop(commit_id)
-                self._log = [entry for entry in self._log if entry is not commit]
+                answered = self._pending.pop(commit_id)
             elif self._ours(commit_id):
                 # Already answered or failed: the app never sees an id twice.
                 del data["commit_id"]
@@ -986,6 +989,15 @@ class ContinuingSpeechSession:
                 if emitted:
                     # No covered_ms: audio up to the final's end is closed.
                     self._close(self._session_start_ms, emitted[-1]["end_ms"])
+        if answered is not None:
+            if self._exact_seen and self._confirmed and answered.position > self._trim:
+                # A covered stream: covered_ms has not reached the commit, so
+                # its audio is not closed (an empty answer says nothing). It
+                # stays in the log, without the answered id, until covered_ms
+                # passes it, so a replay keeps the turns apart.
+                answered.commit_id = None
+            else:
+                self._log = [entry for entry in self._log if entry is not answered]
         if self._hole_end_ms is not None and (
             (emitted and emitted[-1]["end_ms"] > self._hole_end_ms + ROUNDING_MS)
             or (covered is not None and covered >= self._hole_end_ms)
