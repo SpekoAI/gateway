@@ -65,11 +65,9 @@ class LiveKitSTTBridge:
         provider: str = "auto",
         credential_source: CredentialSource = "auto",
         stt_options: dict[str, Any] | None = None,
-        auto_reconnect: bool = False,
+        auto_reconnect: bool | None = None,
         on_continuation: Callable[[CanonicalEvent], None] | None = None,
     ) -> None:
-        if auto_reconnect and not isinstance(client, RelaySpeechClient):
-            raise ValueError("auto_reconnect requires a RelaySpeechClient")
         self._client = client
         self._on_continuation = on_continuation
         self._language = language
@@ -89,7 +87,11 @@ class LiveKitSTTBridge:
             request["stt"] = self._stt_options
         # Only a RelaySpeechClient takes the flag; other clients keep their
         # own signature.
-        reconnect = {"auto_reconnect": True} if self._auto_reconnect else {}
+        reconnect = (
+            {"auto_reconnect": self._auto_reconnect}
+            if isinstance(self._client, RelaySpeechClient)
+            else {}
+        )
         session = await self._client.open(
             SessionConfig(
                 kind="stt",
@@ -216,6 +218,15 @@ class LiveKitTTSStream:
                 )
 
 
+def _commit_failed() -> GatewayError:
+    return GatewayError(
+        "Speko Gateway STT commit failed",
+        code="commit_failed",
+        source="relay",
+        retryable=False,
+    )
+
+
 class LiveKitSTTStream:
     def __init__(
         self,
@@ -266,6 +277,7 @@ class LiveKitSTTStream:
         await self._session.aclose()
 
     async def events(self) -> AsyncIterator[LiveKitSpeechEvent]:
+        failed_commit = False
         async for event in self._session.events():
             if event.type == "error":
                 raise _stream_error(event)
@@ -287,17 +299,19 @@ class LiveKitSTTStream:
                 yield LiveKitSpeechEvent(type=event.type)
                 continue
             if event.type == "transcript.final" and event.data.get("commit_failed"):
-                # A commit answered without its transcript: its audio was lost.
-                # Fail the turn rather than finish it with words missing.
+                # A commit answered without its transcript. Lost audio fails
+                # the turn now rather than finish it with words missing. A
+                # stream that is failing raises its own error next, which
+                # wins; a clean end still fails the turn below.
                 self.continuation_counts["commit_failed"] += 1
-                raise GatewayError(
-                    "Speko Gateway STT commit failed",
-                    code="commit_failed",
-                    source="relay",
-                    retryable=False,
-                )
+                if event.data["commit_failed"] == "audio_fell_out_of_log":
+                    raise _commit_failed()
+                failed_commit = True
+                continue
             for mapped in _speech_events(event, local_speakers=self._local_speakers):
                 yield self._scoped(mapped)
+        if failed_commit:
+            raise _commit_failed()
 
     def _continuation_event(self, event: CanonicalEvent) -> None:
         self.continuation_counts[event.type] += 1

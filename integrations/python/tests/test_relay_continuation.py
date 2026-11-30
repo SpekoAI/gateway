@@ -210,6 +210,7 @@ async def run(
     commits: tuple[int, ...] = (),
     limits: Limits = FAST,
     pace: float = 0.002,
+    reconnect: bool | None = True,
 ) -> tuple[list[Any], list[str], ContinuingSpeechSession]:
     """Stream the blocks, commit after the given block indexes, finish, and
     return every event and every commit id."""
@@ -223,7 +224,7 @@ async def run(
             base_url=origin,
         )
         try:
-            session = await client.open(config(), auto_reconnect=True)
+            session = await client.open(config(), auto_reconnect=reconnect)
             assert isinstance(session, ContinuingSpeechSession)
             session._limits = limits
 
@@ -275,6 +276,60 @@ def assert_commits_once(events: list[Any], commit_ids: list[str]) -> None:
 
 
 VALUES = list(range(1, 41))  # 4 s, 40 distinct words
+
+
+async def test_by_default_an_exact_session_continues():
+    # Deepgram-like: finals carry covered_ms, so the default continues.
+    fake = FakeRelay(drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 15 * BLOCK)
+    events, _, _ = await run(fake, VALUES, reconnect=None)
+    assert words(events) == expected(VALUES)
+    assert [event.data["exact"] for event in events if event.type == "session.continued"] == [True]
+
+
+async def test_by_default_a_session_without_covered_ms_fails_like_a_plain_one():
+    # No covered_ms before the drop: the default does not continue. The
+    # stream fails as a plain session's does, with no continuation events
+    # and no new dial.
+    fake = FakeRelay(covered=False, drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 15 * BLOCK)
+    with pytest.raises(GatewayError, match="ended without final usage"):
+        await run(fake, VALUES, reconnect=None)
+    assert len(fake.dials) == 1
+
+
+async def test_by_default_a_relay_error_without_covered_ms_ends_the_stream():
+    # A retryable relay error before any covered_ms: the relay's own error
+    # ends the stream, as on a plain session, and no commit_failed goes out.
+    socket = StubSocket([
+        {"type": "transcript.final", "text": "words"},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = ContinuingSpeechSession(
+        dial=None,  # type: ignore[arg-type]
+        configure={"type": "session.configure"},
+        websocket=socket,  # type: ignore[arg-type]
+        ready=READY,
+        metadata={"request_id": "req_0", "route": {"provider": "fixture"}},
+        sample_rate=RATE,
+        channels=1,
+        limits=FAST,
+        exact_only=True,
+    )
+    await session.send_audio(block(1))
+    await session.commit_audio()
+    seen = []
+    with pytest.raises(GatewayError) as failure:
+        async for event in session.events():
+            seen.append(event)
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert [event.type for event in seen] == ["transcript.final"]
+
+
+async def test_explicit_auto_reconnect_continues_without_covered_ms():
+    fake = FakeRelay(covered=False, drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 15 * BLOCK)
+    events, _, _ = await run(fake, VALUES, reconnect=True)
+    assert [event for event in events if event.type == "session.continued"]
+    assert len(fake.dials) == 2
 
 
 async def test_no_drop_baseline():
@@ -512,12 +567,25 @@ async def test_unconfirmed_continuation_restarts_without_pretending():
     assert "continuation" not in json.loads(fake.dials[1].configure)
 
 
-async def test_old_clients_send_the_same_configure():
+async def test_default_open_continues():
     fake = FakeRelay()
     async with relay(fake) as origin:
         client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
         try:
             session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+            await session.aclose()
+        finally:
+            await client.aclose()
+    assert json.loads(fake.dials[0].configure)["continuation"] == {}
+
+
+async def test_auto_reconnect_false_sends_the_old_configure():
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config(), auto_reconnect=False)
             assert not isinstance(session, ContinuingSpeechSession)
             await session.finish()
             async for _ in session.events():
@@ -527,40 +595,664 @@ async def test_old_clients_send_the_same_configure():
     assert "continuation" not in json.loads(fake.dials[0].configure)
 
 
-async def test_integrations_pass_the_flag_through():
+async def test_integrations_continue_by_default_and_pass_false_through():
     from speko_gateway._livekit_bridge import LiveKitSTTBridge
 
+    frame = type("Frame", (), {"sample_rate": RATE, "num_channels": 1})()
     fake = FakeRelay()
     async with relay(fake) as origin:
         client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
         try:
-            bridge = LiveKitSTTBridge(client, provider="fixture", model="fixture-model", credential_source="managed", auto_reconnect=True)
-            stream = await bridge.start(type("Frame", (), {"sample_rate": RATE, "num_channels": 1})())
-            assert isinstance(stream._session, ContinuingSpeechSession)
-            await stream.aclose()
+            for flag, continuing in (({}, True), ({"auto_reconnect": False}, False)):
+                bridge = LiveKitSTTBridge(client, provider="fixture", model="fixture-model", credential_source="managed", **flag)
+                stream = await bridge.start(frame)
+                assert isinstance(stream._session, ContinuingSpeechSession) is continuing
+                await stream.aclose()
 
             pipecat = pytest.importorskip("speko_gateway.pipecat")
-            service = pipecat.SpekoSTTService(client, provider="fixture", model="fixture-model", credential_source="managed", sample_rate=RATE, auto_reconnect=True)
-            service._sample_rate = RATE
-            session = await service._open_session(provider="fixture", model="fixture-model")
-            assert isinstance(session, ContinuingSpeechSession)
+            for flag, continuing in (({}, True), ({"auto_reconnect": False}, False)):
+                service = pipecat.SpekoSTTService(client, provider="fixture", model="fixture-model", credential_source="managed", sample_rate=RATE, **flag)
+                service._sample_rate = RATE
+                session = await service._open_session(provider="fixture", model="fixture-model")
+                assert isinstance(session, ContinuingSpeechSession) is continuing
+                await session.aclose()
+        finally:
+            await client.aclose()
+    assert ["continuation" in json.loads(dial.configure) for dial in fake.dials] == [True, False, True, False]
+    # Clients other than RelaySpeechClient never get the flag.
+    LiveKitSTTBridge(object())
+
+
+async def test_non_pcm_stt_opens_a_plain_session():
+    fake = FakeRelay()
+    opus = config()
+    opus.media["encoding"] = "opus"
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(opus)
+            assert not isinstance(session, ContinuingSpeechSession)
             await session.aclose()
         finally:
             await client.aclose()
-    assert [json.loads(dial.configure)["continuation"] for dial in fake.dials] == [{}, {}]
-    with pytest.raises(ValueError):
-        LiveKitSTTBridge(object(), auto_reconnect=True)
+    assert "continuation" not in json.loads(fake.dials[0].configure)
 
 
-async def test_auto_reconnect_needs_pcm_stt():
-    client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url="http://127.0.0.1:1")
-    opus = config()
-    opus.media["encoding"] = "opus"
-    try:
-        with pytest.raises(ValueError):
-            await client.open(opus, auto_reconnect=True)
-    finally:
+async def test_a_large_chunk_goes_out_on_a_healthy_socket():
+    # 46 s of 16 kHz mono PCM in one chunk: past the backlog limit (log cap
+    # plus outage budget), but written at once, as the plain session does.
+    chunk = block(0) * 460
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+            await session.send_audio(chunk)
+            assert session._delivered == len(chunk)
+            await session.aclose()
+        finally:
+            await client.aclose()
+
+
+async def test_a_failed_write_of_a_large_chunk_fails_the_stream():
+    # A chunk past the backlog limit cannot wait for a replay. When its write
+    # fails, send_audio fails, as on a plain session, and so does the stream.
+    chunk = block(0) * 460
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+
+            async def broken(_data):
+                raise ConnectionResetError("socket gone")
+
+            session._ws.send_bytes = broken
+            with pytest.raises(GatewayError, match="too far behind"):
+                await session.send_audio(chunk)
+            assert session._appended == 0
+            with pytest.raises(GatewayError, match="too far behind"):
+                await session.send_audio(block(1))
+            await session._ws.close()
+            with pytest.raises(GatewayError, match="too far behind"):
+                async for _ in session.events():
+                    pass
+        finally:
+            await client.aclose()
+    assert len(fake.dials) == 1
+
+
+async def test_a_failed_large_write_does_not_continue_under_a_running_reader():
+    # The reader sees the socket close while the oversize write is still in
+    # flight: it must not open a new session for audio send_audio refuses.
+    chunk = block(0) * 460
+    fake = FakeRelay()
+    events: list[Any] = []
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+            session._limits = FAST
+
+            async def read() -> None:
+                async for event in session.events():
+                    events.append(event)
+
+            reader = asyncio.create_task(read())
+            await asyncio.sleep(0.05)
+            socket = session._ws
+
+            async def broken(_data):
+                await socket.close()
+                await asyncio.sleep(0.2)
+                raise ConnectionResetError("socket gone")
+
+            socket.send_bytes = broken
+            with pytest.raises(GatewayError, match="too far behind"):
+                await session.send_audio(chunk)
+            with pytest.raises(GatewayError, match="too far behind"):
+                await asyncio.wait_for(reader, 2)
+        finally:
+            await client.aclose()
+    assert len(fake.dials) == 1
+    assert not [event for event in events if event.type == "session.continued"]
+
+
+async def test_a_cancelled_large_write_does_not_continue():
+    # The socket drops and the caller gives up on the oversize write: the
+    # chunk cannot wait for a replay, so no new session replays it.
+    chunk = block(0) * 460
+    fake = FakeRelay()
+    events: list[Any] = []
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+            # The cancel does not stop a started write; its own bound
+            # (write_timeout) decides when it has failed.
+            session._limits = Limits(retry_delay=0.01, replay_speed=50, write_timeout=0.3)
+
+            async def read() -> None:
+                async for event in session.events():
+                    events.append(event)
+
+            reader = asyncio.create_task(read())
+            await asyncio.sleep(0.05)
+            socket = session._ws
+
+            async def hung(_data):
+                await socket.close()
+                await asyncio.sleep(5)
+
+            socket.send_bytes = hung
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await asyncio.wait_for(session.send_audio(chunk), 0.1)
+            with pytest.raises(GatewayError, match="too far behind"):
+                await asyncio.wait_for(reader, 2)
+        finally:
+            await client.aclose()
+    assert len(fake.dials) == 1
+    assert not [event for event in events if event.type == "session.continued"]
+
+
+async def test_a_cancelled_large_write_on_an_open_socket_fails_the_stream():
+    # The caller gives up on the oversize write while the socket is still
+    # open: the stream fails at once, and finish() cannot report success.
+    chunk = block(0) * 460
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+            # The cancel does not stop a started write; its own bound
+            # (write_timeout) decides when it has failed.
+            session._limits = Limits(retry_delay=0.01, replay_speed=50, write_timeout=0.3)
+
+            async def read() -> None:
+                async for _ in session.events():
+                    pass
+
+            reader = asyncio.create_task(read())
+            await asyncio.sleep(0.05)
+
+            async def hung(_data):
+                await asyncio.sleep(5)
+
+            session._ws.send_bytes = hung
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await asyncio.wait_for(session.send_audio(chunk), 0.1)
+            with pytest.raises(GatewayError, match="too far behind"):
+                await asyncio.wait_for(reader, 2)
+            with pytest.raises(GatewayError):
+                await session.finish()
+        finally:
+            await client.aclose()
+    assert len(fake.dials) == 1
+
+
+async def test_closing_the_client_ends_an_idle_reader():
+    # The socket goes with the client; with no audio to replay the reader
+    # would wait for input forever. It fails instead, as a plain one does.
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        session = await client.open(config())
+        assert isinstance(session, ContinuingSpeechSession)
+
+        async def read() -> None:
+            async for _ in session.events():
+                pass
+
+        reader = asyncio.create_task(read())
+        await asyncio.sleep(0.05)
         await client.aclose()
+        with pytest.raises(GatewayError, match="client is closed"):
+            await asyncio.wait_for(reader, 1)
+    assert len(fake.dials) == 1
+
+
+async def test_a_caller_key_without_the_flag_keeps_the_old_configure():
+    # A caller-managed idempotency_key may retry an open sent before the
+    # upgrade: without an explicit flag its configure bytes stay as they were.
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            plain = await client.open(config(), idempotency_key="caller-key-1")
+            assert not isinstance(plain, ContinuingSpeechSession)
+            await plain.finish()
+            async for _ in plain.events():
+                pass
+            continuing = await client.open(config(), idempotency_key="caller-key-2", auto_reconnect=True)
+            assert isinstance(continuing, ContinuingSpeechSession)
+            await continuing.aclose()
+        finally:
+            await client.aclose()
+    assert ["continuation" in json.loads(dial.configure) for dial in fake.dials] == [False, True]
+
+
+async def test_closing_the_client_while_open_finishes_ends_the_reader():
+    # The client closes right after the dial answered, before open() has
+    # registered the session (on Python 3.11 wait_for leaves that gap): the
+    # session still learns of it, and its reader fails instead of hanging.
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        dial = client._dial
+
+        async def dial_then_close(*args, **kwargs):
+            answered = await dial(*args, **kwargs)
+            await client.aclose()
+            return answered
+
+        client._dial = dial_then_close  # type: ignore[method-assign]
+        session = await client.open(config())
+        assert isinstance(session, ContinuingSpeechSession)
+
+        async def read() -> None:
+            async for _ in session.events():
+                pass
+
+        with pytest.raises(GatewayError, match="client is closed"):
+            await asyncio.wait_for(read(), 1)
+
+
+async def test_giving_up_keeps_the_last_relay_request_id():
+    from speko_gateway._relay_continuation import DialRefused
+
+    # A retryable provider error, then refusals until the attempts run out:
+    # the final error still names the relay request, as the plain path does.
+    async def refuse(configure, key, cancelled):
+        raise DialRefused(
+            "provider_error",
+            True,
+            GatewayError("Relay speech request failed", code="provider_error", source="relay", request_id="req_last", retryable=False),
+        )
+
+    socket = StubSocket([{"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_first"}}])
+    session = stub_session(socket, dial=refuse)
+    await session.send_audio(block(1))
+    with pytest.raises(GatewayError) as failure:
+        async for _ in session.events():
+            pass
+    assert failure.value.request_id == "req_last"
+    assert not failure.value.retryable
+
+
+async def test_a_retryable_error_after_finish_with_nothing_to_replay_keeps_its_fields():
+    # All audio is covered and finish() went out; then the relay fails the
+    # session with a retryable error. Nothing is left to continue, so the
+    # stream fails with the relay's own error, code and request_id included.
+    socket = StubSocket([
+        {"type": "transcript.final", "text": "all of it", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = stub_session(socket)
+    await session.send_audio(block(1))
+    await session.finish()
+    with pytest.raises(GatewayError) as failure:
+        async for _ in session.events():
+            pass
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+
+
+async def test_covered_ms_during_a_write_keeps_the_boundary_and_the_relay_error():
+    # The final covering the chunk arrives while its write is still in
+    # flight. The boundary it acknowledges survives the write, so after
+    # finish() nothing is replayed (no dial, no second copy of the audio) and
+    # the relay's own error ends the stream.
+    written = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowWrite(StubSocket):
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            written.set()
+            await release.wait()
+
+    socket = SlowWrite([
+        {"type": "transcript.final", "text": "all of it", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = stub_session(socket)
+    sending = asyncio.create_task(session.send_audio(block(1)))
+    await written.wait()
+
+    async def read() -> None:
+        async for _ in session.events():
+            pass
+
+    reader = asyncio.create_task(read())
+    await asyncio.sleep(0.05)
+    release.set()
+    await sending
+    await session.finish()
+    with pytest.raises(GatewayError) as failure:
+        await asyncio.wait_for(reader, 2)
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert socket.sent == [block(1)]
+
+
+async def test_covered_ms_read_after_a_write_failed_past_handover_keeps_the_boundary():
+    # The write hands its bytes to the transport and then fails; the final
+    # covering them was already received. Its boundary holds, so after
+    # finish() nothing is replayed and the relay's own error ends the stream.
+    class FailsAfterHandover(StubSocket):
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            raise ConnectionResetError("drain failed")
+
+    socket = FailsAfterHandover([
+        {"type": "transcript.final", "text": "all of it", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = stub_session(socket)
+    await session.send_audio(block(1))
+    await session.finish()
+    with pytest.raises(GatewayError) as failure:
+        async for _ in session.events():
+            pass
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert socket.sent == [block(1)]
+
+
+async def test_an_invalid_relay_error_code_never_reaches_the_reconnect_cause():
+    socket = StubSocket([
+        {"type": "error", "error": {"code": "bad\ncode <x>", "retryable": True}},
+    ])
+    session = stub_session(socket)
+    events = session.events()
+    first = await events.__anext__()
+    await events.aclose()
+    assert first.type == "session.reconnecting"
+    assert first.data["cause"] == "error"
+
+
+async def test_an_invalid_dial_refusal_code_never_reaches_the_error():
+    fake = FakeRelay(
+        drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 15 * BLOCK,
+        refuse=lambda index: {"code": "bad\ncode <x>", "retryable": True} if index >= 1 else None,
+    )
+    with pytest.raises(GatewayError) as failure:
+        await run(fake, VALUES)
+    assert failure.value.code == "error"
+    assert "\n" not in str(failure.value) and "<x>" not in str(failure.value)
+
+
+@pytest.mark.parametrize("pause", [0, 0.3])
+async def test_a_write_timeout_keeps_messages_already_received(pause):
+    # The write times out while the final covering it and the relay's error
+    # are already received. Closing the socket must not swallow them: after
+    # finish() nothing is replayed and the relay's own error ends the stream,
+    # also when the app starts reading only after the drain window.
+    class DropsUnreadOnClose(StubSocket):
+        def __init__(self, incoming: list[dict[str, Any]]) -> None:
+            super().__init__()
+            self.queue: asyncio.Queue[Any] = asyncio.Queue()
+            for value in incoming:
+                self.queue.put_nowait(value)
+
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            # Like aiohttp's close(): unread messages are read and discarded.
+            self.closed = True
+            while not self.queue.empty():
+                self.queue.get_nowait()
+            self.queue.put_nowait(None)
+
+        async def _messages(self):
+            while True:
+                value = await self.queue.get()
+                if value is None:
+                    yield aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, None, None)
+                    return
+                yield aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(value), None)
+
+    socket = DropsUnreadOnClose([
+        {"type": "transcript.final", "text": "all of it", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = stub_session(socket, write_timeout=0.05)
+    await session.send_audio(block(1))
+    await session.finish()
+    await asyncio.sleep(pause)
+    with pytest.raises(GatewayError) as failure:
+        async for _ in session.events():
+            pass
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert socket.sent == [block(1)]
+
+
+async def test_a_pause_between_finals_after_a_failed_write_drops_nothing_buffered():
+    # The write times out with two finals and the relay's error already
+    # received. The app pauses on the first final for longer than the drain
+    # window: the second final and the error are still delivered, nothing is
+    # replayed.
+    class DropsUnreadOnClose(StubSocket):
+        def __init__(self, incoming: list[dict[str, Any]]) -> None:
+            super().__init__()
+            self.queue: asyncio.Queue[Any] = asyncio.Queue()
+            for value in incoming:
+                self.queue.put_nowait(value)
+
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            self.closed = True
+            while not self.queue.empty():
+                self.queue.get_nowait()
+            self.queue.put_nowait(None)
+
+        async def _messages(self):
+            while True:
+                value = await self.queue.get()
+                if value is None:
+                    yield aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, None, None)
+                    return
+                yield aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(value), None)
+
+    socket = DropsUnreadOnClose([
+        {"type": "transcript.final", "text": "first", "covered_ms": 50},
+        {"type": "transcript.final", "text": "second", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = stub_session(socket, write_timeout=0.05)
+    await session.send_audio(block(1))
+    await session.finish()
+    texts = []
+    with pytest.raises(GatewayError) as failure:
+        async for event in session.events():
+            if event.type == "transcript.final":
+                texts.append(event.data["text"])
+                await asyncio.sleep(0.3)
+    assert texts == ["first", "second"]
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert socket.sent == [block(1)]
+
+
+@pytest.mark.parametrize("code", ["made_up_code", ["provider_error"], {"x": 1}])
+async def test_only_a_known_relay_error_code_names_the_reconnect_cause(code):
+    # Unknown codes, even well formed, and non-string codes (which must not
+    # crash the reader) name no cause: it reaches integration logs.
+    socket = StubSocket([
+        {"type": "error", "error": {"code": code, "retryable": True}},
+    ])
+    session = stub_session(socket)
+    events = session.events()
+    first = await events.__anext__()
+    await events.aclose()
+    assert first.type == "session.reconnecting"
+    assert first.data["cause"] == "error"
+
+
+async def test_continuation_events_carry_only_the_schema_route():
+    session = stub_session(StubSocket())
+    await session.send_audio(block(1))
+    ready = {
+        **READY,
+        "request_id": "req_1",
+        "route": {"provider": "fixture", "model": "m", "region": "r1", "attempt_id": "a1", "note": "x\ny"},
+    }
+    session._live, session._recovering = False, True
+    events, _ = await resume(session, 0, ready)
+    continued = [event for event in events if event.type == "session.continued"]
+    assert continued[0].data["route"] == {"provider": "fixture", "model": "m"}
+    await session.aclose()
+
+
+async def test_a_first_replay_write_timeout_keeps_messages_already_received():
+    # After a drop, the first replay write on the new session times out while
+    # its final covering the replay and the relay's error already arrived.
+    # They are not discarded: nothing is replayed again after finish() and
+    # the relay's own error ends the stream.
+    class HungWithMessages(StubSocket):
+        def __init__(self, incoming: list[dict[str, Any]]) -> None:
+            super().__init__()
+            self.queue: asyncio.Queue[Any] = asyncio.Queue()
+            for value in incoming:
+                self.queue.put_nowait(value)
+
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            # Like aiohttp's close(): unread messages are read and discarded.
+            self.closed = True
+            while not self.queue.empty():
+                self.queue.get_nowait()
+            self.queue.put_nowait(None)
+
+        async def _messages(self):
+            while True:
+                value = await self.queue.get()
+                if value is None:
+                    yield aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, None, None)
+                    return
+                yield aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(value), None)
+
+    second = HungWithMessages([
+        {"type": "transcript.final", "text": "all of it", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    dials: list[str] = []
+
+    async def dial(configure, key, cancelled):
+        dials.append(configure)
+        if len(dials) > 1:
+            raise AssertionError("no second dial expected")
+        return second, {**READY, "request_id": "req_1"}
+
+    session = stub_session(StubSocket(), dial=dial, write_timeout=0.05)
+    await session.send_audio(block(1))
+    await session.finish()
+    with pytest.raises(GatewayError) as failure:
+        async for _ in session.events():
+            pass
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert len(dials) == 1
+
+
+async def test_an_unknown_terminal_relay_code_reaches_neither_the_error_nor_commits():
+    socket = StubSocket([
+        {"type": "error", "error": {"code": "made_up_code", "retryable": False}},
+    ])
+    session = stub_session(socket)
+    await session.send_audio(block(1))
+    await session.commit_audio()
+    events: list[Any] = []
+    with pytest.raises(GatewayError) as failure:
+        async for event in session.events():
+            events.append(event)
+    assert "made_up_code" not in (failure.value.code or "")
+    assert "made_up_code" not in str(failure.value)
+    failed = [event.data["commit_failed"] for event in events if event.data.get("commit_failed")]
+    assert failed and all("made_up_code" not in reason for reason in failed)
+
+
+async def test_a_commit_failed_field_from_the_relay_never_reaches_the_app():
+    # commit_failed is the SDK's own marker, not part of the Router schema:
+    # one sent by the relay is dropped, so it can neither be logged nor end
+    # an integration's stream.
+    socket = StubSocket([
+        {"type": "transcript.final", "text": "words", "commit_failed": "audio_fell_out_of_log\nforged"},
+    ])
+    session = stub_session(socket)
+    events = session.events()
+    first = await events.__anext__()
+    await events.aclose()
+    assert first.type == "transcript.final"
+    assert "commit_failed" not in first.data
+
+
+async def test_continuation_events_carry_only_the_requested_provider_and_model():
+    # region and attempt_id are free-form Router text that integrations log:
+    # events carry only provider and model, which admission checked against
+    # the request.
+    session = stub_session(StubSocket())
+    await session.send_audio(block(1))
+    ready = {
+        **READY,
+        "request_id": "req_1",
+        "route": {"provider": "fixture", "model": "m", "region": "any~text", "attempt_id": "free=form"},
+    }
+    session._live, session._recovering = False, True
+    events, _ = await resume(session, 0, ready)
+    continued = [event for event in events if event.type == "session.continued"]
+    assert continued[0].data["route"] == {"provider": "fixture", "model": "m"}
+    await session.aclose()
+
+
+async def test_reading_after_a_failed_write_is_bounded_in_total():
+    # A steady stream of frames after a write timed out must not hold the
+    # reconnect off: the drain window is one deadline, not one per frame.
+    class Chatty(StubSocket):
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            await asyncio.Event().wait()
+
+        async def _messages(self):
+            while not self.closed:
+                await asyncio.sleep(0.1)
+                yield aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps({"type": "usage.updated", "usage": {}}), None)
+            yield aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, None, None)
+
+    session = stub_session(Chatty(), write_timeout=0.05)
+    reconnecting = asyncio.Event()
+
+    async def read() -> None:
+        async for event in session.events():
+            if event.type == "session.reconnecting":
+                reconnecting.set()
+                return
+
+    reader = asyncio.create_task(read())
+    loop = asyncio.get_running_loop()
+    await session.send_audio(block(1))
+    dropped = loop.time()
+    try:
+        await asyncio.wait_for(reconnecting.wait(), 2)
+        assert loop.time() - dropped < 0.5
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        await session.aclose()
 
 
 def test_align_is_unique_or_nothing():
@@ -696,8 +1388,10 @@ async def test_failed_sends_are_not_delivered_and_never_dropped():
     # Nothing reached a provider: nothing is delivered, nothing is silence.
     assert session._delivered == 0
     assert session._log_start() == 0
+    # A final can acknowledge at most the one chunk handed to the socket
+    # (its write may have failed after the handover), never queued audio.
     session._on_final({"text": "", "covered_ms": 2_000})
-    assert session._trim == 0
+    assert session._trim <= BLOCK
 
 
 async def test_queued_audio_does_not_make_covered_ms_stale():
@@ -829,7 +1523,9 @@ async def test_cancel_during_dial_adopts_no_socket():
     await session.cancel()
     release.set()
     await asyncio.wait_for(reader, 2)
-    assert adopted.closed and adopted.sent == []
+    # cancel() abandons the dial before it returns (a real dial closes the
+    # socket it opened when cancelled): nothing is adopted or sent.
+    assert adopted.sent == []
     assert [event.type for event in collected] == ["session.reconnecting"]
     with pytest.raises(GatewayError):
         await session.send_audio(block(2))
@@ -843,6 +1539,96 @@ async def test_commit_ids_reach_the_app_once():
     again = session._on_final({"text": "", "commit_id": commit_id})
     assert first[-1].data["commit_id"] == commit_id
     assert "commit_id" not in again[-1].data
+
+
+async def test_an_empty_answer_without_covered_ms_keeps_the_replay_point():
+    # The Router answers input.commit with its own empty final: no words, no
+    # covered_ms. After 7 s of audio it must not move the replay point (to
+    # 5 s before arrival), or a reconnect would skip the start of speech.
+    session = stub_session(StubSocket())
+    for _ in range(70):
+        await session.send_audio(block(1))
+    commit_id = await session.commit_audio()
+    session._on_final({"text": "", "commit_id": commit_id})
+    assert session._trim == 0
+    await session.aclose()
+
+
+async def test_in_a_covered_session_only_covered_ms_moves_the_replay_point():
+    # The stream has covered_ms and the new session confirmed continuation:
+    # a final without covered_ms, timed or not, never moves the replay point.
+    session = stub_session(StubSocket())
+    for _ in range(30):
+        await session.send_audio(block(1))
+    session._on_final({"text": "w1", "covered_ms": 1_000})
+    assert session._trim == ms(1_000)
+    session._live, session._recovering = False, True
+    await resume(session, 1_000)
+    for _ in range(100):
+        if session._delivered == ms(3_000):
+            break
+        await asyncio.sleep(0.01)
+    session._on_final({"text": "more words", "segments": [seg("more words", 1_000, 2_500)]})
+    session._on_final({"text": "untimed words"})
+    assert session._trim == ms(1_000)
+    await session.aclose()
+
+
+async def test_in_a_covered_stream_an_empty_answer_keeps_a_commit_past_the_boundary():
+    # covered_ms has reached 1 s. The commit at 2 s is answered empty: its
+    # audio is not covered yet, so it stays in the log for a replay (without
+    # the answered id) and the two turns stay apart.
+    session = stub_session(StubSocket())
+    for _ in range(10):
+        await session.send_audio(block(1))
+    session._on_final({"text": "w1", "covered_ms": 1_000})
+    for _ in range(10):
+        await session.send_audio(block(1))
+    first = await session.commit_audio()
+    session._on_final({"text": "", "commit_id": first})
+    for _ in range(10):
+        await session.send_audio(block(1))
+    second = await session.commit_audio()
+    session._live, session._recovering = False, True
+    _, socket = await resume(session, 1_000)
+    for _ in range(200):
+        if sum(isinstance(item, dict) for item in socket.sent) == 2:
+            break
+        await asyncio.sleep(0.01)
+    controls = [index for index, item in enumerate(socket.sent) if isinstance(item, dict)]
+    assert [socket.sent[index] for index in controls] == [
+        {"type": "input.commit"},
+        {"type": "input.commit", "commit_id": second},
+    ]
+    assert sum(len(item) for item in socket.sent[: controls[0]] if isinstance(item, bytes)) == ms(1_000)
+    await session.aclose()
+
+
+async def test_by_default_a_terminal_error_without_covered_ms_sends_no_commit_failed():
+    # As on a plain session: the relay's terminal error alone ends the
+    # stream, with no commit_failed for the pending commit before it.
+    socket = StubSocket([
+        {"type": "error", "error": {"code": "provider_error", "retryable": False, "request_id": "req_p"}},
+    ])
+    session = ContinuingSpeechSession(
+        dial=None,  # type: ignore[arg-type]
+        configure={"type": "session.configure"},
+        websocket=socket,  # type: ignore[arg-type]
+        ready=READY,
+        metadata={"request_id": "req_0", "route": {"provider": "fixture"}},
+        sample_rate=RATE,
+        channels=1,
+        limits=FAST,
+        exact_only=True,
+    )
+    await session.send_audio(block(1))
+    await session.commit_audio()
+    seen = []
+    with pytest.raises(GatewayError) as failure:
+        async for event in session.events():
+            seen.append(event)
+    assert failure.value.code == "provider_error"
+    assert seen == []
 
 
 async def test_session_closed_resolves_pending_commits():
@@ -889,6 +1675,184 @@ async def test_overflow_fails_only_commits_whose_own_audio_fell_out():
     assert gap.data == {"from_ms": 0, "to_ms": 2_000}
     # The gap comes before the failed commit it explains.
     assert events.index(gap) < events.index(finals(events)[0])
+    await session.aclose()
+
+
+async def test_a_commit_after_a_gap_over_its_audio_fails():
+    from speko_gateway._relay_continuation import _Audio
+
+    # The first 2 s fell out of the log during the outage. A commit taken
+    # after the reconnect still covers them: it fails like a pending one.
+    session = stub_session(StubSocket())
+    session._log = [_Audio(ms(2_000), block(1) * 20)]
+    session._appended = ms(4_000)
+    events, _ = await resume(session, 2_000)
+    assert [event for event in events if event.type == "session.gap"]
+    commit_id = await session.commit_audio()
+    answered = session._on_final({"text": "the rest", "commit_id": commit_id})
+    # Answered without its transcript: the words lack their start.
+    assert [event.data for event in answered] == [
+        {"text": "", "commit_id": commit_id, "commit_failed": "audio_fell_out_of_log"}
+    ]
+    # The next commit's audio starts after the gap: it is answered normally.
+    await session.send_audio(block(3) * 10)
+    later = await session.commit_audio()
+    answered = session._on_final({"text": "fresh words", "commit_id": later})
+    assert all("commit_failed" not in event.data for event in answered)
+    await session.aclose()
+
+
+@pytest.mark.parametrize("stall", ["before_write", "in_drain"])
+async def test_a_cancelled_send_still_finishes_its_write(stall):
+    # aiohttp hands a frame to the transport before its first await (the
+    # drain), so a cancel cannot take the bytes back. The write runs on and
+    # its own outcome decides the chunk: here it succeeds, so the chunk is
+    # delivered and keeps its place on the timeline.
+    class SlowSocket(StubSocket):
+        async def send_bytes(self, data: bytes) -> None:
+            if stall == "in_drain":
+                await super().send_bytes(data)
+            await asyncio.sleep(0.2)
+            if stall == "before_write":
+                await super().send_bytes(data)
+
+    session = stub_session(SlowSocket())
+    sending = asyncio.create_task(session.send_audio(block(1)))
+    await asyncio.sleep(0.05)
+    sending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sending
+    await session.send_audio(block(2))
+    assert session._ws.sent == [block(1), block(2)]
+    assert [entry.start for entry in session._log] == [0, BLOCK]
+    assert session._delivered == 2 * BLOCK
+    await session.aclose()
+
+
+async def test_a_send_cancelled_during_a_reconnect_still_replays_its_chunk():
+    # The socket drops under a write and the caller cancels it while the
+    # reader waits to dial: the chunk was not delivered, so the new session
+    # gets it; it never opens with nothing to replay.
+    fake = FakeRelay()
+    events: list[Any] = []
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id="00000000-0000-4000-8000-000000000000", base_url=origin)
+        try:
+            session = await client.open(config(), auto_reconnect=True)
+            assert isinstance(session, ContinuingSpeechSession)
+            session._limits = FAST
+
+            async def read() -> None:
+                async for event in session.events():
+                    events.append(event)
+                    if event.type == "session.continued":
+                        return
+
+            reader = asyncio.create_task(read())
+            await asyncio.sleep(0.05)
+            socket = session._ws
+
+            async def failing(_data):
+                await socket.close()
+                await asyncio.sleep(0.3)
+                raise ConnectionResetError("socket gone")
+
+            socket.send_bytes = failing
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await asyncio.wait_for(session.send_audio(block(1) * 5), 0.1)
+            await asyncio.wait_for(reader, 3)
+        finally:
+            await client.aclose()
+    continued = [event for event in events if event.type == "session.continued"]
+    assert continued and continued[0].data["replayed_ms"] > 0
+
+
+async def test_a_failed_commit_still_moves_the_replay_point_and_resets_attempts():
+    from speko_gateway._relay_continuation import _Audio
+
+    session = stub_session(StubSocket())
+    session._log = [_Audio(ms(2_000), block(1) * 20)]
+    session._appended = ms(4_000)
+    await resume(session, 2_000)
+    await session.send_audio(block(3) * 10)
+    commit_id = await session.commit_audio()
+    await asyncio.sleep(0.3)  # the replay and the new audio go out
+    session._attempts = 2
+    answered = session._on_final(
+        {"text": "the rest", "commit_id": commit_id, "covered_ms": 4_900,
+         "segments": [{"text": "the rest", "start_ms": 4_100, "end_ms": 4_900}]}
+    )
+    assert [event.data for event in answered] == [
+        {"text": "", "commit_id": commit_id, "commit_failed": "audio_fell_out_of_log"}
+    ]
+    # The final is still evidence: covered_ms moves the replay point and a
+    # final on new audio starts a new outage budget.
+    assert session._trim > ms(4_000)
+    assert session._attempts == 0
+    await session.aclose()
+
+
+async def test_lost_audio_that_finals_already_cover_fails_no_commit():
+    from speko_gateway._relay_continuation import _Audio, _Commit
+
+    # The first 2 s fell out of the log, but delivered finals cover them:
+    # nothing is missing, so no gap and no failed commit, pending or later.
+    session = stub_session(StubSocket())
+    pending = _Commit(ms(1_000), "speko-c1", 0)
+    session._commit_seq = 1
+    session._pending = {"speko-c1": pending}
+    session._log = [pending, _Audio(ms(2_000), block(1) * 20)]
+    session._appended = ms(4_000)
+    session._close(0, 2_000)
+    events, _ = await resume(session, 2_000)
+    assert not [event for event in events if event.type == "session.gap"]
+    assert not [event for event in finals(events) if "commit_failed" in event.data]
+    later = await session.commit_audio()
+    answered = session._on_final({"text": "fresh words", "commit_id": later})
+    assert all("commit_failed" not in event.data for event in answered)
+    await session.aclose()
+
+
+async def test_aclose_ends_a_reader_that_is_dialling():
+    async def hung_dial(configure, key, cancelled):
+        await asyncio.sleep(10)
+        raise AssertionError("the dial was not abandoned")
+
+    session = stub_session(StubSocket(), dial=hung_dial)
+    await session.send_audio(block(1))
+
+    async def read() -> None:
+        async for _ in session.events():
+            pass
+
+    reader = asyncio.create_task(read())
+    await asyncio.sleep(0.1)
+    await session.aclose()
+    done, _ = await asyncio.wait({reader}, timeout=0.5)
+    assert reader in done
+    assert reader.exception() is None
+
+
+async def test_a_reader_cancelled_as_the_dial_returns_stays_cancelled():
+    # asyncio.wait_for on Python 3.10/3.11 drops a cancel that lands as the
+    # awaited dial finishes; the reader must still end cancelled.
+    reader: asyncio.Task[None] | None = None
+
+    async def dial(configure, key, cancelled):
+        assert reader is not None
+        reader.cancel()
+        return StubSocket(), READY
+
+    session = stub_session(StubSocket(), dial=dial)
+    await session.send_audio(block(1))
+
+    async def read() -> None:
+        async for _ in session.events():
+            pass
+
+    reader = asyncio.create_task(read())
+    await asyncio.wait({reader}, timeout=2)
+    assert reader.done() and reader.cancelled()
     await session.aclose()
 
 
@@ -1156,7 +2120,8 @@ async def test_no_continued_when_the_first_replay_write_fails():
     socket = StubSocket(fail=True)
     events = await session._resume(socket, {**READY, "request_id": "req_1"}, asked=True, start=0)
     assert "session.continued" not in [event.type for event in events]
-    assert socket.closed
+    # A drop: the reader takes what already arrived, then closes the socket.
+    assert not session._live and session._write_dropped.is_set()
     await session.aclose()
 
 
@@ -1277,7 +2242,8 @@ async def test_session_close_after_the_replay_is_bounded():
     session._finishing = True
     drainer = session._drainer
     await asyncio.wait_for(drainer, 1)
-    assert socket.closed
+    # A drop: the reader takes what already arrived, then closes the socket.
+    assert not session._live and session._write_dropped.is_set()
     await session.aclose()
 
 
@@ -1333,7 +2299,8 @@ async def test_asyncio_timeouts_are_caught_on_python_3_10():
     socket = Times()
     session = stub_session(socket)
     await session.send_audio(block(1))
-    assert session._live is False and socket.closed
+    # A drop: the reader takes what already arrived, then closes the socket.
+    assert session._live is False and session._write_dropped.is_set()
 
 
 async def test_a_restarted_session_is_put_on_the_stream_timeline():

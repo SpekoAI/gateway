@@ -91,16 +91,16 @@ class SpekoSTTService(PipecatSTTService):
         ready_timeout: float = 15.0,
         session_id: str = "",
         fallback_to_auto_on_no_eligible_route: bool = False,
-        auto_reconnect: bool = False,
+        auto_reconnect: bool | None = None,
         on_continuation: Callable[[CanonicalEvent], None] | None = None,
         **kwargs: Any,
     ) -> None:
         # auto_reconnect continues a dropped relay STT stream in a new session
-        # (speko_gateway._relay_continuation). Off until the relay ships it.
+        # (speko_gateway._relay_continuation). Not passed (None): only a
+        # stream with exact seams (covered_ms) continues; True: every stream.
+        # Clients other than RelaySpeechClient ignore it.
         # on_continuation receives its session.reconnecting, continued,
         # restarted and gap events; continuation_counts counts them.
-        if auto_reconnect and not isinstance(client, RelaySpeechClient):
-            raise ValueError("auto_reconnect requires a RelaySpeechClient")
         native_settings = kwargs.pop("settings", None)
         if native_settings is not None:
             if not isinstance(native_settings, STTSettings):
@@ -144,6 +144,12 @@ class SpekoSTTService(PipecatSTTService):
         self._session: SpeechSession | None = None
         self._receive_task: asyncio.Task[None] | None = None
         self._audio_since_commit = False
+        # Text held back after a session.gap until the next commit is
+        # answered: it may belong to an utterance whose start was lost.
+        self._held: list[Any] | None = None
+        # Set once cancellation begins: held text is never pushed after it.
+        # (Not FrameProcessor._cancelling, which Pipecat owns.)
+        self._stt_cancelling = False
 
     async def start(self, frame: StartFrame) -> None:
         await super().start(frame)
@@ -174,6 +180,11 @@ class SpekoSTTService(PipecatSTTService):
         # transcript that the provider has not yet been asked to flush.
         if isinstance(frame, VADUserStoppedSpeakingFrame):
             await self._commit_audio()
+        if isinstance(frame, CancelFrame):
+            # Pipecat waits for its frame processing task to stop before it
+            # calls cancel(): stop the reader now, so nothing it is pushing
+            # reaches the next processor ahead of the CancelFrame.
+            await self._halt_reader()
         await super().process_frame(frame, direction)
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
@@ -199,6 +210,9 @@ class SpekoSTTService(PipecatSTTService):
     async def _connect(self) -> None:
         if self._session is not None:
             return
+        # Held text belongs to the session it came from.
+        self._held = None
+        self._stt_cancelling = False
         # Native relay readiness is its actual session.ready admission.
         if not isinstance(self._client, RelaySpeechClient):
             await self._client.wait_until_ready(timeout=self._ready_timeout)
@@ -231,7 +245,11 @@ class SpekoSTTService(PipecatSTTService):
         if self._stt_options:
             request["stt"] = self._stt_options
         # Only a RelaySpeechClient takes the flag.
-        reconnect = {"auto_reconnect": True} if self._auto_reconnect else {}
+        reconnect = (
+            {"auto_reconnect": self._auto_reconnect}
+            if isinstance(self._client, RelaySpeechClient)
+            else {}
+        )
         return await self._client.open(
             SessionConfig(
                 kind="stt",
@@ -263,8 +281,25 @@ class SpekoSTTService(PipecatSTTService):
 
     async def _commit_audio(self) -> None:
         if self._session is not None and self._audio_since_commit:
-            await self._session.commit_audio()
+            commit_id = await self._session.commit_audio()
             self._audio_since_commit = False
+            if commit_id is None:
+                # No id to match the answer by: the held text cannot be
+                # judged, so it goes out as before.
+                await self._release_held()
+
+    async def _release_held(self) -> None:
+        held, self._held = self._held, None
+        if self._stt_cancelling:
+            # An answer still queued in the socket arrives during cancel():
+            # the held text must not reach the pipeline ahead of CancelFrame.
+            return
+        for frame in held or ():
+            await self.emit_stt_usage_metrics()
+            if self._stt_cancelling:
+                # Cancellation began while the metrics went out.
+                return
+            await self.push_frame(frame)
 
     async def _receive_events(self) -> None:
         assert self._session is not None
@@ -285,14 +320,32 @@ class SpekoSTTService(PipecatSTTService):
                     continue
                 if event.type in _CONTINUATION_EVENTS:
                     await self._continuation_event(event)
+                    if (
+                        event.type == "session.gap"
+                        and self._held is None
+                        and getattr(self._session, "commit_ids", False)
+                    ):
+                        # Only an answer matched by its commit id can release
+                        # held text; without ids it goes out as it arrives.
+                        self._held = []
                     continue
                 if event.type == "transcript.final" and event.data.get("commit_failed"):
-                    # The commit was answered, but with no transcript: its
-                    # audio was lost. Say so without ending the stream.
                     self.continuation_counts["commit_failed"] += 1
+                    reason = event.data["commit_failed"]
+                    if reason == "audio_fell_out_of_log":
+                        # Its audio was lost: end the stream, as LiveKit
+                        # fails the turn. The held text lacks the utterance's
+                        # start and is never published.
+                        self._held = None
+                        await self.push_error(
+                            f"Speko Gateway STT commit failed ({reason})",
+                            fatal=True,
+                        )
+                        return
+                    # The stream is failing or closing: keep reading, so its
+                    # own error reaches the pipeline with the exception.
                     await self.push_error(
-                        "Speko Gateway STT commit failed "
-                        f"({event.data['commit_failed']})",
+                        f"Speko Gateway STT commit failed ({reason})",
                         fatal=False,
                     )
                     continue
@@ -301,10 +354,25 @@ class SpekoSTTService(PipecatSTTService):
                     user_id=self._user_id,
                     language=self._language,
                 )
-                if frame is not None:
+                if self._held is not None:
                     if isinstance(frame, TranscriptionFrame):
-                        await self.emit_stt_usage_metrics()
-                    await self.push_frame(frame)
+                        self._held.append(frame)
+                    # Interim text of a possibly broken utterance is dropped.
+                    if event.type == "transcript.final" and isinstance(
+                        event.data.get("commit_id"), str
+                    ):
+                        # The commit was answered, with or without words of
+                        # its own: the utterance is whole.
+                        await self._release_held()
+                    continue
+                if frame is None:
+                    continue
+                if isinstance(frame, TranscriptionFrame):
+                    await self.emit_stt_usage_metrics()
+                await self.push_frame(frame)
+            # A clean end (a cancel, or the relay closing) before any commit
+            # answered the held text: it is never published.
+            self._held = None
         except asyncio.CancelledError:
             raise
         except (GatewayError, OSError) as error:
@@ -349,6 +417,18 @@ class SpekoSTTService(PipecatSTTService):
                     return
                 seen, was_recovering = reconnects, recovering
 
+    async def _halt_reader(self) -> None:
+        """Cancellation began: no held text goes out from here, and the
+        reader stops at once, so a frame it is pushing (push_frame awaits
+        before handing it on) never reaches the next processor ahead of the
+        CancelFrame. Held text stays held, so a queued answer joins it and is
+        dropped with it."""
+        self._stt_cancelling = True
+        task = self._receive_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def _finish(self, *, graceful: bool) -> None:
         session = self._session
         task = self._receive_task
@@ -357,12 +437,14 @@ class SpekoSTTService(PipecatSTTService):
         try:
             if graceful:
                 if self._audio_since_commit:
-                    await session.commit_audio()
+                    if await session.commit_audio() is None:
+                        await self._release_held()
                     self._audio_since_commit = False
                 await session.finish()
                 if task is not None:
                     await self._wait_for_receiver(session, task)
             else:
+                await self._halt_reader()
                 try:
                     await session.cancel()
                 except (GatewayError, OSError):

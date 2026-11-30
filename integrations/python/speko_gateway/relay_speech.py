@@ -14,6 +14,7 @@ import logging
 import re
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 from urllib.parse import urlsplit
@@ -21,6 +22,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from ._relay_continuation import (
+    _RELAY_CODES,
     ContinuingSpeechSession,
     DialCancelled,
     DialRefused,
@@ -53,7 +55,9 @@ def _error(payload: dict[str, Any], *, status: int | None = None) -> GatewayErro
     value = payload.get("error", payload)
     value = value if isinstance(value, dict) else {}
     code = value.get("code", "")
-    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", code):
+    # Only the Router's closed code set passes: the code reaches integration
+    # logs, so unknown text never does.
+    if not isinstance(code, str) or code not in _RELAY_CODES:
         code = ""
     request_id = value.get("request_id", "")
     if not isinstance(request_id, str) or not re.fullmatch(r"[!-~]{1,256}", request_id):
@@ -151,6 +155,10 @@ class RelaySpeechClient:
         self._api_key = api_key
         self._platform_session_id = session_id
         self._setup_timeout = setup_timeout
+        # Continuing sessions to end when the client closes: one with no
+        # audio would otherwise wait for input forever.
+        self._continuing: weakref.WeakSet[ContinuingSpeechSession] = weakref.WeakSet()
+        self._closing = False
         trace = aiohttp.TraceConfig()
 
         async def reject_redirect(*_: Any) -> None:
@@ -210,6 +218,11 @@ class RelaySpeechClient:
         )
 
     async def aclose(self) -> None:
+        # Set first: a session that open() registers after this (its dial
+        # answered just before) still learns of the close.
+        self._closing = True
+        for session in list(self._continuing):
+            session.client_closed()
         await self._session.close()
 
     async def open(
@@ -217,13 +230,29 @@ class RelaySpeechClient:
         config: SessionConfig,
         *,
         idempotency_key: str | None = None,
-        auto_reconnect: bool = False,
+        auto_reconnect: bool | None = None,
     ) -> RelaySpeechSession | ContinuingSpeechSession:
         """Open a native relay speech session.
 
-        With ``auto_reconnect`` (STT on 16-bit PCM only), a dropped stream
-        continues in a new session; see ``speko_gateway._relay_continuation``.
-        The server must accept the continuation field, so it is off by default.
+        ``auto_reconnect`` continues a dropped STT stream on 16-bit PCM in a
+        new session that replays the buffered audio and drops the words
+        already delivered at the seam; see ``speko_gateway._relay_continuation``.
+        Not passed (``None``), only an exact stream continues: one that has
+        had a final with ``covered_ms`` (Deepgram Listen on mono PCM); before
+        that a drop fails the stream with its original error, as a plain
+        session does. ``True`` continues every stream; without ``covered_ms``
+        it continues from the last timed final or an overlap, and empty commit
+        answers or out-of-order finals can move the replay point or merge
+        turns. Replayed audio is billed again, as audio of the new session.
+        ``session.gap`` marks audio whose transcript cannot be trusted. TTS
+        and other encodings open a plain session either way. ``auto_reconnect=False`` opens a plain session
+        that fails on a drop. For PCM STT the setting changes the
+        ``session.configure`` bytes (TTS and other encodings send the same
+        bytes either way), and the relay ties an ``idempotency_key`` to them. So an open that passes
+        its own ``idempotency_key`` and no ``auto_reconnect`` keeps the old
+        default (a plain session): a retry of an open sent before the upgrade
+        matches. Pass ``auto_reconnect=True`` with a key to continue; a key
+        replayed with the other setting gets ``idempotency_conflict``.
         """
         if config.kind not in _EVENTS:
             raise ValueError("RelaySpeechClient supports only STT and TTS")
@@ -260,19 +289,31 @@ class RelaySpeechClient:
             configure["voice"] = request.get("voice", "")
         if request.get(config.kind):
             configure["options"] = request[config.kind]
-        if auto_reconnect:
-            media = config.media or {}
-            if (
-                config.kind != "stt"
-                or media.get("encoding") != "pcm_s16le"
-                or type(media.get("sample_rate_hz")) is not int
-                or type(media.get("channels")) is not int
-                or media["sample_rate_hz"] <= 0
-                or media["channels"] <= 0
-            ):
-                raise ValueError("auto_reconnect requires STT on pcm_s16le audio")
+        # Not passed: continue only exact sessions (covered_ms). An open with
+        # the caller's own idempotency_key may retry one sent before the
+        # upgrade: its configure bytes stay as they were unless the caller
+        # asks for continuation.
+        exact_only = auto_reconnect is None
+        if auto_reconnect is None:
+            auto_reconnect = idempotency_key is None
+        media = config.media or {}
+        if (
+            auto_reconnect
+            and config.kind == "stt"
+            and media.get("encoding") == "pcm_s16le"
+            and type(media.get("sample_rate_hz")) is int
+            and type(media.get("channels")) is int
+            and media["sample_rate_hz"] > 0
+            and media["channels"] > 0
+        ):
             return await self._open_continuing(
-                config.kind, configure, provider, model, media, idempotency_key
+                config.kind,
+                configure,
+                provider,
+                model,
+                media,
+                idempotency_key,
+                exact_only=exact_only,
             )
         text_limit = request.get("max_input_characters")
         if text_limit is not None and (type(text_limit) is not int or text_limit <= 0):
@@ -341,7 +382,12 @@ class RelaySpeechClient:
         model: str,
         media: dict[str, Any],
         idempotency_key: str | None,
+        *,
+        exact_only: bool = False,
     ) -> ContinuingSpeechSession:
+        """A refused first dial raises the relay's own error, as the plain
+        path does."""
+
         async def dial(
             text: str, key: str, cancelled: Callable[[], bool]
         ) -> tuple[Any, dict[str, Any]]:
@@ -353,17 +399,17 @@ class RelaySpeechClient:
                 first, idempotency_key or str(uuid.uuid4()), lambda: False
             )
         except DialRefused as refusal:
-            raise GatewayError(
+            raise refusal.error or GatewayError(
                 "Relay speech request failed",
                 code=refusal.code,
                 source="relay",
                 retryable=False,
             ) from None
-        except DialUnknown:
-            raise GatewayError(
+        except DialUnknown as unknown:
+            raise unknown.error or GatewayError(
                 "Relay speech connection failed", retryable=False
             ) from None
-        return ContinuingSpeechSession(
+        session = ContinuingSpeechSession(
             dial=dial,
             configure=configure,
             websocket=websocket,
@@ -375,7 +421,12 @@ class RelaySpeechClient:
             },
             sample_rate=media["sample_rate_hz"],
             channels=media["channels"],
+            exact_only=exact_only,
         )
+        self._continuing.add(session)
+        if self._closing:
+            session.client_closed()
+        return session
 
     async def _dial(
         self,
@@ -408,10 +459,13 @@ class RelaySpeechClient:
                 raise DialUnknown()
             ready = _json(message)
             if ready["type"] == "error":
-                error = ready.get("error")
-                error = error if isinstance(error, dict) else {}
+                refused = _error(ready)
+                # Only a well-formed code goes on: it names the cause in
+                # errors and logs.
                 raise DialRefused(
-                    str(error.get("code") or ""), error.get("retryable") is True
+                    refused.code or "error",
+                    refused.relay_retryable,  # type: ignore[attr-defined]
+                    refused,
                 )
             route = ready.get("route")
             if (
@@ -435,10 +489,22 @@ class RelaySpeechClient:
                     # No relay envelope: a proxy answered. A 5xx proves nothing
                     # about the request behind it.
                     if error.status >= 500:
-                        raise DialUnknown() from None
+                        raise DialUnknown(error) from None
                     raise
                 raise DialRefused(
-                    error.code, getattr(error, "relay_retryable", False)
+                    error.code, getattr(error, "relay_retryable", False), error
+                ) from None
+            if isinstance(error, aiohttp.WSServerHandshakeError):
+                # Answered without an upgrade (a proxy's 200, say): the plain
+                # path's error, which a first dial raises as is.
+                raise DialUnknown(
+                    GatewayError(
+                        "Relay speech handshake failed",
+                        source="relay",
+                        code=f"http_{error.status}",
+                        status=error.status,
+                        retryable=False,
+                    )
                 ) from None
             if isinstance(
                 error,

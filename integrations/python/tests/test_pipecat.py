@@ -1069,22 +1069,344 @@ async def test_stt_surfaces_continuation_and_failed_commits() -> None:
         await service._connect()
         await service._receive_task
         frames = [call.args[0] for call in service.push_frame.await_args_list]
-        # The interim is cleared on reconnecting; the failed commit is not a
-        # final but a non-fatal error; the stream goes on.
+        # The interim is cleared on reconnecting. A failed commit ends the
+        # stream, as in LiveKit: what follows lacks the utterance's start
+        # and is never published as a transcript.
         assert [(type(frame), frame.text) for frame in frames] == [
             (InterimTranscriptionFrame, "hel"),
             (InterimTranscriptionFrame, ""),
-            (TranscriptionFrame, "hello"),
-            (TranscriptionFrame, "after the replay"),
         ]
         service.push_error.assert_awaited_once()
         assert "audio_fell_out_of_log" in service.push_error.await_args.args[0]
-        assert service.push_error.await_args.kwargs["fatal"] is False
+        assert service.push_error.await_args.kwargs["fatal"] is True
         assert seen == ["session.reconnecting", "session.continued", "session.gap"]
         assert service.continuation_counts["session.gap"] == 1
         assert service.continuation_counts["commit_failed"] == 1
     finally:
         await service.cleanup()
+
+
+class ScriptedSession(FakeGatewaySession):
+    """Yields its events, then raises the given error, if any."""
+
+    def __init__(self, events: list[CanonicalEvent], error: BaseException | None = None, commit_ids: bool = True) -> None:
+        super().__init__(events)
+        self.error = error
+        self.recovering = False
+        self.commit_ids = commit_ids
+
+    async def events(self) -> AsyncIterator[CanonicalEvent]:
+        for event in self._events:
+            yield event
+        if self.error is not None:
+            raise self.error
+
+
+def _gap_events() -> list[CanonicalEvent]:
+    return [
+        CanonicalEvent(type="session.reconnecting", data={"cause": "socket_closed"}),
+        CanonicalEvent(type="session.continued", data={"request_id": "req_1", "route": {}, "replayed_ms": 900, "exact": False}),
+        CanonicalEvent(type="session.gap", data={"from_ms": 0, "to_ms": 400}),
+    ]
+
+
+async def _run_stt(session: FakeGatewaySession) -> tuple[list[object], AsyncMock]:
+    service = SpekoSTTService(FakeGatewayClient(session), sample_rate=16_000)
+    service.push_frame = AsyncMock()  # type: ignore[method-assign]
+    service.push_error = AsyncMock()  # type: ignore[method-assign]
+    try:
+        await service._connect()
+        await service._receive_task
+        return [call.args[0] for call in service.push_frame.await_args_list], service.push_error
+    finally:
+        await service.cleanup()
+
+
+async def test_stt_holds_text_after_a_gap_until_the_commit_fails() -> None:
+    # The rest of an utterance whose start was lost arrives before the VAD
+    # commits it: it is never published, and the failed commit ends the stream.
+    frames, push_error = await _run_stt(
+        ScriptedSession(
+            [
+                *_gap_events(),
+                CanonicalEvent(type="transcript.final", data={"text": "rest of it"}),
+                CanonicalEvent(type="transcript.final", data={"text": "", "commit_id": "speko-c1", "commit_failed": "audio_fell_out_of_log"}),
+            ]
+        )
+    )
+    assert not [frame for frame in frames if isinstance(frame, TranscriptionFrame)]
+    push_error.assert_awaited_once()
+    assert push_error.await_args.kwargs["fatal"] is True
+
+
+async def test_stt_releases_held_text_when_the_commit_is_answered() -> None:
+    # A gap that spared this utterance: its commit is answered, and the held
+    # text goes out in order before the answer.
+    frames, push_error = await _run_stt(
+        ScriptedSession(
+            [
+                *_gap_events(),
+                CanonicalEvent(type="transcript.final", data={"text": "first part"}),
+                CanonicalEvent(type="transcript.final", data={"text": "second part", "commit_id": "speko-c1"}),
+            ]
+        )
+    )
+    assert [frame.text for frame in frames if isinstance(frame, TranscriptionFrame)] == ["first part", "second part"]
+    push_error.assert_not_awaited()
+
+
+async def test_stt_an_empty_commit_answer_releases_held_text() -> None:
+    # The commit's answer carries no words of its own: the held text still
+    # goes out then, and the next utterance is not held behind it.
+    frames, push_error = await _run_stt(
+        ScriptedSession(
+            [
+                *_gap_events(),
+                CanonicalEvent(type="transcript.final", data={"text": "ready text"}),
+                CanonicalEvent(type="transcript.final", data={"text": "", "commit_id": "speko-c1"}),
+                CanonicalEvent(type="transcript.delta", data={"text": "nex"}),
+                CanonicalEvent(type="transcript.final", data={"text": "next utterance"}),
+            ]
+        )
+    )
+    assert [(type(frame), frame.text) for frame in frames if isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame)) and frame.text] == [
+        (TranscriptionFrame, "ready text"),
+        (InterimTranscriptionFrame, "nex"),
+        (TranscriptionFrame, "next utterance"),
+    ]
+    push_error.assert_not_awaited()
+
+
+async def test_stt_does_not_hold_text_when_commits_carry_no_ids() -> None:
+    # Without commit ids no answer can release held text: it goes out at once,
+    # as before continuation.
+    frames, push_error = await _run_stt(
+        ScriptedSession(
+            [
+                *_gap_events(),
+                CanonicalEvent(type="transcript.final", data={"text": "committed words"}),
+                CanonicalEvent(type="transcript.delta", data={"text": "next"}),
+            ],
+            commit_ids=False,
+        )
+    )
+    # Published as they arrived: the final first, then the next interim.
+    assert [(type(frame), frame.text) for frame in frames if frame.text] == [
+        (TranscriptionFrame, "committed words"),
+        (InterimTranscriptionFrame, "next"),
+    ]
+    push_error.assert_not_awaited()
+
+
+async def test_stt_drops_held_text_at_a_clean_end() -> None:
+    # The stream ends (a cancel, or the relay closing) before any commit
+    # answered the held text: it is never published.
+    frames, push_error = await _run_stt(
+        ScriptedSession([*_gap_events(), CanonicalEvent(type="transcript.final", data={"text": "cancelled part"})])
+    )
+    assert not [frame for frame in frames if isinstance(frame, TranscriptionFrame)]
+    push_error.assert_not_awaited()
+
+
+async def test_stt_never_releases_held_text_once_cancellation_began() -> None:
+    # The commit's answer is already queued in the socket when the pipeline
+    # cancels: the reader still gets it while cancel() runs, but the held
+    # text must not reach the next processor ahead of the CancelFrame.
+    gate = asyncio.Event()
+
+    class QueuedAnswer(ScriptedSession):
+        async def events(self) -> AsyncIterator[CanonicalEvent]:
+            async for event in super().events():
+                yield event
+            await gate.wait()
+            yield CanonicalEvent(type="transcript.final", data={"text": "answer", "commit_id": "speko-c1"})
+            await asyncio.Event().wait()
+
+        async def cancel(self) -> None:
+            await super().cancel()
+            gate.set()
+            await asyncio.sleep(0.05)
+
+    session = QueuedAnswer([*_gap_events(), CanonicalEvent(type="transcript.final", data={"text": "held part"})])
+    service = SpekoSTTService(FakeGatewayClient(session), sample_rate=16_000)
+    service.push_frame = AsyncMock()  # type: ignore[method-assign]
+    service.push_error = AsyncMock()  # type: ignore[method-assign]
+    try:
+        await service._connect()
+        await asyncio.sleep(0.05)
+        await service._finish(graceful=False)
+        assert session.cancels == 1
+        texts = [call.args[0].text for call in service.push_frame.await_args_list if isinstance(call.args[0], TranscriptionFrame)]
+        assert texts == []
+    finally:
+        await service.cleanup()
+
+
+async def test_stt_drops_held_text_whose_release_waits_on_metrics_when_cancel_begins() -> None:
+    # The release already started and waits on the usage metrics when the
+    # pipeline cancels: the rest of the held text must not reach the next
+    # processor ahead of the CancelFrame.
+    gate = asyncio.Event()
+
+    class Stuck(ScriptedSession):
+        async def events(self) -> AsyncIterator[CanonicalEvent]:
+            async for event in super().events():
+                yield event
+            await asyncio.Event().wait()
+
+        async def cancel(self) -> None:
+            await super().cancel()
+            gate.set()
+            await asyncio.sleep(0.05)
+
+    session = Stuck([
+        *_gap_events(),
+        CanonicalEvent(type="transcript.final", data={"text": "held part"}),
+        CanonicalEvent(type="transcript.final", data={"text": "answer", "commit_id": "speko-c1"}),
+    ])
+    service = SpekoSTTService(FakeGatewayClient(session), sample_rate=16_000)
+    service.push_frame = AsyncMock()  # type: ignore[method-assign]
+    service.push_error = AsyncMock()  # type: ignore[method-assign]
+    metrics_waiting = asyncio.Event()
+
+    async def slow_metrics() -> None:
+        metrics_waiting.set()
+        await gate.wait()
+
+    service.emit_stt_usage_metrics = slow_metrics  # type: ignore[method-assign]
+    try:
+        await service._connect()
+        await asyncio.wait_for(metrics_waiting.wait(), 1)
+        await service._finish(graceful=False)
+        texts = [call.args[0].text for call in service.push_frame.await_args_list if isinstance(call.args[0], TranscriptionFrame)]
+        assert texts == []
+    finally:
+        await service.cleanup()
+
+
+async def test_stt_drops_held_text_paused_inside_push_frame_when_cancel_begins() -> None:
+    # The release is already inside push_frame (which awaits before handing
+    # the frame on) when the pipeline cancels: the frame must not reach the
+    # next processor ahead of the CancelFrame.
+    class Stuck(ScriptedSession):
+        async def events(self) -> AsyncIterator[CanonicalEvent]:
+            async for event in super().events():
+                yield event
+            await asyncio.Event().wait()
+
+        async def cancel(self) -> None:
+            await super().cancel()
+            await asyncio.sleep(0.1)
+
+    session = Stuck([
+        *_gap_events(),
+        CanonicalEvent(type="transcript.final", data={"text": "held part"}),
+        CanonicalEvent(type="transcript.final", data={"text": "answer", "commit_id": "speko-c1"}),
+    ])
+    service = SpekoSTTService(FakeGatewayClient(session), sample_rate=16_000)
+    service.push_error = AsyncMock()  # type: ignore[method-assign]
+    delivered: list[str] = []
+    pushing = asyncio.Event()
+
+    async def push_frame(frame: object, *args: object, **kwargs: object) -> None:
+        if isinstance(frame, TranscriptionFrame):
+            pushing.set()
+            await asyncio.sleep(0.05)
+            delivered.append(frame.text)
+
+    service.push_frame = push_frame  # type: ignore[method-assign]
+    try:
+        await service._connect()
+        await asyncio.wait_for(pushing.wait(), 1)
+        await service._finish(graceful=False)
+        assert delivered == []
+    finally:
+        await service.cleanup()
+
+
+async def test_stt_stops_the_reader_before_pipecat_waits_on_its_process_task_at_cancel() -> None:
+    # Pipecat's CancelFrame handling first waits for the frame processing
+    # task to stop, and only then calls cancel(). A held-text release already
+    # inside push_frame must not finish meanwhile and reach the next processor.
+    from pipecat.frames.frames import CancelFrame
+
+    class Stuck(ScriptedSession):
+        async def events(self) -> AsyncIterator[CanonicalEvent]:
+            async for event in super().events():
+                yield event
+            await asyncio.Event().wait()
+
+    session = Stuck([
+        *_gap_events(),
+        CanonicalEvent(type="transcript.final", data={"text": "held part"}),
+        CanonicalEvent(type="transcript.final", data={"text": "answer", "commit_id": "speko-c1"}),
+    ])
+    service = SpekoSTTService(FakeGatewayClient(session), sample_rate=16_000)
+    service.push_error = AsyncMock()  # type: ignore[method-assign]
+    delivered: list[str] = []
+    pushing = asyncio.Event()
+
+    async def push_frame(frame: object, *args: object, **kwargs: object) -> None:
+        if isinstance(frame, TranscriptionFrame):
+            pushing.set()
+            await asyncio.sleep(0.05)
+            delivered.append(frame.text)
+
+    async def slow_process_task_cancel() -> None:
+        await asyncio.sleep(0.1)
+
+    service.push_frame = push_frame  # type: ignore[method-assign]
+    service._FrameProcessor__cancel_process_task = slow_process_task_cancel  # type: ignore[attr-defined]
+    try:
+        await service._connect()
+        await asyncio.wait_for(pushing.wait(), 1)
+        await service.process_frame(CancelFrame(), FrameDirection.DOWNSTREAM)
+        assert delivered == []
+    finally:
+        await service.cleanup()
+
+async def test_stt_restart_does_not_carry_held_text_into_the_new_session() -> None:
+    class StuckSession(ScriptedSession):
+        async def events(self) -> AsyncIterator[CanonicalEvent]:
+            async for event in super().events():
+                yield event
+            await asyncio.Event().wait()
+
+    old = StuckSession([*_gap_events(), CanonicalEvent(type="transcript.final", data={"text": "old text"})])
+    new = ScriptedSession([CanonicalEvent(type="transcript.final", data={"text": "new text", "commit_id": "speko-c1"})])
+    service = SpekoSTTService(FakeGatewayClient(old, new), sample_rate=16_000)
+    service.push_frame = AsyncMock()  # type: ignore[method-assign]
+    service.push_error = AsyncMock()  # type: ignore[method-assign]
+    try:
+        await service._connect()
+        await asyncio.sleep(0.05)
+        # stop() gave up waiting and cancelled the reader.
+        service._receive_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await service._receive_task
+        service._session = None
+        service._receive_task = None
+        await service._connect()
+        await service._receive_task
+        texts = [call.args[0].text for call in service.push_frame.await_args_list if isinstance(call.args[0], TranscriptionFrame)]
+        assert texts == ["new text"]
+    finally:
+        await service.cleanup()
+
+
+async def test_stt_surfaces_the_stream_error_behind_a_failed_commit() -> None:
+    # A provider error fails the pending commit first; the error itself, with
+    # its request_id, still reaches the pipeline.
+    error = GatewayError("provider failed", code="provider_error", request_id="req_x", retryable=False)
+    _, push_error = await _run_stt(
+        ScriptedSession(
+            [CanonicalEvent(type="transcript.final", data={"text": "", "commit_id": "speko-c1", "commit_failed": "provider_error"})],
+            error,
+        )
+    )
+    fatal = [call for call in push_error.await_args_list if call.kwargs.get("fatal")]
+    assert len(fatal) == 1
+    assert fatal[0].kwargs["exception"] is error
 
 
 async def test_stt_finish_waits_while_the_stream_is_continued(monkeypatch: pytest.MonkeyPatch) -> None:

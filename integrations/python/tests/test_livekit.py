@@ -1892,6 +1892,27 @@ async def test_stt_stream_fails_the_turn_on_a_failed_commit() -> None:
     assert failure.value.code == "commit_failed"
 
 
+async def test_stt_stream_surfaces_the_stream_error_behind_a_failed_commit() -> None:
+    # A provider error fails the pending commit first; the error itself, with
+    # its request_id, is what the stream raises.
+    error = GatewayError("provider failed", code="provider_error", request_id="req_x", retryable=False)
+
+    class FailingSession(ScriptedGatewaySession):
+        async def events(self):  # type: ignore[override]
+            async for event in super().events():
+                yield event
+            raise error
+
+    stream = LiveKitSTTStream(
+        FailingSession([
+            CanonicalEvent(type="transcript.final", data={"text": "", "commit_id": "speko-c1", "commit_failed": "provider_error"}),
+        ])  # type: ignore[arg-type]
+    )
+    with pytest.raises(GatewayError) as failure:
+        [event async for event in stream.events()]
+    assert failure.value is error
+
+
 async def test_stt_stream_keeps_the_session_timeline_after_restart() -> None:
     # The continuing session already puts a restarted session's times on the
     # stream's timeline; the bridge must not add from_ms again.
