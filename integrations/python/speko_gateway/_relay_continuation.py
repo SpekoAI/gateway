@@ -944,7 +944,9 @@ class ContinuingSpeechSession:
                 self._covered_boundary = covered
         else:
             covered = None
-            if not self._session_covered:
+            # A final with no words (the Router's empty answer to a commit)
+            # says nothing about what audio was heard: it keeps the point.
+            if not self._session_covered and isinstance(text, str) and _words(text):
                 self._advance(overlap_start, exact=False)
                 if emitted:
                     # No covered_ms: audio up to the final's end is closed.
