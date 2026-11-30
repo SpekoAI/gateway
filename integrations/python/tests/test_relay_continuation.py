@@ -1574,6 +1574,63 @@ async def test_in_a_covered_session_only_covered_ms_moves_the_replay_point():
     await session.aclose()
 
 
+async def test_in_a_covered_stream_an_empty_answer_keeps_a_commit_past_the_boundary():
+    # covered_ms has reached 1 s. The commit at 2 s is answered empty: its
+    # audio is not covered yet, so it stays in the log for a replay (without
+    # the answered id) and the two turns stay apart.
+    session = stub_session(StubSocket())
+    for _ in range(10):
+        await session.send_audio(block(1))
+    session._on_final({"text": "w1", "covered_ms": 1_000})
+    for _ in range(10):
+        await session.send_audio(block(1))
+    first = await session.commit_audio()
+    session._on_final({"text": "", "commit_id": first})
+    for _ in range(10):
+        await session.send_audio(block(1))
+    second = await session.commit_audio()
+    session._live, session._recovering = False, True
+    _, socket = await resume(session, 1_000)
+    for _ in range(200):
+        if sum(isinstance(item, dict) for item in socket.sent) == 2:
+            break
+        await asyncio.sleep(0.01)
+    controls = [index for index, item in enumerate(socket.sent) if isinstance(item, dict)]
+    assert [socket.sent[index] for index in controls] == [
+        {"type": "input.commit"},
+        {"type": "input.commit", "commit_id": second},
+    ]
+    assert sum(len(item) for item in socket.sent[: controls[0]] if isinstance(item, bytes)) == ms(1_000)
+    await session.aclose()
+
+
+async def test_by_default_a_terminal_error_without_covered_ms_sends_no_commit_failed():
+    # As on a plain session: the relay's terminal error alone ends the
+    # stream, with no commit_failed for the pending commit before it.
+    socket = StubSocket([
+        {"type": "error", "error": {"code": "provider_error", "retryable": False, "request_id": "req_p"}},
+    ])
+    session = ContinuingSpeechSession(
+        dial=None,  # type: ignore[arg-type]
+        configure={"type": "session.configure"},
+        websocket=socket,  # type: ignore[arg-type]
+        ready=READY,
+        metadata={"request_id": "req_0", "route": {"provider": "fixture"}},
+        sample_rate=RATE,
+        channels=1,
+        limits=FAST,
+        exact_only=True,
+    )
+    await session.send_audio(block(1))
+    await session.commit_audio()
+    seen = []
+    with pytest.raises(GatewayError) as failure:
+        async for event in session.events():
+            seen.append(event)
+    assert failure.value.code == "provider_error"
+    assert seen == []
+
+
 async def test_session_closed_resolves_pending_commits():
     socket = StubSocket([{"type": "session.closed", "usage": {"duration_ms": 100}}])
     session = stub_session(socket)
