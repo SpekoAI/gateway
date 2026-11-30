@@ -241,8 +241,9 @@ class RelaySpeechClient:
         from Deepgram Listen on mono PCM; other providers continue from the
         last timed final or an overlap. TTS and other encodings open a plain
         session either way. ``auto_reconnect=False`` opens a plain session
-        that fails on a drop. The setting changes the configure bytes, and
-        the relay ties an ``idempotency_key`` to them. So an open that passes
+        that fails on a drop. For PCM STT the setting changes the
+        ``session.configure`` bytes (TTS and other encodings send the same
+        bytes either way), and the relay ties an ``idempotency_key`` to them. So an open that passes
         its own ``idempotency_key`` and no ``auto_reconnect`` keeps the old
         default (a plain session): a retry of an open sent before the upgrade
         matches. Pass ``auto_reconnect=True`` with a key to continue; a key

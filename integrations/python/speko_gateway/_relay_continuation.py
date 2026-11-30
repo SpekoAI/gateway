@@ -330,6 +330,9 @@ class ContinuingSpeechSession:
         self._commit_ids = ready.get("commit_ids") is True
         self._appended = 0
         self._delivered = 0
+        # End of the audio whose write has started: a final may acknowledge
+        # it before the write returns.
+        self._writing = 0
         self._trim = 0
         self._exact = True
         # The current session has sent covered_ms.
@@ -442,7 +445,8 @@ class ContinuingSpeechSession:
         self._drop_audio_before(cut)
 
     def _advance(self, position: int, *, exact: bool) -> None:
-        position = self._aligned(min(position, self._delivered))
+        # Audio being written counts: the provider acknowledged it.
+        position = self._aligned(min(position, max(self._delivered, self._writing)))
         if position > self._trim:
             self._trim = position
             self._drop_audio_before(position)
@@ -485,6 +489,7 @@ class ContinuingSpeechSession:
             return
         try:
             if isinstance(entry, _Audio):
+                self._writing = entry.end
                 await self._bounded(self._ws.send_bytes(entry.data))
                 self._delivered = entry.end
             elif entry.commit_id is None:
@@ -499,6 +504,9 @@ class ContinuingSpeechSession:
             self._live = False
         except _TIMEOUTS:
             await self._write_timed_out()
+        finally:
+            # A write that did not finish acknowledges nothing past delivery.
+            self._writing = self._delivered
 
     async def _send_control(self, value: dict[str, Any]) -> None:
         if self._closed or not self._live:
@@ -1447,7 +1455,7 @@ class ContinuingSpeechSession:
             self._confirmed = confirmed
             self._session_start_ms = self._ms(start)
             self._base = 0 if confirmed else start
-            self._delivered = start
+            self._delivered = self._writing = start
             self.metadata = {
                 **self.metadata,
                 "request_id": ready["request_id"],

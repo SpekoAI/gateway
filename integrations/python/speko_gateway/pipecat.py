@@ -146,6 +146,8 @@ class SpekoSTTService(PipecatSTTService):
         # Text held back after a session.gap until the next commit is
         # answered: it may belong to an utterance whose start was lost.
         self._held: list[Any] | None = None
+        # Set once cancellation begins: held text is never pushed after it.
+        self._cancelling = False
 
     async def start(self, frame: StartFrame) -> None:
         await super().start(frame)
@@ -203,6 +205,7 @@ class SpekoSTTService(PipecatSTTService):
             return
         # Held text belongs to the session it came from.
         self._held = None
+        self._cancelling = False
         # Native relay readiness is its actual session.ready admission.
         if not isinstance(self._client, RelaySpeechClient):
             await self._client.wait_until_ready(timeout=self._ready_timeout)
@@ -280,6 +283,10 @@ class SpekoSTTService(PipecatSTTService):
 
     async def _release_held(self) -> None:
         held, self._held = self._held, None
+        if self._cancelling:
+            # An answer still queued in the socket arrives during cancel():
+            # the held text must not reach the pipeline ahead of CancelFrame.
+            return
         for frame in held or ():
             await self.emit_stt_usage_metrics()
             await self.push_frame(frame)
@@ -415,6 +422,9 @@ class SpekoSTTService(PipecatSTTService):
                 if task is not None:
                     await self._wait_for_receiver(session, task)
             else:
+                # Held text stays held, so a queued answer joins it and is
+                # dropped with it rather than going out alone.
+                self._cancelling = True
                 try:
                     await session.cancel()
                 except (GatewayError, OSError):
