@@ -885,6 +885,53 @@ async def test_covered_ms_during_a_write_keeps_the_boundary_and_the_relay_error(
     assert socket.sent == [block(1)]
 
 
+async def test_covered_ms_read_after_a_write_failed_past_handover_keeps_the_boundary():
+    # The write hands its bytes to the transport and then fails; the final
+    # covering them was already received. Its boundary holds, so after
+    # finish() nothing is replayed and the relay's own error ends the stream.
+    class FailsAfterHandover(StubSocket):
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            raise ConnectionResetError("drain failed")
+
+    socket = FailsAfterHandover([
+        {"type": "transcript.final", "text": "all of it", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = stub_session(socket)
+    await session.send_audio(block(1))
+    await session.finish()
+    with pytest.raises(GatewayError) as failure:
+        async for _ in session.events():
+            pass
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert socket.sent == [block(1)]
+
+
+async def test_an_invalid_relay_error_code_never_reaches_the_reconnect_cause():
+    socket = StubSocket([
+        {"type": "error", "error": {"code": "bad\ncode <x>", "retryable": True}},
+    ])
+    session = stub_session(socket)
+    events = session.events()
+    first = await events.__anext__()
+    await events.aclose()
+    assert first.type == "session.reconnecting"
+    assert first.data["cause"] == "error"
+
+
+async def test_an_invalid_dial_refusal_code_never_reaches_the_error():
+    fake = FakeRelay(
+        drop=lambda conn, event, info: conn == 0 and event == "bytes" and info == 15 * BLOCK,
+        refuse=lambda index: {"code": "bad\ncode <x>", "retryable": True} if index >= 1 else None,
+    )
+    with pytest.raises(GatewayError) as failure:
+        await run(fake, VALUES)
+    assert failure.value.code == "error"
+    assert "\n" not in str(failure.value) and "<x>" not in str(failure.value)
+
+
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3
