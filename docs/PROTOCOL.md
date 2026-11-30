@@ -246,12 +246,23 @@ Gateway sessions never carry `covered_ms`: the session drops it from
 `transcript.final` data. It is evidence for the hosted relay's stream
 continuation, which a client asks for on the relay wire.
 
-The Deepgram Listen (not Flux) adapter puts it on its mono finals: all audio
-before that position is reflected in finals already sent, this one included.
+Two adapters put it on their finals: all audio before that position is
+reflected in finals already sent, this one included.
+
+- Deepgram Listen (not Flux), on mono PCM: it moves only along unbroken
+  is_final windows from 0.
+- Soniox real-time, on mono PCM without Soniox's own translation: it is the
+  vendor's `final_audio_proc_ms` once every final token before it has been
+  emitted. Only finals with text carry it; an empty final (a commit answering
+  silence) has none, and a cut prefix of a long diarized segment repeats the
+  last value. If Soniox ever reports finalized audio more than 1 s past the
+  audio sent, the stream stops carrying it.
+
+For both:
 
 - It is measured from the first audio byte sent on the provider connection.
-- It is rounded down and never goes backwards within a stream.
-- It moves only along unbroken is_final windows from 0.
+- It is rounded down, never passes the audio sent, and never goes backwards
+  within a stream.
 - Every other adapter, Speechmatics and Gladia included, leaves it out.
   Absent means unknown, not 0.
 

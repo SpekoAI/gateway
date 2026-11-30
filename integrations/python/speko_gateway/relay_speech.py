@@ -238,7 +238,8 @@ class RelaySpeechClient:
         new session that replays the buffered audio and drops the words
         already delivered at the seam; see ``speko_gateway._relay_continuation``.
         Not passed (``None``), only an exact stream continues: one that has
-        had a final with ``covered_ms`` (Deepgram Listen on mono PCM); before
+        had a final with ``covered_ms`` (Deepgram Listen on mono PCM, or Soniox on
+        mono PCM without Soniox's own translation); before
         that a drop fails the stream with its original error, as a plain
         session does. ``True`` continues every stream; without ``covered_ms``
         it continues from the last timed final or an overlap, and empty commit

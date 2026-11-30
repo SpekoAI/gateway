@@ -382,7 +382,7 @@ Stream continuation (STT):
   a plain session.
 - Not passed (the default): a dropped stream continues only when it is exact,
   that is, a final has carried `covered_ms` before the drop (Deepgram Listen
-  on mono PCM today). Otherwise the drop fails the stream with its original
+  on mono PCM, or Soniox on mono PCM without Soniox's own translation). Otherwise the drop fails the stream with its original
   error, as with `auto_reconnect=False`. The continuation ask still goes out
   in `session.configure`, so the relay sends `covered_ms`.
 - `auto_reconnect=True` continues every stream, with the limits below for
@@ -398,7 +398,7 @@ Stream continuation (STT):
   `on_continuation` receives these events.
 - Replayed audio is billed again, as audio of the new session.
 - Exact seam points (`covered_ms`) come only from Deepgram Listen on mono
-  PCM. In such a stream only `covered_ms` moves the replay point; a final
+  PCM and from Soniox on mono PCM without Soniox's own translation. In such a stream only `covered_ms` moves the replay point; a final
   without it (an empty commit answer included) never does.
 - With `auto_reconnect=True` and other providers the replay starts at the
   end of the last timed final, or, for finals without times, about 5 s back,
