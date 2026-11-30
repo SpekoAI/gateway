@@ -147,7 +147,8 @@ class SpekoSTTService(PipecatSTTService):
         # answered: it may belong to an utterance whose start was lost.
         self._held: list[Any] | None = None
         # Set once cancellation begins: held text is never pushed after it.
-        self._cancelling = False
+        # (Not FrameProcessor._cancelling, which Pipecat owns.)
+        self._stt_cancelling = False
 
     async def start(self, frame: StartFrame) -> None:
         await super().start(frame)
@@ -178,6 +179,11 @@ class SpekoSTTService(PipecatSTTService):
         # transcript that the provider has not yet been asked to flush.
         if isinstance(frame, VADUserStoppedSpeakingFrame):
             await self._commit_audio()
+        if isinstance(frame, CancelFrame):
+            # Pipecat waits for its frame processing task to stop before it
+            # calls cancel(): stop the reader now, so nothing it is pushing
+            # reaches the next processor ahead of the CancelFrame.
+            await self._halt_reader()
         await super().process_frame(frame, direction)
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
@@ -205,7 +211,7 @@ class SpekoSTTService(PipecatSTTService):
             return
         # Held text belongs to the session it came from.
         self._held = None
-        self._cancelling = False
+        self._stt_cancelling = False
         # Native relay readiness is its actual session.ready admission.
         if not isinstance(self._client, RelaySpeechClient):
             await self._client.wait_until_ready(timeout=self._ready_timeout)
@@ -283,13 +289,13 @@ class SpekoSTTService(PipecatSTTService):
 
     async def _release_held(self) -> None:
         held, self._held = self._held, None
-        if self._cancelling:
+        if self._stt_cancelling:
             # An answer still queued in the socket arrives during cancel():
             # the held text must not reach the pipeline ahead of CancelFrame.
             return
         for frame in held or ():
             await self.emit_stt_usage_metrics()
-            if self._cancelling:
+            if self._stt_cancelling:
                 # Cancellation began while the metrics went out.
                 return
             await self.push_frame(frame)
@@ -410,6 +416,18 @@ class SpekoSTTService(PipecatSTTService):
                     return
                 seen, was_recovering = reconnects, recovering
 
+    async def _halt_reader(self) -> None:
+        """Cancellation began: no held text goes out from here, and the
+        reader stops at once, so a frame it is pushing (push_frame awaits
+        before handing it on) never reaches the next processor ahead of the
+        CancelFrame. Held text stays held, so a queued answer joins it and is
+        dropped with it."""
+        self._stt_cancelling = True
+        task = self._receive_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def _finish(self, *, graceful: bool) -> None:
         session = self._session
         task = self._receive_task
@@ -425,15 +443,7 @@ class SpekoSTTService(PipecatSTTService):
                 if task is not None:
                     await self._wait_for_receiver(session, task)
             else:
-                # Held text stays held, so a queued answer joins it and is
-                # dropped with it rather than going out alone.
-                self._cancelling = True
-                # Stop the reader first: a frame it is pushing (push_frame
-                # awaits before handing it on) must not reach the next
-                # processor ahead of the CancelFrame.
-                if task is not None and not task.done():
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+                await self._halt_reader()
                 try:
                     await session.cancel()
                 except (GatewayError, OSError):

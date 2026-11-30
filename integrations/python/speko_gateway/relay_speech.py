@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from ._relay_continuation import (
+    _RELAY_CODES,
     ContinuingSpeechSession,
     DialCancelled,
     DialRefused,
@@ -54,7 +55,9 @@ def _error(payload: dict[str, Any], *, status: int | None = None) -> GatewayErro
     value = payload.get("error", payload)
     value = value if isinstance(value, dict) else {}
     code = value.get("code", "")
-    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", code):
+    # Only the Router's closed code set passes: the code reaches integration
+    # logs, so unknown text never does.
+    if not isinstance(code, str) or code not in _RELAY_CODES:
         code = ""
     request_id = value.get("request_id", "")
     if not isinstance(request_id, str) or not re.fullmatch(r"[!-~]{1,256}", request_id):

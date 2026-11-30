@@ -535,7 +535,9 @@ class ContinuingSpeechSession:
                     )
                 )
         except (ConnectionError, aiohttp.ClientError, RuntimeError):
+            # A drop: the reader takes what already arrived, then continues.
             self._live = False
+            self._write_dropped.set()
         except _TIMEOUTS:
             await self._write_timed_out()
 
@@ -545,7 +547,9 @@ class ContinuingSpeechSession:
         try:
             await self._bounded(self._ws.send_json(value))
         except (ConnectionError, aiohttp.ClientError, RuntimeError):
+            # A drop: the reader takes what already arrived, then continues.
             self._live = False
+            self._write_dropped.set()
         except _TIMEOUTS:
             await self._write_timed_out()
 
@@ -1606,7 +1610,8 @@ class ContinuingSpeechSession:
                 if isinstance(first, _Audio):
                     sent = len(first.data)
             if not self._live:
-                await self._close_socket(websocket)
+                # The reader takes what already arrived on this socket, then
+                # closes it: closing here would discard that.
                 return events
             self._draining = True
             self._drainer = loop.create_task(

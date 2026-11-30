@@ -1853,7 +1853,8 @@ async def test_no_continued_when_the_first_replay_write_fails():
     socket = StubSocket(fail=True)
     events = await session._resume(socket, {**READY, "request_id": "req_1"}, asked=True, start=0)
     assert "session.continued" not in [event.type for event in events]
-    assert socket.closed
+    # A drop: the reader takes what already arrived, then closes the socket.
+    assert not session._live and session._write_dropped.is_set()
     await session.aclose()
 
 
