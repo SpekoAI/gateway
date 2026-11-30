@@ -847,6 +847,44 @@ async def test_a_retryable_error_after_finish_with_nothing_to_replay_keeps_its_f
     assert failure.value.request_id == "req_p"
 
 
+async def test_covered_ms_during_a_write_keeps_the_boundary_and_the_relay_error():
+    # The final covering the chunk arrives while its write is still in
+    # flight. The boundary it acknowledges survives the write, so after
+    # finish() nothing is replayed (no dial, no second copy of the audio) and
+    # the relay's own error ends the stream.
+    written = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowWrite(StubSocket):
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            written.set()
+            await release.wait()
+
+    socket = SlowWrite([
+        {"type": "transcript.final", "text": "all of it", "covered_ms": 100},
+        {"type": "error", "error": {"code": "provider_error", "retryable": True, "request_id": "req_p"}},
+    ])
+    session = stub_session(socket)
+    sending = asyncio.create_task(session.send_audio(block(1)))
+    await written.wait()
+
+    async def read() -> None:
+        async for _ in session.events():
+            pass
+
+    reader = asyncio.create_task(read())
+    await asyncio.sleep(0.05)
+    release.set()
+    await sending
+    await session.finish()
+    with pytest.raises(GatewayError) as failure:
+        await asyncio.wait_for(reader, 2)
+    assert failure.value.code == "provider_error"
+    assert failure.value.request_id == "req_p"
+    assert socket.sent == [block(1)]
+
+
 def test_align_is_unique_or_nothing():
     tail = ["a", "b", "c", "d", "e"]
     assert align(tail, ["d", "e", "f"]) == 3

@@ -1208,6 +1208,40 @@ async def test_stt_drops_held_text_at_a_clean_end() -> None:
     push_error.assert_not_awaited()
 
 
+async def test_stt_never_releases_held_text_once_cancellation_began() -> None:
+    # The commit's answer is already queued in the socket when the pipeline
+    # cancels: the reader still gets it while cancel() runs, but the held
+    # text must not reach the next processor ahead of the CancelFrame.
+    gate = asyncio.Event()
+
+    class QueuedAnswer(ScriptedSession):
+        async def events(self) -> AsyncIterator[CanonicalEvent]:
+            async for event in super().events():
+                yield event
+            await gate.wait()
+            yield CanonicalEvent(type="transcript.final", data={"text": "answer", "commit_id": "speko-c1"})
+            await asyncio.Event().wait()
+
+        async def cancel(self) -> None:
+            await super().cancel()
+            gate.set()
+            await asyncio.sleep(0.05)
+
+    session = QueuedAnswer([*_gap_events(), CanonicalEvent(type="transcript.final", data={"text": "held part"})])
+    service = SpekoSTTService(FakeGatewayClient(session), sample_rate=16_000)
+    service.push_frame = AsyncMock()  # type: ignore[method-assign]
+    service.push_error = AsyncMock()  # type: ignore[method-assign]
+    try:
+        await service._connect()
+        await asyncio.sleep(0.05)
+        await service._finish(graceful=False)
+        assert session.cancels == 1
+        texts = [call.args[0].text for call in service.push_frame.await_args_list if isinstance(call.args[0], TranscriptionFrame)]
+        assert texts == []
+    finally:
+        await service.cleanup()
+
+
 async def test_stt_restart_does_not_carry_held_text_into_the_new_session() -> None:
     class StuckSession(ScriptedSession):
         async def events(self) -> AsyncIterator[CanonicalEvent]:
