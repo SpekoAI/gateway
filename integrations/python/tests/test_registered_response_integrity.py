@@ -26,7 +26,14 @@ def arguments(stream=False):
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     "rendering",
-    ["agent-graph/openai-responses/v2", "agent-graph/anthropic-messages/v2"],
+    [
+        "agent-graph/openai-responses/v2",
+        "agent-graph/anthropic-messages/v2",
+        "agent-graph-localize-say/openai-responses/v1",
+        "agent-graph-localize-say/anthropic-messages/v1",
+        "agent-graph-collect-ahead/openai-responses/v1",
+        "agent-graph-collect-ahead/anthropic-messages/v1",
+    ],
 )
 async def test_registered_attempt_metadata_keeps_original_body_work_identity_and_one_post(
     stream, rendering
