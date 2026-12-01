@@ -245,6 +245,7 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		events:          make(chan runtimepkg.ProviderEvent, a.eventBuffer),
 		setupDone:       make(chan error, 1),
 		done:            make(chan struct{}),
+		localDone:       make(chan struct{}),
 		drainTimeout:    a.closeDrainTimeout,
 		newTimer:        a.newTimer,
 		now:             a.now,
@@ -383,6 +384,12 @@ type sttStream struct {
 	inputClosed  atomic.Bool
 	closed       atomic.Bool
 	closeErr     error
+	// localDone closes once the stream's own socket close has returned, and
+	// localErr is what it returned. That close handshake can read the
+	// provider's close frame itself, before the read loop gets to it.
+	localDone chan struct{}
+	localOnce sync.Once
+	localErr  error
 
 	setupOnce sync.Once
 
@@ -603,8 +610,9 @@ func (s *sttStream) drainThenClose() {
 	}
 	s.closed.Store(true)
 	s.writeMu.Lock()
-	_ = s.conn.Close(websocket.StatusNormalClosure, "")
+	err := s.conn.Close(websocket.StatusNormalClosure, "")
 	s.writeMu.Unlock()
+	s.closedLocally(err)
 	s.cancel()
 }
 
@@ -616,9 +624,11 @@ func (s *sttStream) abort() error {
 		s.inputClosed.Store(true)
 		s.closed.Store(true)
 		s.cancel()
-		if err := s.conn.CloseNow(); err != nil && s.closeErr == nil {
+		err := s.conn.CloseNow()
+		if err != nil && s.closeErr == nil {
 			s.closeErr = err
 		}
+		s.closedLocally(err)
 	})
 	return s.closeErr
 }
@@ -967,6 +977,14 @@ func (s *sttStream) emitFinalBilling(complete bool) {
 // closed is normal; anything else is a provider failure whose close code is
 // the only diagnostic the service offers.
 func (s *sttStream) finish(err error) {
+	if s.localClose(err) {
+		// Our close handshake may have read the provider's close frame; its
+		// status, not the closed socket the read loop saw after it, decides.
+		<-s.localDone
+		if websocket.CloseStatus(s.localErr) != -1 {
+			err = s.localErr
+		}
+	}
 	providerFailed := !(isNormalClose(err) || s.localClose(err))
 	// The total is final when the service hung up cleanly after endStream, or
 	// when the caller ended the input (endStream delivered) and the service's
@@ -994,6 +1012,14 @@ func (s *sttStream) finish(err error) {
 	}
 	s.settleSetup(failure)
 	s.emit(runtimepkg.ProviderEvent{Err: failure})
+}
+
+// closedLocally records what the stream's own socket close returned.
+func (s *sttStream) closedLocally(err error) {
+	s.localOnce.Do(func() {
+		s.localErr = err
+		close(s.localDone)
+	})
 }
 
 // localClose reports whether a read failed only because this stream closed

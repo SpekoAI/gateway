@@ -170,6 +170,7 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		events:      make(chan runtimepkg.ProviderEvent, a.eventBuffer),
 		inputMIME:   fmt.Sprintf("audio/pcm;rate=%d", request.Media.SampleRateHz),
 		setupDone:   make(chan error, 1),
+		localDone:   make(chan struct{}),
 		vendorModel: "models/" + model,
 	}
 	if err := stream.writeJSON(ctx, buildSTTSetup(stream.vendorModel, request.Options)); err != nil {
@@ -272,6 +273,12 @@ type sttStream struct {
 	abortOnce    sync.Once
 	closed       atomic.Bool
 	closeErr     error
+	// localDone closes once the stream's own socket close has returned, and
+	// localErr is what it returned. That close handshake can read the
+	// provider's close frame itself, before the read loop gets to it.
+	localDone chan struct{}
+	localOnce sync.Once
+	localErr  error
 
 	setupOnce sync.Once
 
@@ -328,6 +335,7 @@ func (s *sttStream) Close(context.Context) error {
 		s.writeMu.Lock()
 		s.closeErr = s.conn.Close(websocket.StatusNormalClosure, "")
 		s.writeMu.Unlock()
+		s.closedLocally(s.closeErr)
 		s.cancel()
 	})
 	return s.closeErr
@@ -339,9 +347,11 @@ func (s *sttStream) abort() error {
 	s.abortOnce.Do(func() {
 		s.closed.Store(true)
 		s.cancel()
-		if err := s.conn.CloseNow(); err != nil && s.closeErr == nil {
+		err := s.conn.CloseNow()
+		if err != nil && s.closeErr == nil {
 			s.closeErr = err
 		}
+		s.closedLocally(err)
 	})
 	return s.closeErr
 }
@@ -566,6 +576,14 @@ func transcriptData(text string, isFinal bool) json.RawMessage {
 	return marshalData(map[string]any{"text": text, "is_final": isFinal, "provider_request_id": ""})
 }
 
+// closedLocally records what the stream's own socket close returned.
+func (s *sttStream) closedLocally(err error) {
+	s.localOnce.Do(func() {
+		s.localErr = err
+		close(s.localDone)
+	})
+}
+
 // localClose reports whether a read failed only because this stream closed
 // its own socket or cancelled its own context. A close frame the provider
 // sent carries a status and is never local, even during shutdown.
@@ -580,6 +598,14 @@ func (s *sttStream) localClose(err error) bool {
 // closed is normal; anything else is a provider failure whose close code is
 // the only diagnostic the service offers.
 func (s *sttStream) finish(err error) {
+	if s.localClose(err) {
+		// Our close handshake may have read the provider's close frame; its
+		// status, not the closed socket the read loop saw after it, decides.
+		<-s.localDone
+		if websocket.CloseStatus(s.localErr) != -1 {
+			err = s.localErr
+		}
+	}
 	if isNormalClose(err) || s.localClose(err) {
 		return
 	}

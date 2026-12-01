@@ -403,7 +403,7 @@ func TestLocalCloseBeforeCancelIsNotAProviderFailure(t *testing.T) {
 	stream, _ := openTranscribe(t, fake, transcribeRequest(fake.endpoint()))
 	s := stream.(*sttStream)
 	s.closed.Store(true)
-	_ = s.conn.CloseNow()
+	s.closedLocally(s.conn.CloseNow())
 	for event := range stream.Events() {
 		if event.Err != nil {
 			t.Fatalf("local close reported %v", event.Err)
@@ -431,5 +431,40 @@ func TestProviderCloseStatusDuringLocalCloseIsAFailure(t *testing.T) {
 	}
 	if failure == nil || failure.Message != "Gemini transcribe reported an internal error" {
 		t.Fatalf("failure = %+v, want the provider's internal error", failure)
+	}
+}
+
+// The provider's 1011 can reach Close's handshake instead of the read loop.
+// Here the read loop is held in emit behind the reply that precedes the 1011
+// (the event buffer is full), so the handshake must read it. The 1011 still
+// fails the session.
+func TestProviderCloseStatusReadByCloseHandshakeIsAFailure(t *testing.T) {
+	t.Parallel()
+	fake := newFakeTranscribe(t, `{"serverContent":{"inputTranscription":{"text":"hello"}}}`)
+	fake.closeStatus = websocket.StatusInternalError
+	// One slot holds Open's session.ready.
+	adapter, err := NewSTT(STTConfig{AllowedEndpointHosts: []string{fake.host()}, AllowInsecureEndpoint: true, SetupTimeout: 5 * time.Second, EventBuffer: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	stream, err := adapter.Open(ctx, transcribeRequest(fake.endpoint()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := stream.(*sttStream)
+	t.Cleanup(func() { _ = s.Abort(context.Background()) })
+	if err := s.CommitAudio(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(ctx); websocket.CloseStatus(err) != websocket.StatusInternalError {
+		t.Fatalf("Close = %v, want the provider's 1011 from the handshake", err)
+	}
+	for range stream.Events() {
+	}
+	var failure *runtimepkg.ProviderError
+	if !errors.As(s.TerminalError(), &failure) || failure.Message != "Gemini transcribe reported an internal error" {
+		t.Fatalf("terminal error = %v, want the provider's internal error", s.TerminalError())
 	}
 }
