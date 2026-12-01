@@ -568,3 +568,105 @@ func TestLanguageBiasTranslatesTagsAndPassesNames(t *testing.T) {
 		}
 	}
 }
+
+// The drain timeout closes the socket before it cancels the stream context.
+// The read loop can see that local close first; it is not a provider failure.
+func TestLocalCloseBeforeCancelIsNotAProviderFailure(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t)
+	stream, _ := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+	s := stream.(*sttStream)
+	s.closed.Store(true)
+	s.closedLocally(s.conn.CloseNow())
+	for event := range stream.Events() {
+		if event.Err != nil {
+			t.Fatalf("local close reported %v", event.Err)
+		}
+	}
+}
+
+// A close status the provider sends while the stream is shutting down is a
+// provider failure, and it keeps the billing evidence partial even when the
+// processed position already covers every forwarded byte.
+func TestProviderCloseStatusDuringLocalCloseIsAFailure(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t)
+	fake.closingReplies = []string{`{"type":"audioProgress","audioProcessedMs":1000}`}
+	fake.closeStatus = websocket.StatusInternalError
+	stream, ctx := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+	writePCM(t, stream, ctx, bytesPerSecond24k)
+	s := stream.(*sttStream)
+	// The drain path's state, then the endStream that makes the fake answer
+	// with 1011 while the stream counts itself closed.
+	s.inputClosed.Store(true)
+	s.endStreamSent.Store(true)
+	s.closed.Store(true)
+	if err := s.conn.Write(ctx, websocket.MessageText, []byte(`{"type":"`+clientEndStream+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var failure *runtimepkg.ProviderError
+	var final *protocol.BillingObservation
+	for event := range stream.Events() {
+		if event.Err != nil && !errors.As(event.Err, &failure) {
+			t.Fatalf("event error = %v, want a provider error", event.Err)
+		}
+		if event.Billing != nil {
+			final = event.Billing
+		}
+	}
+	if failure == nil || failure.Message != "Meta transcribe reported an internal error" {
+		t.Fatalf("failure = %+v, want the provider's internal error", failure)
+	}
+	if final == nil || final.Complete || final.Quantities["duration_seconds"] != 1000 {
+		t.Fatalf("final billing = %+v, want partial 1000 ms", final)
+	}
+}
+
+// The provider's 1011 can reach our close handshake instead of the read loop.
+// Here the read loop is held in emit behind the reply that precedes the 1011
+// (the event buffer is full), so the handshake must read it. The 1011 still
+// fails the session, and the covered billing stays partial.
+func TestProviderCloseStatusReadByCloseHandshakeIsAFailure(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t, `{"type":"audioProgress","audioProcessedMs":100}`)
+	fake.closeStatus = websocket.StatusInternalError
+	// Three slots hold the ack's usage event and Open's two events.
+	adapter, err := NewSTT(STTConfig{AllowedEndpointHosts: []string{fake.host()}, AllowInsecureEndpoint: true, SetupTimeout: 5 * time.Second, CloseDrainTimeout: 5 * time.Second, EventBuffer: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain := make(chan time.Time)
+	adapter.newTimer = func(time.Duration) (<-chan time.Time, func()) { return drain, func() {} }
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	stream, err := adapter.Open(ctx, realtimeRequest(fake.endpoint()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := stream.(*sttStream)
+	t.Cleanup(func() { _ = s.Abort(context.Background()) })
+	if err := stream.WriteAudio(ctx, make([]byte, bytesPerSecond24k/10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	close(drain)
+	<-s.localDone
+	if websocket.CloseStatus(s.localErr) != websocket.StatusInternalError {
+		t.Fatalf("close handshake returned %v, want the provider's 1011", s.localErr)
+	}
+	var final *protocol.BillingObservation
+	for event := range stream.Events() {
+		if event.Billing != nil {
+			final = event.Billing
+		}
+	}
+	var failure *runtimepkg.ProviderError
+	if !errors.As(s.TerminalError(), &failure) || failure.Message != "Meta transcribe reported an internal error" {
+		t.Fatalf("terminal error = %v, want the provider's internal error", s.TerminalError())
+	}
+	if final == nil || final.Complete {
+		t.Fatalf("final billing = %+v, want partial", final)
+	}
+}

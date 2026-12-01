@@ -684,7 +684,7 @@
       },
       "ErrorCode": {
         "type": "string",
-        "description": "Stable, machine-readable failure class. The set is closed: the Router normalizes every failure — including provider failures — to one of these codes and never forwards a raw provider response body. When an error envelope travels as an HTTP response, each code maps to one canonical status: 400 capability_unsupported and invalid_request; 401 authentication_failed; 402 insufficient_credit; 404 route_not_found; 405 method_not_allowed; 409 idempotency_conflict, request_in_progress, and request_already_started; 413 payload_too_large; 415 unsupported_media; 429 rate_limited and concurrency_exhausted; 500 relay_error; 502 provider_error; 503 provider_unavailable; 504 request_timeout. budget_exhausted and lease_expired terminate streams that are already established — an SSE error event after the 200 — so no HTTP status carries them.",
+        "description": "Stable, machine-readable failure class. The set is closed: the Router normalizes every failure — including provider failures — to one of these codes and never forwards a raw provider response body. When an error envelope travels as an HTTP response, each code maps to one canonical status: 400 capability_unsupported and invalid_request; 401 authentication_failed; 402 insufficient_credit and spending_cap_reached; 404 route_not_found; 405 method_not_allowed; 409 idempotency_conflict, request_in_progress, and request_already_started; 413 payload_too_large; 415 unsupported_media; 429 rate_limited and concurrency_exhausted; 500 relay_error; 502 provider_error; 503 provider_unavailable; 504 request_timeout. budget_exhausted and lease_expired terminate streams that are already established — an SSE error event after the 200 — so no HTTP status carries them.",
         "enum": [
           "authentication_failed",
           "insufficient_credit",
@@ -704,7 +704,8 @@
           "lease_expired",
           "payload_too_large",
           "unsupported_media",
-          "request_timeout"
+          "request_timeout",
+          "spending_cap_reached"
         ]
       },
       "ErrorBody": {
@@ -968,9 +969,10 @@
               "openai.live.v1",
               "google.live.v1",
               "openai.realtime.translation.v1",
-              "alibaba.livetranslate.v1"
+              "alibaba.livetranslate.v1",
+              "inworld.realtime.v1"
             ],
-            "description": "The native event protocol the S2S route speaks; omitted for every other kind. It also tells a client how to frame its messages: the OpenAI, xAI, GPT-Live, OpenAI translation and Alibaba LiveTranslate protocols tag every message by \"type\"; google.live.v1 uses its single top-level key."
+            "description": "The native event protocol the S2S route speaks; omitted for every other kind. It also tells a client how to frame its messages: the OpenAI, xAI, Inworld, GPT-Live, OpenAI translation and Alibaba LiveTranslate protocols tag every message by \"type\"; google.live.v1 uses its single top-level key."
           },
           "benchmark": {
             "$ref": "#/components/schemas/ModelBenchmark"

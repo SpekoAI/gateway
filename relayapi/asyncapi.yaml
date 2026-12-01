@@ -1,5 +1,5 @@
-# json-mirror: asyncapi.json sha256:18626863cf2377e97f07e2b4f31ba20d0c4796ff0962d098827b9cf7e6c01e69
-# yaml-body: sha256:74a28a4e05cd2a6164094b2c803baa71f62baa9bae53cb203360753bf9c96df6
+# json-mirror: asyncapi.json sha256:ca39436a303d95f7c8cdce17d78c360f47842e74e08e554ebdd022297f4eefb0
+# yaml-body: sha256:b32360308eaffc14889b2ae52c936f2729db18318eeeded4bc7f0683fd895055
 #
 # This YAML document is the hand-authored, human-readable source of the
 # WebSocket contract. asyncapi.json is its checked-in JSON mirror: the same
@@ -177,10 +177,11 @@ channels:
           - $ref: "#/components/messages/wsError"
   /v1/realtime:
     description: >-
-      OpenAI or xAI Realtime speech-to-speech, spoken natively. The model is
-      selected exactly with the `model` query parameter (for example,
+      OpenAI, xAI or Inworld Realtime speech-to-speech, spoken natively. The
+      model is selected exactly with the `model` query parameter (for example,
       /v1/realtime?model=gpt-realtime-2.1 or a versioned grok-voice model),
-      and its catalog row selects openai.realtime.v1 or xai.realtime.v1. The
+      and its catalog row selects openai.realtime.v1, xai.realtime.v1 or
+      inworld.realtime.v1. The
       idempotency content hash is the SHA-256 of that model value. Once the
       session is admitted the Router relays that vendor's protocol: the client
       sends Realtime-shaped client events
@@ -197,7 +198,7 @@ channels:
       provider_unavailable) uses the shared ErrorEvent shape; vendor `error`
       events pass through unchanged. xAI session.update keeps voice and
       turn_detection at the top level of session, as required by xAI's native
-      protocol.
+      protocol. Inworld also accepts its response.speak command.
     parameters:
       model:
         description: Exact Realtime model id from GET /v1/models rows whose endpoint is /v1/realtime.
@@ -957,7 +958,8 @@ components:
         frame and no HTTP status applies; when the same code is returned over
         HTTP — including a rejected upgrade — it maps to one canonical
         status: 400 capability_unsupported and invalid_request; 401
-        authentication_failed; 402 insufficient_credit; 404 route_not_found;
+        authentication_failed; 402 insufficient_credit and
+        spending_cap_reached; 404 route_not_found;
         405 method_not_allowed;
         409 idempotency_conflict,
         request_in_progress, and request_already_started; 413
@@ -984,6 +986,7 @@ components:
         - payload_too_large
         - unsupported_media
         - request_timeout
+        - spending_cap_reached
     ErrorBody:
       type: object
       description: >-

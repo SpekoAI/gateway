@@ -107,6 +107,7 @@ _NEVER_RETRY = frozenset(
         "invalid_request",
         "authentication_failed",
         "insufficient_credit",
+        "spending_cap_reached",
         "budget_exhausted",
     }
 )
@@ -134,6 +135,7 @@ _RELAY_CODES = frozenset(
         "payload_too_large",
         "unsupported_media",
         "request_timeout",
+        "spending_cap_reached",
     }
 )
 # After a write timed out, the reader still takes what already arrived for
