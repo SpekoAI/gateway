@@ -314,11 +314,19 @@ func TestSTTCoveredMSOnlyOnMonoUntranslatedPCM(t *testing.T) {
 func TestSTTCoveredMSThroughTheSocket(t *testing.T) {
 	t.Parallel()
 	audio := make([]byte, 32_000) // 1 s at 16 kHz mono
+	// The audio counts as sent only once WriteAudio returns; a final read
+	// before that is meant to carry less, so the reply waits for it.
+	written := make(chan struct{})
 	server := newSTTServer(t, func(ctx context.Context, conn *websocket.Conn) {
 		if _, err := readJSONObject(ctx, conn); err != nil {
 			return
 		}
 		if err := expectBinary(ctx, conn, audio); err != nil {
+			return
+		}
+		select {
+		case <-written:
+		case <-ctx.Done():
 			return
 		}
 		_ = writeJSONFrame(ctx, conn, procFrame(900, word(" hi", 0, 300, true), sonioxEnd(400)))
@@ -337,6 +345,7 @@ func TestSTTCoveredMSThroughTheSocket(t *testing.T) {
 	if err := stream.WriteAudio(context.Background(), audio); err != nil {
 		t.Fatal(err)
 	}
+	close(written)
 	for _, event := range collectEvents(t, stream.Events(), 2) {
 		if event.Type != protocol.EventTranscriptFinal {
 			continue
