@@ -284,7 +284,7 @@ func TestRelayPlanProtocolRules(t *testing.T) {
 	}
 
 	// Inworld is metered per response.done: the four component groups
-	// stand in for s2s_duration, all together and alone.
+	// replace s2s_duration, all together and alone, and only on Inworld.
 	plan.Protocol = protocol.SpeechProtocolInworldRealtimeV1
 	components := []protocol.RelayBudget{
 		{Group: protocol.RelayBudgetGroupS2SLLMInput, CeilingUnits: 128_000},
@@ -294,17 +294,30 @@ func TestRelayPlanProtocolRules(t *testing.T) {
 	}
 	plan.Budgets = components
 	if err := plan.Validate(now); err != nil {
-		t.Fatalf("component-metered plan rejected: %v", err)
+		t.Fatalf("inworld component plan rejected: %v", err)
 	}
 	plan.Budgets = components[:3]
-	if err := plan.Validate(now); err == nil || !strings.Contains(err.Error(), "together") {
+	if err := plan.Validate(now); err == nil || !strings.Contains(err.Error(), "require s2s_llm_input") {
 		t.Fatalf("partial component set accepted: %v", err)
+	}
+	plan.Budgets = []protocol.RelayBudget{{Group: protocol.RelayBudgetGroupS2SDuration, CeilingUnits: 60}}
+	if err := plan.Validate(now); err == nil || !strings.Contains(err.Error(), "require s2s_llm_input") {
+		t.Fatalf("duration-metered inworld plan accepted: %v", err)
 	}
 	for _, extra := range []protocol.RelayBudgetGroup{protocol.RelayBudgetGroupS2SDuration, protocol.RelayBudgetGroupBackendInput} {
 		plan.Budgets = append(append([]protocol.RelayBudget(nil), components...), protocol.RelayBudget{Group: extra, CeilingUnits: 1})
 		if err := plan.Validate(now); err == nil || !strings.Contains(err.Error(), "only the s2s component groups") {
-			t.Fatalf("component plan with %s accepted: %v", extra, err)
+			t.Fatalf("inworld plan with %s accepted: %v", extra, err)
 		}
+	}
+	plan.Protocol = protocol.SpeechProtocolOpenAIRealtimeV1
+	plan.Budgets = components
+	if err := plan.Validate(now); err == nil || !strings.Contains(err.Error(), "valid only for inworld.realtime.v1") {
+		t.Fatalf("component plan on a duration-metered protocol accepted: %v", err)
+	}
+	plan.Budgets = []protocol.RelayBudget{{Group: protocol.RelayBudgetGroupS2SDuration, CeilingUnits: 60}, components[0]}
+	if err := plan.Validate(now); err == nil || !strings.Contains(err.Error(), "valid only for inworld.realtime.v1") {
+		t.Fatalf("duration plan with a component group accepted: %v", err)
 	}
 
 	var sttPlan protocol.RelayPlan

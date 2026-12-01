@@ -593,6 +593,7 @@ connectors.
 - `inworld.realtime.v1` plans are metered per response instead of by the
   clock. They carry `s2s_llm_input`, `s2s_llm_output`, `s2s_tts_characters`
   and `s2s_stt_duration` together, with no `s2s_duration` or backend groups.
+  No other protocol may carry those four groups.
 
 The Router's customer-facing wire contract (HTTP, SSE and WebSocket shapes
 for `router.speko.dev`) is the separate [`relayapi`](../relayapi/doc.go)

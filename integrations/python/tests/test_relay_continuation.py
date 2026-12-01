@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import struct
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -25,6 +27,7 @@ from aiohttp import web
 
 from speko_gateway import GatewayError, RelaySpeechClient
 from speko_gateway._relay_continuation import (
+    _RELAY_CODES,
     REPLAY_SPEED,
     ContinuingSpeechSession,
     Limits,
@@ -425,6 +428,11 @@ async def test_concurrency_exhausted_waits_inside_the_outage_budget():
         await run(fake, VALUES, limits=Limits(retry_delay=0.05, outage_seconds=0.3, replay_speed=50))
     assert failure.value.code == "outage_timeout"
     assert "concurrency_exhausted" in str(failure.value)
+
+
+def test_relay_codes_match_relayapi():
+    errors_go = (Path(__file__).resolve().parents[3] / "relayapi" / "errors.go").read_text()
+    assert _RELAY_CODES == set(re.findall(r'ErrorCode = "([a-z_]+)"', errors_go))
 
 
 @pytest.mark.parametrize("code", ["invalid_request", "authentication_failed", "insufficient_credit", "spending_cap_reached", "budget_exhausted"])

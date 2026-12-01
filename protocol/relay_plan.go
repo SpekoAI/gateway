@@ -85,8 +85,8 @@ const (
 	// The s2s component groups meter a speech-to-speech session from the
 	// vendor's per-response usage (Inworld Realtime's response.done) instead
 	// of the wall clock: LLM input and output tokens, TTS characters and STT
-	// seconds, each its own ceiling. A component-metered plan carries all
-	// four and no s2s_duration.
+	// seconds, each its own ceiling. An inworld.realtime.v1 plan carries all
+	// four and nothing else; no other plan carries them.
 	RelayBudgetGroupS2SLLMInput      RelayBudgetGroup = "s2s_llm_input"
 	RelayBudgetGroupS2SLLMOutput     RelayBudgetGroup = "s2s_llm_output"
 	RelayBudgetGroupS2STTSCharacters RelayBudgetGroup = "s2s_tts_characters"
@@ -281,7 +281,7 @@ func (p RelayPlan) Validate(now time.Time) error {
 	if p.ExpiresAt.IsZero() || !p.ExpiresAt.After(now) {
 		return fmt.Errorf("expires_at: plan is expired")
 	}
-	if err := validateRelayBudgets(p.Kind, p.Budgets); err != nil {
+	if err := validateRelayBudgets(p.Kind, p.Protocol, p.Budgets); err != nil {
 		return fmt.Errorf("budgets: %w", err)
 	}
 	if p.Lease != nil {
@@ -389,7 +389,7 @@ func validateRelayCredential(value string, expiresAt, now, planExpiresAt time.Ti
 	return nil
 }
 
-func validateRelayBudgets(kind SessionKind, budgets []RelayBudget) error {
+func validateRelayBudgets(kind SessionKind, speechProtocol SpeechProtocol, budgets []RelayBudget) error {
 	if len(budgets) == 0 {
 		return fmt.Errorf("at least one budget group is required")
 	}
@@ -416,23 +416,26 @@ func validateRelayBudgets(kind SessionKind, budgets []RelayBudget) error {
 		return fmt.Errorf("evaluation plans require the evaluation_input group")
 	}
 	if kind == SessionKindS2S {
-		components := 0
-		for _, group := range s2sComponentGroups {
-			if seen[group] {
-				components++
+		// The protocol decides the metering: Inworld is metered per
+		// response.done component, every other protocol by the clock.
+		if speechProtocol == SpeechProtocolInworldRealtimeV1 {
+			for _, group := range s2sComponentGroups {
+				if !seen[group] {
+					return fmt.Errorf("%s plans require s2s_llm_input, s2s_llm_output, s2s_tts_characters and s2s_stt_duration", speechProtocol)
+				}
 			}
-		}
-		if components > 0 {
-			if components != len(s2sComponentGroups) {
-				return fmt.Errorf("s2s plans carry s2s_llm_input, s2s_llm_output, s2s_tts_characters and s2s_stt_duration together or not at all")
-			}
-			if len(budgets) != components {
-				return fmt.Errorf("component-metered s2s plans carry only the s2s component groups")
+			if len(budgets) != len(s2sComponentGroups) {
+				return fmt.Errorf("%s plans carry only the s2s component groups", speechProtocol)
 			}
 			return nil
 		}
+		for _, group := range s2sComponentGroups {
+			if seen[group] {
+				return fmt.Errorf("group %q is valid only for %s plans", group, SpeechProtocolInworldRealtimeV1)
+			}
+		}
 		if !seen[RelayBudgetGroupS2SDuration] {
-			return fmt.Errorf("s2s plans require the s2s_duration group or the s2s component groups")
+			return fmt.Errorf("s2s plans require the s2s_duration group")
 		}
 		if seen[RelayBudgetGroupBackendInput] != seen[RelayBudgetGroupBackendOutput] {
 			return fmt.Errorf("s2s plans carry backend_input and backend_output together or not at all")
