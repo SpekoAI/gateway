@@ -958,7 +958,9 @@ func (s *sttStream) emitFinalBilling(complete bool) {
 // closed is normal; anything else is a provider failure whose close code is
 // the only diagnostic the service offers.
 func (s *sttStream) finish(err error) {
-	providerFailed := !(isNormalClose(err) || (s.closed.Load() && s.ctx.Err() != nil))
+	// closed is set just before the stream closes its own socket, so a read
+	// error after it is the local close, even before the context is cancelled.
+	providerFailed := !(isNormalClose(err) || s.closed.Load())
 	// The total is final when the service hung up cleanly after endStream, or
 	// when the caller ended the input (endStream delivered) and the service's
 	// processed position had already reached every byte forwarded — which is

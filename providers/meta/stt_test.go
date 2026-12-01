@@ -568,3 +568,19 @@ func TestLanguageBiasTranslatesTagsAndPassesNames(t *testing.T) {
 		}
 	}
 }
+
+// The drain timeout closes the socket before it cancels the stream context.
+// The read loop can see that local close first; it is not a provider failure.
+func TestLocalCloseBeforeCancelIsNotAProviderFailure(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t)
+	stream, _ := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+	s := stream.(*sttStream)
+	s.closed.Store(true)
+	_ = s.conn.CloseNow()
+	for event := range stream.Events() {
+		if event.Err != nil {
+			t.Fatalf("local close reported %v", event.Err)
+		}
+	}
+}

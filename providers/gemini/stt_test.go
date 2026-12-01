@@ -387,3 +387,19 @@ func TestTranscribeStillDeduplicatesOnALaterTurn(t *testing.T) {
 		t.Fatalf("third final = %q, want no carry-over from the retained buffer", text)
 	}
 }
+
+// Close closes the socket before it cancels the stream context. The read
+// loop can see that local close first; it is not a provider failure.
+func TestLocalCloseBeforeCancelIsNotAProviderFailure(t *testing.T) {
+	t.Parallel()
+	fake := newFakeTranscribe(t)
+	stream, _ := openTranscribe(t, fake, transcribeRequest(fake.endpoint()))
+	s := stream.(*sttStream)
+	s.closed.Store(true)
+	_ = s.conn.CloseNow()
+	for event := range stream.Events() {
+		if event.Err != nil {
+			t.Fatalf("local close reported %v", event.Err)
+		}
+	}
+}
