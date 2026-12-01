@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -133,9 +134,11 @@ type STTAdapter struct {
 	setupTimeout      time.Duration
 	closeDrainTimeout time.Duration
 	endpointPolicy    upstream.WebSocketPolicy
-	// now and newTicker drive silence padding; tests replace them.
+	// now and newTicker drive silence padding, and newTimer the close
+	// drain; tests replace them.
 	now       func() time.Time
 	newTicker func(time.Duration) (<-chan time.Time, func())
+	newTimer  func(time.Duration) (<-chan time.Time, func())
 	// afterPad, when set, is told after every padding iteration how many
 	// frames of silence it wrote, and padWriter, when set, replaces the
 	// socket write for padding. Tests only.
@@ -178,6 +181,10 @@ func NewSTT(config STTConfig) (*STTAdapter, error) {
 		newTicker: func(period time.Duration) (<-chan time.Time, func()) {
 			ticker := time.NewTicker(period)
 			return ticker.C, ticker.Stop
+		},
+		newTimer: func(wait time.Duration) (<-chan time.Time, func()) {
+			timer := time.NewTimer(wait)
+			return timer.C, func() { timer.Stop() }
 		},
 	}, nil
 }
@@ -239,6 +246,7 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		setupDone:       make(chan error, 1),
 		done:            make(chan struct{}),
 		drainTimeout:    a.closeDrainTimeout,
+		newTimer:        a.newTimer,
 		now:             a.now,
 		afterPad:        a.afterPad,
 		padWriter:       a.padWriter,
@@ -367,6 +375,7 @@ type sttStream struct {
 	setupDone    chan error
 	done         chan struct{}
 	drainTimeout time.Duration
+	newTimer     func(time.Duration) (<-chan time.Time, func())
 
 	writeMu      sync.Mutex
 	gracefulOnce sync.Once
@@ -586,11 +595,11 @@ func (s *sttStream) Close(ctx context.Context) error {
 }
 
 func (s *sttStream) drainThenClose() {
-	timer := time.NewTimer(s.drainTimeout)
-	defer timer.Stop()
+	expired, stop := s.newTimer(s.drainTimeout)
+	defer stop()
 	select {
 	case <-s.done:
-	case <-timer.C:
+	case <-expired:
 	}
 	s.closed.Store(true)
 	s.writeMu.Lock()
@@ -958,9 +967,7 @@ func (s *sttStream) emitFinalBilling(complete bool) {
 // closed is normal; anything else is a provider failure whose close code is
 // the only diagnostic the service offers.
 func (s *sttStream) finish(err error) {
-	// closed is set just before the stream closes its own socket, so a read
-	// error after it is the local close, even before the context is cancelled.
-	providerFailed := !(isNormalClose(err) || s.closed.Load())
+	providerFailed := !(isNormalClose(err) || s.localClose(err))
 	// The total is final when the service hung up cleanly after endStream, or
 	// when the caller ended the input (endStream delivered) and the service's
 	// processed position had already reached every byte forwarded — which is
@@ -987,6 +994,16 @@ func (s *sttStream) finish(err error) {
 	}
 	s.settleSetup(failure)
 	s.emit(runtimepkg.ProviderEvent{Err: failure})
+}
+
+// localClose reports whether a read failed only because this stream closed
+// its own socket or cancelled its own context. A close frame the provider
+// sent carries a status and is never local, even during shutdown.
+func (s *sttStream) localClose(err error) bool {
+	if !s.closed.Load() || websocket.CloseStatus(err) != -1 {
+		return false
+	}
+	return errors.Is(err, net.ErrClosed) || (s.ctx.Err() != nil && errors.Is(err, s.ctx.Err()))
 }
 
 func dialError(response *http.Response, err error) error {

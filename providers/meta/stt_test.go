@@ -584,3 +584,40 @@ func TestLocalCloseBeforeCancelIsNotAProviderFailure(t *testing.T) {
 		}
 	}
 }
+
+// A close status the provider sends while the stream is shutting down is a
+// provider failure, and it keeps the billing evidence partial even when the
+// processed position already covers every forwarded byte.
+func TestProviderCloseStatusDuringLocalCloseIsAFailure(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t)
+	fake.closingReplies = []string{`{"type":"audioProgress","audioProcessedMs":1000}`}
+	fake.closeStatus = websocket.StatusInternalError
+	stream, ctx := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+	writePCM(t, stream, ctx, bytesPerSecond24k)
+	s := stream.(*sttStream)
+	// The drain path's state, then the endStream that makes the fake answer
+	// with 1011 while the stream counts itself closed.
+	s.inputClosed.Store(true)
+	s.endStreamSent.Store(true)
+	s.closed.Store(true)
+	if err := s.conn.Write(ctx, websocket.MessageText, []byte(`{"type":"`+clientEndStream+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var failure *runtimepkg.ProviderError
+	var final *protocol.BillingObservation
+	for event := range stream.Events() {
+		if event.Err != nil && !errors.As(event.Err, &failure) {
+			t.Fatalf("event error = %v, want a provider error", event.Err)
+		}
+		if event.Billing != nil {
+			final = event.Billing
+		}
+	}
+	if failure == nil || failure.Message != "Meta transcribe reported an internal error" {
+		t.Fatalf("failure = %+v, want the provider's internal error", failure)
+	}
+	if final == nil || final.Complete || final.Quantities["duration_seconds"] != 1000 {
+		t.Fatalf("final billing = %+v, want partial 1000 ms", final)
+	}
+}

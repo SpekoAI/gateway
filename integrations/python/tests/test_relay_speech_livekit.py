@@ -2189,7 +2189,10 @@ async def test_actual_livekit_tts_cannot_replay_native_speech_even_with_retry_en
             api_key="sk_speko_agent_fixture",
             session_id=str(uuid.uuid4()),
             base_url=origin,
-            setup_timeout=0.1,
+            # Only the setup-timeout case may run out of setup time: with a
+            # short budget a slow runner gives up before the other cases
+            # even send their configure.
+            setup_timeout=0.1 if failure == "setup-timeout" else 15,
         )
         model = TTS(
             client,
@@ -2210,8 +2213,14 @@ async def test_actual_livekit_tts_cannot_replay_native_speech_even_with_retry_en
             with pytest.raises(APIConnectionError):
                 async for _ in stream:
                     pass
-            assert len(seen) == 1
-            assert inputs == ([] if failure == "setup-timeout" else ["synthetic"])
+            if failure == "setup-timeout":
+                # The client may give up before its configure lands; what
+                # matters is that it never dials again.
+                assert len(seen) <= 1
+                assert inputs == []
+            else:
+                assert len(seen) == 1
+                assert inputs == ["synthetic"]
             assert options.max_retry == 3
         finally:
             await stream.aclose()

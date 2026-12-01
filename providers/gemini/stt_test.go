@@ -3,6 +3,7 @@ package gemini
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,7 +21,9 @@ type fakeTranscribe struct {
 	t *testing.T
 	// replies are written after the client signals audioStreamEnd.
 	replies []string
-	server  *httptest.Server
+	// closeStatus, when set, closes the socket with it after the replies.
+	closeStatus websocket.StatusCode
+	server      *httptest.Server
 
 	mu     sync.Mutex
 	apiKey string
@@ -99,6 +102,10 @@ func (f *fakeTranscribe) handle(writer http.ResponseWriter, request *http.Reques
 				if conn.Write(ctx, websocket.MessageBinary, []byte(message)) != nil {
 					return
 				}
+			}
+			if f.closeStatus != 0 {
+				_ = conn.Close(f.closeStatus, "")
+				return
 			}
 		}
 	}
@@ -401,5 +408,28 @@ func TestLocalCloseBeforeCancelIsNotAProviderFailure(t *testing.T) {
 		if event.Err != nil {
 			t.Fatalf("local close reported %v", event.Err)
 		}
+	}
+}
+
+// A close status the provider sends while Close is under way is a provider
+// failure, not the local close.
+func TestProviderCloseStatusDuringLocalCloseIsAFailure(t *testing.T) {
+	t.Parallel()
+	fake := newFakeTranscribe(t)
+	fake.closeStatus = websocket.StatusInternalError
+	stream, ctx := openTranscribe(t, fake, transcribeRequest(fake.endpoint()))
+	s := stream.(*sttStream)
+	s.closed.Store(true)
+	if err := s.conn.Write(ctx, websocket.MessageText, []byte(`{"realtimeInput":{"audioStreamEnd":true}}`)); err != nil {
+		t.Fatal(err)
+	}
+	var failure *runtimepkg.ProviderError
+	for event := range stream.Events() {
+		if event.Err != nil && !errors.As(event.Err, &failure) {
+			t.Fatalf("event error = %v, want a provider error", event.Err)
+		}
+	}
+	if failure == nil || failure.Message != "Gemini transcribe reported an internal error" {
+		t.Fatalf("failure = %+v, want the provider's internal error", failure)
 	}
 }

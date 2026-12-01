@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -565,13 +566,21 @@ func transcriptData(text string, isFinal bool) json.RawMessage {
 	return marshalData(map[string]any{"text": text, "is_final": isFinal, "provider_request_id": ""})
 }
 
+// localClose reports whether a read failed only because this stream closed
+// its own socket or cancelled its own context. A close frame the provider
+// sent carries a status and is never local, even during shutdown.
+func (s *sttStream) localClose(err error) bool {
+	if !s.closed.Load() || websocket.CloseStatus(err) != -1 {
+		return false
+	}
+	return errors.Is(err, net.ErrClosed) || (s.ctx.Err() != nil && errors.Is(err, s.ctx.Err()))
+}
+
 // finish classifies how the socket ended. A clean close after the caller
 // closed is normal; anything else is a provider failure whose close code is
 // the only diagnostic the service offers.
 func (s *sttStream) finish(err error) {
-	// closed is set just before the stream closes its own socket, so a read
-	// error after it is the local close, even before the context is cancelled.
-	if isNormalClose(err) || s.closed.Load() {
+	if isNormalClose(err) || s.localClose(err) {
 		return
 	}
 	status := websocket.CloseStatus(err)
