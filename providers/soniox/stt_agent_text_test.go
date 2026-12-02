@@ -134,7 +134,7 @@ func TestSTTAgentTextSplitsLongTextLosslessly(t *testing.T) {
 	}
 	defer abortStream(stream)
 
-	text := strings.Repeat("नमस्ते, ", 60) + " done "
+	text := strings.Repeat("नमस्ते, ", 60) + strings.Repeat("\U0001F600", 300) + " done "
 	if err := stream.AppendText(context.Background(), text); err != nil {
 		t.Fatalf("append text: %v", err)
 	}
@@ -145,8 +145,8 @@ func TestSTTAgentTextSplitsLongTextLosslessly(t *testing.T) {
 		if err := jsonUnmarshalStrict(frame.payload, &message); err != nil || message.Type != "agent_text" || message.EndOfSegment {
 			t.Fatalf("frame = %q (%v)", frame.payload, err)
 		}
-		if count := utf8.RuneCountInString(message.Text); count == 0 || count > sttAgentTextFrameRunes || !utf8.ValidString(message.Text) {
-			t.Fatalf("piece of %d characters, valid=%v", count, utf8.ValidString(message.Text))
+		if size := len(message.Text); size == 0 || size > sonioxAgentTextMaxBytes || !utf8.ValidString(message.Text) {
+			t.Fatalf("piece of %d bytes, valid=%v", size, utf8.ValidString(message.Text))
 		}
 		joined.WriteString(message.Text)
 	}
@@ -231,6 +231,12 @@ func TestSTTAgentTextRefusesEarlierModelsBeforeDialing(t *testing.T) {
 	}
 }
 
+// sonioxAgentTextMaxBytes is the most UTF-8 text one agent_text frame may
+// carry: Soniox refuses 1,001 bytes and 256 four-byte emoji ("Agent text too
+// long: 1024 bytes, the maximum is 1000") and ends the stream (live
+// stt-rt-v6, 2026-12-03).
+const sonioxAgentTextMaxBytes = 1000
+
 func TestSTTAgentTextPieces(t *testing.T) {
 	t.Parallel()
 
@@ -241,12 +247,43 @@ func TestSTTAgentTextPieces(t *testing.T) {
 	if pieces := sttAgentTextPieces(short); len(pieces) != 1 || pieces[0] != short {
 		t.Fatalf("short text = %q", pieces)
 	}
-	exact := strings.Repeat("é", sttAgentTextFrameRunes)
-	if pieces := sttAgentTextPieces(exact); len(pieces) != 1 {
-		t.Fatalf("text at the bound split into %d pieces", len(pieces))
+	// Soniox counts UTF-8 bytes, so the bound is 1,000 bytes whatever the
+	// script: 250 four-byte emoji fit in one frame, 256 do not.
+	if sttAgentTextFrameBytes > sonioxAgentTextMaxBytes {
+		t.Fatalf("frame bound %d is over Soniox's %d bytes", sttAgentTextFrameBytes, sonioxAgentTextMaxBytes)
 	}
-	if pieces := sttAgentTextPieces(exact + "x"); len(pieces) != 2 || pieces[1] != "x" {
-		t.Fatalf("text one past the bound = %d pieces", len(pieces))
+	if pieces := sttAgentTextPieces(strings.Repeat("\U0001F600", 256)); len(pieces) != 2 || len(pieces[0]) > sonioxAgentTextMaxBytes {
+		t.Fatalf("256 emoji = %d pieces, first %d bytes", len(pieces), len(pieces[0]))
+	}
+	for _, unit := range []string{"a", "é", "न", "\U0001F600"} {
+		fit := strings.Repeat(unit, sttAgentTextFrameBytes/len(unit))
+		if pieces := sttAgentTextPieces(fit); len(pieces) != 1 {
+			t.Fatalf("%d bytes of %q split into %d pieces", len(fit), unit, len(pieces))
+		}
+		over := fit + unit
+		for len(over) <= sttAgentTextFrameBytes {
+			over += unit
+		}
+		pieces := sttAgentTextPieces(over)
+		if len(pieces) != 2 || strings.Join(pieces, "") != over {
+			t.Fatalf("%d bytes of %q = %d pieces", len(over), unit, len(pieces))
+		}
+		for _, piece := range pieces {
+			if len(piece) > sttAgentTextFrameBytes || !utf8.ValidString(piece) {
+				t.Fatalf("piece of %d bytes, valid=%v", len(piece), utf8.ValidString(piece))
+			}
+		}
+	}
+	// A rune that would cross the bound starts the next frame whole.
+	pieces := sttAgentTextPieces(strings.Repeat("a", sttAgentTextFrameBytes-1) + "\U0001F600")
+	if len(pieces) != 2 || len(pieces[0]) != sttAgentTextFrameBytes-1 || pieces[1] != "\U0001F600" {
+		t.Fatalf("pieces = %d, first %d bytes", len(pieces), len(pieces[0]))
+	}
+	// The longest append, 4,096 four-byte runes, stays within frames.
+	long := strings.Repeat("\U0001F600", 4096)
+	pieces = sttAgentTextPieces(long)
+	if strings.Join(pieces, "") != long || len(pieces) != 17 {
+		t.Fatalf("longest append = %d pieces", len(pieces))
 	}
 }
 
