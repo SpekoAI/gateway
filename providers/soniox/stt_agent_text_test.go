@@ -279,6 +279,14 @@ func TestSTTAgentTextPieces(t *testing.T) {
 	if len(pieces) != 2 || len(pieces[0]) != sttAgentTextFrameBytes-1 || pieces[1] != "\U0001F600" {
 		t.Fatalf("pieces = %d, first %d bytes", len(pieces), len(pieces[0]))
 	}
+	// Invalid UTF-8 from an embedding caller is replaced before the split,
+	// so the replacement characters JSON would write still fit the bound.
+	invalid := strings.Repeat("\xffa", 1000)
+	for _, piece := range sttAgentTextPieces(invalid) {
+		if len(piece) > sonioxAgentTextMaxBytes || !utf8.ValidString(piece) {
+			t.Fatalf("invalid input made a piece of %d bytes, valid=%v", len(piece), utf8.ValidString(piece))
+		}
+	}
 	// The longest append, 4,096 four-byte runes, stays within frames.
 	long := strings.Repeat("\U0001F600", 4096)
 	pieces = sttAgentTextPieces(long)

@@ -542,8 +542,11 @@ type sttAgentTextMessage struct {
 }
 
 // sttAgentTextPieces splits text into frames of at most
-// sttAgentTextFrameBytes bytes, never inside a UTF-8 sequence.
+// sttAgentTextFrameBytes bytes, never inside a UTF-8 sequence. Invalid UTF-8
+// is replaced first: JSON encoding would turn each bad byte into a 3-byte
+// U+FFFD after the split had counted it as one.
 func sttAgentTextPieces(text string) []string {
+	text = strings.ToValidUTF8(text, "\uFFFD")
 	var pieces []string
 	for text != "" {
 		end := 0
