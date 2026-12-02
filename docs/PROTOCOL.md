@@ -437,8 +437,9 @@ agent just spoke ([Soniox docs](https://soniox.com/docs/stt/rt/agent-text-input)
 - A `text.commit` with no agent text since the last one sends nothing.
 - While Soniox is slow to take input, `text.append` past a quarter of the
   session's input queue is dropped, so it never takes room the caller's
-  audio needs. `text.commit` can use the whole queue and is dropped only
-  when the queue is full. Neither fails the stream.
+  audio needs. `text.commit` can use the whole queue. One that finds it
+  full is kept and sent ahead of the next `text.append`. Neither fails the
+  stream.
 - `text.append` or `text.commit` on an STT session that did not ask for
   agent text fails the stream, as any unsupported command does.
 - Agent text adds no events. Transcripts still describe only the caller's

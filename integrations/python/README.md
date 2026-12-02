@@ -140,8 +140,9 @@ await session.start(
   words that an interruption cut.
 - `agent_text_output(next_in_chain)` forwards everything to the output you
   pass, unchanged. The copy sent to Soniox leaves out what the TTS reads
-  but does not say: tags such as `<break time="1s"/>` and short bracketed
-  cues of words only, such as `[laughs]`. `[1234]` is spoken and stays.
+  but does not say: tags such as `<break time="1s"/>`, short bracketed
+  cues of words only, such as `[laughs]`, and the URL of a Markdown link,
+  whose text stays. `[1234]` is spoken and stays.
 - Call `agent_text_output()` in the job entrypoint. The text then reaches
   only streams that job opens. Within a job every open stream of the `STT`
   receives it, so use one `STT` per `AgentSession`. A second
