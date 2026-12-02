@@ -523,6 +523,12 @@ type Session struct {
 	audioUncertain     bool
 	usageSealed        bool
 	usageOnce          sync.Once
+
+	// agentTextMu guards agentTurnEndPending: an STT agent end of turn that
+	// found the input queue full and must reach the provider before any
+	// later agent text does.
+	agentTextMu         sync.Mutex
+	agentTurnEndPending bool
 }
 
 // AudioInput transfers ownership of Data to the session after SubmitAudio
@@ -597,6 +603,19 @@ func (s *Session) AppendText(text string) error {
 		if utf8.RuneCountInString(text) > MaxAgentTextAppendRunes {
 			return fmt.Errorf("runtime: agent text input exceeds %d characters", MaxAgentTextAppendRunes)
 		}
+		s.agentTextMu.Lock()
+		defer s.agentTextMu.Unlock()
+		if s.agentTurnEndPending {
+			// The last turn's end comes first. While it still finds no room,
+			// this text is dropped with it waiting, never joined to that turn.
+			if err := s.input.tryPush(inputMessage{kind: inputTextCommit}); err != nil {
+				if errors.Is(err, ErrBackpressure) {
+					return nil
+				}
+				return err
+			}
+			s.agentTurnEndPending = false
+		}
 		_, err := s.input.tryPushOptional(inputMessage{kind: inputTextAppend, text: text})
 		return err
 	}
@@ -625,17 +644,25 @@ func (s *Session) AppendText(text string) error {
 // CommitText marks a TTS or LLM utterance boundary. On an STT session with
 // agent text on, it marks the end of the agent's turn, or the point where the
 // agent was interrupted. It may use the whole queue, unlike agent text, since
-// a lost end of turn joins the agent's next turn to this one; only a full
-// queue drops it, and even then it does not fail the session.
+// a lost end of turn joins the agent's next turn to this one. One that finds
+// the queue full does not fail the session: it is kept and queued ahead of
+// the next agent text.
 func (s *Session) CommitText() error {
 	if s.kind == protocol.SessionKindSTT {
 		if !s.agentText() {
 			return ErrUnsupportedOperation
 		}
-		if err := s.input.tryPush(inputMessage{kind: inputTextCommit}); !errors.Is(err, ErrBackpressure) {
-			return err
+		s.agentTextMu.Lock()
+		defer s.agentTextMu.Unlock()
+		err := s.input.tryPush(inputMessage{kind: inputTextCommit})
+		switch {
+		case errors.Is(err, ErrBackpressure):
+			s.agentTurnEndPending = true
+			return nil
+		case err == nil:
+			s.agentTurnEndPending = false
 		}
-		return nil
+		return err
 	}
 	if s.kind != protocol.SessionKindTTS && s.kind != protocol.SessionKindLLM && s.kind != protocol.SessionKindRealtime {
 		return ErrUnsupportedOperation

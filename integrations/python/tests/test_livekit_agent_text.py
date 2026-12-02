@@ -263,6 +263,11 @@ def test_only_spoken_words_are_sent() -> None:
     # Brackets holding anything but words are spoken.
     assert spoken("Your code is [1234].") == "Your code is [1234]."
     assert spoken("[sighs softly] Okay, [", "Room 4B] is free.") == " Okay, [Room 4B] is free."
+    # A Markdown link is read as its text: the URL is not.
+    assert spoken("Try [Maple Cafe](https://example.com/maple) tonight.") == "Try Maple Cafe tonight."
+    assert spoken("Try [Maple Cafe]", "(https://exa", "mple.com) or [Room 4B](/r/4b).") == "Try Maple Cafe or Room 4B."
+    assert spoken("Ends with a cue [laughs]") == "Ends with a cue "
+    assert spoken("Code [1234]") == "Code [1234]"
 
 
 def test_text_full_of_openers_is_stripped_in_linear_time() -> None:

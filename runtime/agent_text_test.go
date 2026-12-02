@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SpekoAI/gateway/protocol"
 	"github.com/SpekoAI/gateway/providers/mock"
@@ -175,7 +176,8 @@ func TestSTTSessionBoundsOneAgentTextAppend(t *testing.T) {
 // A provider slow to take input must not let agent text fail the call: past
 // a quarter of the input queue, agent text is dropped while the caller's
 // audio keeps the rest of the room, an end of turn still gets in, and one
-// that finds the queue full is dropped.
+// that finds the queue full waits and reaches the provider ahead of the
+// agent's next words.
 func TestSTTSessionDropsAgentTextBeforeItCrowdsOutAudio(t *testing.T) {
 	t.Parallel()
 
@@ -221,25 +223,49 @@ func TestSTTSessionDropsAgentTextBeforeItCrowdsOutAudio(t *testing.T) {
 			t.Fatalf("audio frame %d behind dropped agent text: %v", index, err)
 		}
 	}
-	// The queue is full: audio is refused as before, but an end of turn is
-	// dropped rather than failing the session.
+	// The queue is full: audio is refused as before, but an end of turn
+	// neither fails the session nor lets later agent text join its turn.
 	if err := session.SubmitAudio(runtimepkg.AudioInput{Data: []byte{1, 2}}); !errors.Is(err, runtimepkg.ErrBackpressure) {
 		t.Fatalf("audio into a full queue = %v", err)
 	}
 	if err := session.CommitText(); err != nil {
 		t.Fatalf("end of turn into a full queue: %v", err)
 	}
+	if err := session.AppendText("still full "); err != nil {
+		t.Fatalf("agent text behind a waiting end of turn: %v", err)
+	}
 	close(release)
+	audioFrames := limits.MaxInputMessages - share - 1
+	deadline := time.Now().Add(2 * time.Second)
+	for countCalls(adapter.last.Calls(), "audio") < audioFrames {
+		if time.Now().After(deadline) {
+			t.Fatal("provider never drained the queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := session.AppendText("Anything else?"); err != nil {
+		t.Fatalf("agent text after the queue drained: %v", err)
+	}
 	session.Close()
 	collectEvents(t, session)
 	if err := session.Err(); err != nil {
 		t.Fatalf("session failed: %v", err)
 	}
-	counts := map[string]int{}
-	for _, call := range adapter.last.Calls() {
-		counts[call.Kind]++
+	calls := callKinds(adapter.last.Calls())
+	if countCalls(adapter.last.Calls(), "text.append") != 2+share || countCalls(adapter.last.Calls(), "text.commit") != 2 || countCalls(adapter.last.Calls(), "audio") != audioFrames {
+		t.Fatalf("provider calls = %v", calls)
 	}
-	if counts["text.append"] != 1+share || counts["text.commit"] != 1 || counts["audio"] != limits.MaxInputMessages-share-1 {
-		t.Fatalf("provider calls = %v", counts)
+	if tail := calls[len(calls)-3:]; !reflect.DeepEqual(tail, []string{"text.commit", "text.append:Anything else?", "session.close"}) {
+		t.Fatalf("calls end with %v", tail)
 	}
+}
+
+func countCalls(calls []mock.Call, kind string) int {
+	count := 0
+	for _, call := range calls {
+		if call.Kind == kind {
+			count++
+		}
+	}
+	return count
 }

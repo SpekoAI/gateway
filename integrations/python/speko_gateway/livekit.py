@@ -180,6 +180,8 @@ _AGENT_TEXT_STOP = object()
 # Markup longer than this is not held back waiting for its close; it goes
 # out as text.
 _MARKUP_HOLD = 64
+# A link URL longer than this is not skipped further: what follows is text.
+_LINK_URL_LIMIT = 2048
 
 
 def _stt_capabilities(**declared: Any) -> stt.STTCapabilities:
@@ -1090,21 +1092,35 @@ class _AgentTextOutput(voice_io.TextOutput):
 class _SpokenText:
     """Remove what a TTS reads but does not say from streamed agent text.
 
-    That is tags such as ``<break time="1s"/>`` and short bracketed cues of
-    words only, such as ``[laughs]`` or ``[sighs softly]``; ``[1234]`` is
-    spoken and stays. A tag split across chunks is held until it closes; one
-    that stays open past _MARKUP_HOLD characters, or at the end of the turn,
-    goes out as text. A ``<`` that cannot open a tag, as in ``3 < 5``, is text.
+    That is tags such as ``<break time="1s"/>``, short bracketed cues of
+    words only, such as ``[laughs]`` or ``[sighs softly]``, and the URL of a
+    Markdown link, whose text is said (LiveKit's Markdown filter reads
+    ``[Maple Cafe](https://...)`` as "Maple Cafe"). ``[1234]`` is spoken and
+    stays. Markup split across chunks is held until it closes; one that stays
+    open past _MARKUP_HOLD characters, or at the end of the turn, goes out as
+    text. A ``<`` that cannot open a tag, as in ``3 < 5``, is text.
     """
 
     def __init__(self) -> None:
         self._held = ""
+        # Characters of a link URL still being skipped, or None outside one.
+        self._url: int | None = None
 
     def push(self, text: str) -> str:
         buffer, self._held = self._held + text, ""
         out: list[str] = []
         index = 0
         while index < len(buffer):
+            if self._url is not None:
+                close = buffer.find(")", index)
+                if close < 0:
+                    self._url += len(buffer) - index
+                    if self._url > _LINK_URL_LIMIT:
+                        self._url = None
+                    break
+                self._url = None
+                index = close + 1
+                continue
             start = _markup_start(buffer, index)
             if start < 0:
                 out.append(buffer[index:])
@@ -1113,9 +1129,16 @@ class _SpokenText:
             # The search window is bounded, so text full of openers costs
             # linear time, not a scan to the end of the chunk per opener.
             end = buffer.find(">" if buffer[start] == "<" else "]", start + 1, start + _MARKUP_HOLD + 1)
-            if end < 0 and len(buffer) - start <= _MARKUP_HOLD:
+            # A "]" ending the chunk may yet open a link: wait for what follows.
+            undecided = end < 0 or (end == len(buffer) - 1 and buffer[start] == "[")
+            if undecided and len(buffer) - start <= _MARKUP_HOLD + 1:
                 self._held = buffer[start:]
                 break
+            if end >= 0 and buffer[start] == "[" and buffer[end + 1] == "(":
+                out.append(buffer[start + 1 : end])
+                self._url = 0
+                index = end + 2
+                continue
             if end < 0 or (buffer[start] == "[" and not _is_cue(buffer[start + 1 : end])):
                 out.append(buffer[start])
                 index = start + 1
@@ -1124,7 +1147,9 @@ class _SpokenText:
         return "".join(out)
 
     def flush(self) -> str:
-        held, self._held = self._held, ""
+        held, self._held, self._url = self._held, "", None
+        if held.startswith("[") and held.endswith("]") and _is_cue(held[1:-1]):
+            return ""
         return held
 
 
