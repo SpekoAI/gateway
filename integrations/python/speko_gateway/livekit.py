@@ -25,6 +25,7 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     NotGivenOr,
+    get_job_context,
     llm,
     stt,
     tts,
@@ -34,11 +35,6 @@ from livekit.agents import (
 from livekit.agents.llm.tool_context import get_raw_function_info
 from livekit.agents.utils import is_given
 from livekit.agents.voice import io as voice_io
-
-try:
-    from livekit.agents.tts._provider_format import TranscriptMarkupStripper
-except ImportError:  # livekit-agents before 1.6 has no transcript markup stripper
-    TranscriptMarkupStripper = None  # type: ignore[assignment,misc]
 
 from ._livekit_bridge import (
     LiveKitSpeechEvent,
@@ -181,6 +177,9 @@ _AGENT_TEXT_BACKLOG = 256
 _AGENT_TEXT_DRAIN_SECONDS = 1.0
 _AGENT_TURN_END = object()
 _AGENT_TEXT_STOP = object()
+# Markup longer than this is not held back waiting for its close; it goes
+# out as text.
+_MARKUP_HOLD = 64
 
 
 def _stt_capabilities(**declared: Any) -> stt.STTCapabilities:
@@ -256,6 +255,7 @@ class STT(stt.STT):
         )
         self._agent_text = bool(agent_text)
         self._agent_text_output: _AgentTextOutput | None = None
+        self._agent_text_scope: object | None = None
         super().__init__(
             capabilities=_stt_capabilities(
                 streaming=True,
@@ -308,25 +308,35 @@ class STT(stt.STT):
         and stops at an interruption, so the provider hears what the caller
         heard. It forwards everything to ``next_in_chain`` unchanged.
 
-        Every open stream of this STT receives the text, so use one STT per
-        AgentSession. Needs ``STT(agent_text=True)``.
+        Call it in the job entrypoint: the text then reaches only streams
+        that this job opens. Within a job every open stream of this STT
+        receives it, so use one STT per AgentSession. Needs
+        ``STT(agent_text=True)``.
         """
         if not self._agent_text:
             raise ValueError("agent_text_output() needs STT(agent_text=True)")
         if self._agent_text_output is not None:
             raise ValueError("agent_text_output() was already called; use one STT per AgentSession")
+        self._agent_text_scope = _job_scope()
         self._agent_text_output = _AgentTextOutput(self, next_in_chain)
         return self._agent_text_output
 
+    def _agent_text_streams(self) -> list[SpeechStream]:
+        scope = self._agent_text_scope
+        return [
+            stream
+            for stream in list(self._streams)
+            if isinstance(stream, SpeechStream)
+            and (scope is None or stream._agent_text_scope is scope)
+        ]
+
     def _push_agent_text(self, text: str) -> None:
-        for stream in list(self._streams):
-            if isinstance(stream, SpeechStream):
-                stream._push_agent_text(text)
+        for stream in self._agent_text_streams():
+            stream._push_agent_text(text)
 
     def _end_agent_turn(self) -> None:
-        for stream in list(self._streams):
-            if isinstance(stream, SpeechStream):
-                stream._end_agent_turn()
+        for stream in self._agent_text_streams():
+            stream._end_agent_turn()
 
     def bind_agent(self, agent: Agent) -> None:
         """Locate the owned session through its initial Agent at stream start.
@@ -786,6 +796,7 @@ class SpeechStream(stt.RecognizeStream):
         # Agent text is accepted only while a Gateway session that asked for
         # it is open; each retry of _run opens its own.
         self._takes_agent_text = agent_text
+        self._agent_text_scope = _job_scope() if agent_text else None
         self._agent_text_queue: asyncio.Queue[object] | None = None
         self._agent_text_task: asyncio.Task[None] | None = None
         self._agent_text_dropped = False
@@ -884,17 +895,34 @@ class SpeechStream(stt.RecognizeStream):
         self, gateway_stream: LiveKitSTTStream, queue: asyncio.Queue[object]
     ) -> None:
         turn_open = False
+        held: object | None = None
         while True:
-            item = await queue.get()
-            if item is _AGENT_TEXT_STOP:
-                return
+            item = held if held is not None else await queue.get()
+            held = None
             try:
+                if item is _AGENT_TEXT_STOP:
+                    # The session is closing: end a turn still open, so the
+                    # provider never holds half of the agent's last turn.
+                    if turn_open:
+                        await gateway_stream.end_agent_turn()
+                    return
                 if item is _AGENT_TURN_END:
                     if turn_open:
                         turn_open = False
                         await gateway_stream.end_agent_turn()
-                elif isinstance(item, str):
-                    await gateway_stream.append_agent_text(item)
+                    continue
+                if isinstance(item, str):
+                    # Words that queued while the socket was busy go out as
+                    # one append, so a burst costs the Gateway few messages.
+                    text = item
+                    while not queue.empty():
+                        following = queue.get_nowait()
+                        if isinstance(following, str) and len(text) + len(following) <= _AGENT_TEXT_PIECE:
+                            text += following
+                        else:
+                            held = following
+                            break
+                    await gateway_stream.append_agent_text(text)
                     turn_open = True
             except Exception:
                 # Agent text is context for the transcription, never the
@@ -1027,19 +1055,19 @@ class SpeechStream(stt.RecognizeStream):
 class _AgentTextOutput(voice_io.TextOutput):
     """Copy the agent's transcript into an STT that takes agent text.
 
-    Each flush ends one agent turn. Markup the TTS reads (SSML-like tags,
-    bracketed expression cues) is stripped where livekit-agents can strip it;
-    the chain below receives the text exactly as it arrived.
+    Each flush ends one agent turn. The copy has markup the TTS reads but
+    does not say removed (see _SpokenText); the chain below receives the text
+    exactly as it arrived.
     """
 
     def __init__(self, owner: STT, next_in_chain: voice_io.TextOutput | None) -> None:
         super().__init__(label="SpekoAgentText", next_in_chain=next_in_chain)
         self._owner = owner
-        self._stripper = _markup_stripper()
+        self._spoken = _SpokenText()
 
     async def capture_text(self, text: str) -> None:
         try:
-            clean = str(self._stripper.push(text)) if self._stripper else str(text)
+            clean = self._spoken.push(str(text))
             if clean:
                 self._owner._push_agent_text(clean)
         except Exception:
@@ -1049,11 +1077,9 @@ class _AgentTextOutput(voice_io.TextOutput):
 
     def flush(self) -> None:
         try:
-            if self._stripper is not None:
-                tail = str(self._stripper.flush())
-                self._stripper = _markup_stripper()
-                if tail:
-                    self._owner._push_agent_text(tail)
+            tail = self._spoken.flush()
+            if tail:
+                self._owner._push_agent_text(tail)
             self._owner._end_agent_turn()
         except Exception:
             _logger.debug("Speko agent text flush failed", exc_info=True)
@@ -1061,8 +1087,62 @@ class _AgentTextOutput(voice_io.TextOutput):
             self.next_in_chain.flush()
 
 
-def _markup_stripper() -> Any:
-    return TranscriptMarkupStripper() if TranscriptMarkupStripper is not None else None
+class _SpokenText:
+    """Remove what a TTS reads but does not say from streamed agent text.
+
+    That is tags such as ``<break time="1s"/>`` and short bracketed cues such
+    as ``[laughs]``. A tag split across chunks is held until it closes; one
+    that stays open past _MARKUP_HOLD characters, or at the end of the turn,
+    goes out as text. A ``<`` that cannot open a tag, as in ``3 < 5``, is text.
+    """
+
+    def __init__(self) -> None:
+        self._held = ""
+
+    def push(self, text: str) -> str:
+        buffer, self._held = self._held + text, ""
+        out: list[str] = []
+        index = 0
+        while index < len(buffer):
+            start = _markup_start(buffer, index)
+            if start < 0:
+                out.append(buffer[index:])
+                break
+            out.append(buffer[index:start])
+            end = buffer.find(">" if buffer[start] == "<" else "]", start + 1)
+            if end < 0 and len(buffer) - start <= _MARKUP_HOLD:
+                self._held = buffer[start:]
+                break
+            if end < 0 or end - start > _MARKUP_HOLD:
+                out.append(buffer[start])
+                index = start + 1
+                continue
+            index = end + 1
+        return "".join(out)
+
+    def flush(self) -> str:
+        held, self._held = self._held, ""
+        return held
+
+
+def _markup_start(buffer: str, index: int) -> int:
+    for position in range(index, len(buffer)):
+        char = buffer[position]
+        if char == "[":
+            return position
+        if char == "<":
+            following = buffer[position + 1 : position + 2]
+            if not following or following.isalpha() or following in "/!?":
+                return position
+    return -1
+
+
+def _job_scope() -> object | None:
+    """The LiveKit job this code runs in, or None outside one."""
+    try:
+        return get_job_context()
+    except RuntimeError:
+        return None
 
 
 # LiveKit does not close the TTS when the AgentSession ends, so this bound is

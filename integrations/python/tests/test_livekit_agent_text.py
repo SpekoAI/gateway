@@ -162,19 +162,12 @@ async def test_agent_words_reach_the_session_in_order_and_each_flush_ends_a_turn
     events = [event async for event in stream]
 
     sent = [call for call in gateway.calls if call.startswith(("text:", "turn.end"))]
-    joined_first_turn = "".join(call[5:] for call in sent[: sent.index("turn.end")])
-    if speko_livekit.TranscriptMarkupStripper is not None:
-        assert "<" not in joined_first_turn
-    # Newer livekit-agents strippers hold a trailing space until more text
-    # arrives, so only the words are compared.
-    assert joined_first_turn.replace('<break time="1s"/>', "").strip() == "Your table is at seven."
-    assert sent.count("turn.end") == 1
-    last = next(index for index, call in enumerate(gateway.calls) if "Anything else?" in call)
-    assert gateway.calls[last].startswith("text:") and last == max(
-        index for index, call in enumerate(gateway.calls) if call.startswith("text:")
-    )
-    # The last words go out before the session closes, never after.
-    assert last < gateway.calls.index("finish")
+    first_turn = sent[: sent.index("turn.end")]
+    assert "".join(call[5:] for call in first_turn) == "Your table is at seven. "
+    # The turn still open when the session closes is ended before the close.
+    assert sent[len(first_turn) + 1 :] == ["text:Anything else?", "turn.end"]
+    last_turn_end = max(index for index, call in enumerate(gateway.calls) if call == "turn.end")
+    assert gateway.calls.index("text:Anything else?") < last_turn_end < gateway.calls.index("finish")
     assert "before the call" not in " ".join(gateway.calls)
     # The chain below sees the text exactly as it arrived.
     assert downstream.text == ["before the call ", "Your table ", '<break time="1s"/>', "is at seven. ", "Anything else?"]
@@ -252,17 +245,80 @@ async def test_recognize_streams_do_not_take_agent_text() -> None:
     await plugin.aclose()
 
 
-async def test_without_a_markup_stripper_text_passes_through(monkeypatch) -> None:
-    monkeypatch.setattr(speko_livekit, "TranscriptMarkupStripper", None)
+def spoken(*chunks: str) -> str:
+    text = speko_livekit._SpokenText()
+    return "".join(text.push(chunk) for chunk in chunks) + text.flush()
+
+
+def test_only_spoken_words_are_sent() -> None:
+    assert spoken("Hello [laughs] there.") == "Hello  there."
+    assert spoken('Your table <break ', 'time="1s"/>is at seven.') == "Your table is at seven."
+    assert spoken("<speak>Hi</speak> <emphasis level='strong'>now</emphasis>") == "Hi now"
+    assert spoken("3 < 5 and 7 > 2") == "3 < 5 and 7 > 2"
+    # A cue that never closes is text, at the end of the turn or past the hold.
+    assert spoken("Press [", "pound") == "Press [pound"
+    long = "[" + "x" * speko_livekit._MARKUP_HOLD + " still open"
+    assert spoken(long) == long
+    assert spoken("Hi ", "there ") == "Hi there "
+
+
+async def test_agent_text_reaches_only_the_job_that_asked_for_it(monkeypatch) -> None:
+    job_a, job_b = object(), object()
+    monkeypatch.setattr(speko_livekit, "_job_scope", lambda: job_a)
     plugin = agent_text_stt()
     output = plugin.agent_text_output()
-    received: list[object] = []
-    monkeypatch.setattr(plugin, "_push_agent_text", received.append)
-    monkeypatch.setattr(plugin, "_end_agent_turn", lambda: received.append("END"))
+    ours = plugin.stream()
+    monkeypatch.setattr(speko_livekit, "_job_scope", lambda: job_b)
+    theirs = plugin.stream()
+    for stream in (ours, theirs):
+        stream._agent_text_queue = asyncio.Queue()  # type: ignore[attr-defined]
 
-    await output.capture_text("Hi <emphasis>there</emphasis>")
+    await output.capture_text("Account ending 1234. ")
     output.flush()
-    assert received == ["Hi <emphasis>there</emphasis>", "END"]
+    assert ours._agent_text_queue.qsize() == 2  # type: ignore[attr-defined]
+    assert theirs._agent_text_queue.qsize() == 0  # type: ignore[attr-defined]
+    for stream in (ours, theirs):
+        stream._agent_text_queue = None  # type: ignore[attr-defined]
+        await stream.aclose()
+    await plugin.aclose()
+
+
+class SlowTextStream(AgentTextStream):
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+
+    async def append_agent_text(self, text: str) -> None:
+        await super().append_agent_text(text)
+        if len([call for call in self.calls if call.startswith("text:")]) == 1:
+            await self.release.wait()
+
+
+async def test_words_queued_behind_a_busy_socket_go_out_as_one_append() -> None:
+    plugin = agent_text_stt()
+    output = plugin.agent_text_output()
+    gateway = SlowTextStream()
+    stream = plugin.stream()
+    stream._bridge = FakeBridge(gateway)  # type: ignore[assignment]
+
+    stream.push_frame(frame())
+    await wait_for(lambda: "audio" in gateway.calls)
+    await output.capture_text("One ")
+    await wait_for(lambda: "text:One " in gateway.calls)
+    for word in ("two ", "three ", "four "):
+        await output.capture_text(word)
+    output.flush()
+    gateway.release.set()
+    await wait_for(lambda: "turn.end" in gateway.calls)
+    stream.end_input()
+    _ = [event async for event in stream]
+
+    assert [call for call in gateway.calls if call.startswith(("text:", "turn.end"))] == [
+        "text:One ",
+        "text:two three four ",
+        "turn.end",
+    ]
+    await plugin.aclose()
 
 
 class FakePlayout(voice_io.AudioOutput):

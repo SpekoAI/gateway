@@ -73,6 +73,28 @@ func (q *inputQueue) tryPush(message inputMessage) error {
 	return nil
 }
 
+// tryPushOptional queues input the session can do without, such as agent
+// text on STT, only while the queue is under a quarter full. It reports
+// whether the message was queued; a message left out is not an error, so
+// optional input never takes the room the caller's audio needs and never
+// fails the session with ErrBackpressure.
+func (q *inputQueue) tryPushOptional(message inputMessage) (bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if q.closed {
+		return false, ErrSessionClosed
+	}
+	if q.count >= max(1, len(q.items)/4) {
+		return false, nil
+	}
+	index := (q.head + q.count) % len(q.items)
+	q.items[index] = message
+	q.count++
+	q.signalLocked()
+	return true, nil
+}
+
 func (q *inputQueue) pop(ctx context.Context) (inputMessage, bool) {
 	for {
 		q.mu.Lock()

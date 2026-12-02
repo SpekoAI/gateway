@@ -139,10 +139,13 @@ await session.start(
   (the default). Without it, text goes out as the LLM writes it, including
   words that an interruption cut.
 - `agent_text_output(next_in_chain)` forwards everything to the output you
-  pass, unchanged. The copy sent to Soniox has markup tags stripped on
-  `livekit-agents` 1.6 and later.
-- Every open stream of the `STT` receives the text, so use one `STT` per
-  `AgentSession`. A second `agent_text_output()` call raises.
+  pass, unchanged. The copy sent to Soniox leaves out what the TTS reads
+  but does not say: tags such as `<break time="1s"/>` and short bracketed
+  cues such as `[laughs]`.
+- Call `agent_text_output()` in the job entrypoint. The text then reaches
+  only streams that job opens. Within a job every open stream of the `STT`
+  receives it, so use one `STT` per `AgentSession`. A second
+  `agent_text_output()` call raises.
 - The Gateway refuses the session at create with `stt_option_unsupported`
   when the route is not Soniox `stt-rt-v6` or goes through the Speko relay.
   `RelaySpeechClient` refuses `agent_text` in the constructor.

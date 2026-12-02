@@ -582,7 +582,10 @@ func (s *Session) CommitAudio() error {
 // session it queues the voice agent's next spoken words, in order with the
 // caller's audio, when the stream was opened with agent text on
 // (AgentTextProviderStream); every other STT session refuses it here, before
-// anything is queued.
+// anything is queued. Agent text is context, not input the transcript is
+// made of: while the provider is slow to take input (the queue a quarter
+// full) it is dropped rather than queued, so it can neither crowd out the
+// caller's audio nor fail the session with ErrBackpressure.
 func (s *Session) AppendText(text string) error {
 	if s.kind == protocol.SessionKindSTT {
 		if !s.agentText() {
@@ -594,7 +597,8 @@ func (s *Session) AppendText(text string) error {
 		if utf8.RuneCountInString(text) > MaxAgentTextAppendRunes {
 			return fmt.Errorf("runtime: agent text input exceeds %d characters", MaxAgentTextAppendRunes)
 		}
-		return s.input.tryPush(inputMessage{kind: inputTextAppend, text: text})
+		_, err := s.input.tryPushOptional(inputMessage{kind: inputTextAppend, text: text})
+		return err
 	}
 	if s.kind != protocol.SessionKindTTS && s.kind != protocol.SessionKindLLM && s.kind != protocol.SessionKindRealtime {
 		return ErrUnsupportedOperation
@@ -620,7 +624,9 @@ func (s *Session) AppendText(text string) error {
 
 // CommitText marks a TTS or LLM utterance boundary. On an STT session with
 // agent text on, it marks the end of the agent's turn, or the point where the
-// agent was interrupted.
+// agent was interrupted. Unlike agent text it is never dropped: a lost end
+// of turn would join the agent's next turn to this one. It fails only when
+// the queue is full, as the caller's next audio would.
 func (s *Session) CommitText() error {
 	if s.kind == protocol.SessionKindSTT {
 		if !s.agentText() {

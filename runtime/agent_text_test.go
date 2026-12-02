@@ -171,3 +171,66 @@ func TestSTTSessionBoundsOneAgentTextAppend(t *testing.T) {
 		t.Fatalf("provider calls = %v, want the accepted append and the close", callKinds(adapter.last.Calls()))
 	}
 }
+
+// A provider slow to take input must not let agent text fail the call: past
+// a quarter of the input queue, agent text is dropped while the caller's
+// audio keeps the rest of the room, and an end of turn still gets in.
+func TestSTTSessionDropsAgentTextBeforeItCrowdsOutAudio(t *testing.T) {
+	t.Parallel()
+
+	adapter := newAgentTextAdapter(true)
+	base := mock.NewSTTAdapter("mock.stt.v1")
+	stalled := make(chan struct{})
+	release := make(chan struct{})
+	adapter.base = mock.NewAdapter(base.ID(), func(request runtimepkg.AdapterRequest) *mock.Stream {
+		stream := base.Factory(request)
+		// Transcript events are beside the point here; leave the event queue
+		// to the session's terminal events.
+		stream.WriteAudioHook = func(context.Context, []byte) error { return nil }
+		first := true
+		stream.AppendTextHook = func(context.Context, string) error {
+			if first {
+				first = false
+				close(stalled)
+				<-release
+			}
+			return nil
+		}
+		return stream
+	})
+	limits := runtimepkg.DefaultLimits()
+	engine := newEngine(t, adapter, limits, runtimepkg.NopTelemetry{})
+	session := openSession(t, engine, protocol.SessionKindSTT, adapter.ID())
+
+	if err := session.AppendText("first "); err != nil {
+		t.Fatalf("first append: %v", err)
+	}
+	<-stalled
+	share := limits.MaxInputMessages / 4
+	for index := 0; index < limits.MaxInputMessages; index++ {
+		if err := session.AppendText("word "); err != nil {
+			t.Fatalf("append %d under a stalled provider: %v", index, err)
+		}
+	}
+	if err := session.CommitText(); err != nil {
+		t.Fatalf("end of turn under a stalled provider: %v", err)
+	}
+	for index := 0; index < limits.MaxInputMessages-share-1; index++ {
+		if err := session.SubmitAudio(runtimepkg.AudioInput{Data: []byte{1, 2}}); err != nil {
+			t.Fatalf("audio frame %d behind dropped agent text: %v", index, err)
+		}
+	}
+	close(release)
+	session.Close()
+	collectEvents(t, session)
+	if err := session.Err(); err != nil {
+		t.Fatalf("session failed: %v", err)
+	}
+	counts := map[string]int{}
+	for _, call := range adapter.last.Calls() {
+		counts[call.Kind]++
+	}
+	if counts["text.append"] != 1+share || counts["text.commit"] != 1 || counts["audio"] != limits.MaxInputMessages-share-1 {
+		t.Fatalf("provider calls = %v", counts)
+	}
+}
