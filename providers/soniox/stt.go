@@ -523,10 +523,14 @@ func AgentTextModel(model string) bool {
 
 const (
 	sttAgentTextType = "agent_text"
-	// sttAgentTextFrameRunes bounds one agent_text frame. Soniox ends the
-	// stream on an over-long piece and joins pieces exactly as sent, so a
-	// long append is split here rather than risked whole.
-	sttAgentTextFrameRunes = 256
+	// sttAgentTextFrameBytes bounds one agent_text frame by the UTF-8 bytes
+	// of its text, the unit Soniox counts after JSON decoding. A frame over
+	// 1,000 bytes is refused with "Agent text too long: 1001 bytes, the
+	// maximum is 1000" and ends the stream. Soniox joins pieces exactly as
+	// sent and caps neither a turn nor a session (31 turns of 999 bytes and
+	// one turn of 21 such frames were accepted; live stt-rt-v6, 2026-12-03),
+	// so a long append is split here rather than risked whole.
+	sttAgentTextFrameBytes = 1000
 )
 
 // sttAgentTextMessage is Soniox's agent text input frame. text is always
@@ -538,15 +542,20 @@ type sttAgentTextMessage struct {
 }
 
 // sttAgentTextPieces splits text into frames of at most
-// sttAgentTextFrameRunes characters, never inside a UTF-8 sequence.
+// sttAgentTextFrameBytes bytes, never inside a UTF-8 sequence. Invalid UTF-8
+// is replaced first: JSON encoding would turn each bad byte into a 3-byte
+// U+FFFD after the split had counted it as one.
 func sttAgentTextPieces(text string) []string {
+	text = strings.ToValidUTF8(text, "\uFFFD")
 	var pieces []string
 	for text != "" {
-		end, count := 0, 0
-		for end < len(text) && count < sttAgentTextFrameRunes {
+		end := 0
+		for end < len(text) {
 			_, size := utf8.DecodeRuneInString(text[end:])
+			if end+size > sttAgentTextFrameBytes {
+				break
+			}
 			end += size
-			count++
 		}
 		pieces = append(pieces, text[:end])
 		text = text[end:]
