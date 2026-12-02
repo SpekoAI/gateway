@@ -450,6 +450,16 @@ provider operation.
 - BYOK provider-direct realtime requests omit it.
 - A tag over the vendor's 256-character limit is omitted on every surface.
 
+### Soniox agent text
+
+- A realtime STT session that asks for `agent_text` also sends Soniox the
+  text the caller's client passes with `text.append`: what the voice agent
+  says. It travels on the same socket as the caller's audio, as
+  `agent_text` messages, and only on direct provider connections.
+- Billing observations still count audio only. They hold no agent text.
+  With managed credentials a session sends at most 25 characters of agent
+  text per authorized second.
+
 ### Gemini batch option validation
 
 - Language-hinted batch transcription uses smart mode.

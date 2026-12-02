@@ -42,12 +42,15 @@ def stt_options_payload(
     keywords: Sequence[str] | None = None,
     noise_reduction: bool | None = None,
     provider_options: Mapping[str, Mapping[str, Any]] | None = None,
+    agent_text: bool | None = None,
 ) -> dict[str, Any] | None:
     """Build the request's ``stt`` block, or None when nothing was asked."""
 
     options: dict[str, Any] = {}
     if diarization is not None:
         options["diarization"] = diarization
+    if agent_text is not None:
+        options["agent_text"] = agent_text
     if keywords:
         options["keywords"] = [str(keyword) for keyword in keywords]
     if noise_reduction is not None:

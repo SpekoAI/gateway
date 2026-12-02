@@ -144,6 +144,13 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 	if err != nil {
 		return nil, err
 	}
+	// The gateway refuses this ask before planning reaches here; an adapter
+	// driven directly refuses it too rather than opening a socket Soniox
+	// closes on its start frame.
+	agentText := request.Options.STT.WantsAgentText()
+	if agentText && !AgentTextModel(model) {
+		return nil, fmt.Errorf("soniox stt agent text input requires model stt-rt-v6, got %q", model)
+	}
 	credential := request.Plan.Route.Credential
 	if credential == nil || !acceptableCredentialKind(request.Plan.Execution.ProviderRoute, credential.Kind) || strings.TrimSpace(credential.Value) == "" {
 		return nil, errors.New("soniox stt requires a bearer credential")
@@ -197,6 +204,10 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		// translated tokens (translation_status "translation") with the
 		// original ones, and the read loop keeps them apart.
 		Translation: sttTranslationFor(request.Options.STT.TranslationTarget()),
+		// Agent text input: the caller streams the agent's spoken words
+		// (AppendText) and marks the end of its turn (CommitText). Soniox
+		// refuses agent_text messages on a session that did not ask here.
+		EnableAgentTextInput: agentText,
 	}
 	payload, err := sttStartPayload(start, request.Options.STT.Provider("soniox"))
 	if err != nil {
@@ -223,6 +234,7 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		diarize:          start.EnableSpeakerDiariz,
 		identifyLanguage: identifyLanguage,
 		translating:      start.Translation != nil,
+		agentText:        agentText,
 	}
 	// covered_ms is proven only for one channel of fixed-rate PCM and
 	// without Soniox's own translation (see coveredPoint).
@@ -350,6 +362,13 @@ type sttStream struct {
 	// translating is set once at Open: the start frame asked Soniox for its
 	// own translation. Such a session is never cut (cutLongSegment).
 	translating bool
+	// agentText is set once at Open: the start frame switched agent text
+	// input on, so AppendText and CommitText carry the agent's words.
+	agentText bool
+	// agentSegmentOpen is true between the first agent_text piece of an
+	// agent turn and the end_of_segment that closes it. Owned by the
+	// runtime-serialized write side (AppendText, CommitText).
+	agentSegmentOpen bool
 
 	// Read-loop owned; never touched by the write side.
 	segment sttSegment
@@ -456,11 +475,84 @@ func (s *sttStream) CommitAudio(ctx context.Context) error {
 	return nil
 }
 
-func (s *sttStream) AppendText(context.Context, string) error {
-	return runtimepkg.ErrUnsupportedOperation
+// AgentTextEnabled reports whether the start frame switched agent text input
+// on (runtimepkg.AgentTextProviderStream).
+func (s *sttStream) AgentTextEnabled() bool { return s.agentText }
+
+// AppendText sends the voice agent's next spoken words as Soniox agent text.
+// Soniox places each piece at the point in the audio stream where it
+// arrives and joins the pieces exactly as sent, so the caller sends text as
+// it is played and the adapter forwards it verbatim, split into bounded
+// frames at character boundaries.
+func (s *sttStream) AppendText(ctx context.Context, text string) error {
+	if !s.agentText {
+		return runtimepkg.ErrUnsupportedOperation
+	}
+	for _, piece := range sttAgentTextPieces(text) {
+		if err := s.writeJSON(ctx, sttAgentTextMessage{Type: sttAgentTextType, Text: piece}); err != nil {
+			return err
+		}
+		s.agentSegmentOpen = true
+	}
+	return nil
 }
 
-func (s *sttStream) CommitText(context.Context) error { return runtimepkg.ErrUnsupportedOperation }
+// CommitText ends the agent's turn with Soniox's end_of_segment: the turn
+// finished, or the caller interrupted it and the rest was never played. A
+// commit with no agent text since the last one sends nothing.
+func (s *sttStream) CommitText(ctx context.Context) error {
+	if !s.agentText {
+		return runtimepkg.ErrUnsupportedOperation
+	}
+	if !s.agentSegmentOpen {
+		return runtimepkg.ErrNothingToCommit
+	}
+	if err := s.writeJSON(ctx, sttAgentTextMessage{Type: sttAgentTextType, EndOfSegment: true}); err != nil {
+		return err
+	}
+	s.agentSegmentOpen = false
+	return nil
+}
+
+// AgentTextModel reports whether a Soniox real-time model takes agent text
+// input. Soniox documents it for stt-rt-v6; an earlier model ends the stream
+// on the start flag.
+func AgentTextModel(model string) bool {
+	return model == "stt-rt-v6"
+}
+
+const (
+	sttAgentTextType = "agent_text"
+	// sttAgentTextFrameRunes bounds one agent_text frame. Soniox ends the
+	// stream on an over-long piece and joins pieces exactly as sent, so a
+	// long append is split here rather than risked whole.
+	sttAgentTextFrameRunes = 256
+)
+
+// sttAgentTextMessage is Soniox's agent text input frame. text is always
+// written: an end_of_segment frame carries it empty.
+type sttAgentTextMessage struct {
+	Type         string `json:"type"`
+	Text         string `json:"text"`
+	EndOfSegment bool   `json:"end_of_segment,omitempty"`
+}
+
+// sttAgentTextPieces splits text into frames of at most
+// sttAgentTextFrameRunes characters, never inside a UTF-8 sequence.
+func sttAgentTextPieces(text string) []string {
+	var pieces []string
+	for text != "" {
+		end, count := 0, 0
+		for end < len(text) && count < sttAgentTextFrameRunes {
+			_, size := utf8.DecodeRuneInString(text[end:])
+			end += size
+			count++
+		}
+		pieces = append(pieces, text[:end])
+		text = text[end:]
+	}
+	return pieces
+}
 
 // Cancel closes the stream because the transcribe protocol has no cancel
 // command, then aborts rather than waiting for a trailing final result.
@@ -1566,6 +1658,7 @@ type sttStartRequest struct {
 	EnableSpeakerDiariz          bool                  `json:"enable_speaker_diarization,omitempty"`
 	Context                      *sttContext           `json:"context,omitempty"`
 	Translation                  *sttTranslationConfig `json:"translation,omitempty"`
+	EnableAgentTextInput         bool                  `json:"enable_agent_text_input,omitempty"`
 }
 
 // sttStartPayload marshals the start frame with the caller's allow-listed

@@ -235,6 +235,22 @@ type ProviderControlStream interface {
 	SendProviderControl(context.Context, protocol.ProviderControl) error
 }
 
+// AgentTextProviderStream is an optional capability of STT streams: the
+// provider takes what the voice agent is saying as recognition context.
+// When AgentTextEnabled reports true, the session forwards AppendText (the
+// agent's next spoken words) and CommitText (the end of the agent's turn or
+// its interruption) to the stream. Every other STT stream refuses text before
+// anything is queued, so an unsupported append cannot fail the transcription.
+// AgentTextEnabled must be fixed for the stream's lifetime.
+type AgentTextProviderStream interface {
+	AgentTextEnabled() bool
+}
+
+// MaxAgentTextAppendRunes bounds one agent-text append on an STT session. An
+// agent's turn arrives a word or a sentence at a time; the bound keeps a
+// caller from writing an unbounded frame onto the provider socket.
+const MaxAgentTextAppendRunes = 4096
+
 // TerminalErrorProviderStream preserves a terminal failure independently of
 // the bounded event queue. Runtimes check it when Events closes so downstream
 // backpressure cannot turn a dropped terminal event into clean completion.

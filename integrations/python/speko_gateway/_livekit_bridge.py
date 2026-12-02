@@ -270,6 +270,14 @@ class LiveKitSTTStream:
     async def flush(self) -> None:
         await self._session.commit_audio()
 
+    async def append_agent_text(self, text: str) -> None:
+        """Send words the agent is speaking on a session opened with agent_text."""
+        await self._session.append_text(text)
+
+    async def end_agent_turn(self) -> None:
+        """Close the agent's current turn on a session opened with agent_text."""
+        await self._session.commit_text()
+
     async def finish(self) -> None:
         await self._session.finish()
 

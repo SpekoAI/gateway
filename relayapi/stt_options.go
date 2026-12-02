@@ -69,6 +69,9 @@ var reservedSTTOptionKeys = map[string]struct{}{
 	// provider setting it would skip the capability gate and change what
 	// the transcript's text means.
 	"translation": {}, "translation_config": {}, "target_language": {},
+	// Agent text is a local Gateway input (text.append on an STT session);
+	// the vendor flag alone would switch it on with nothing to send it.
+	"agent_text": {}, "enable_agent_text_input": {},
 }
 
 // IsZero reports whether the caller asked for nothing.

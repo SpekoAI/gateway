@@ -523,6 +523,15 @@ type Session struct {
 	audioUncertain     bool
 	usageSealed        bool
 	usageOnce          sync.Once
+
+	// agentTextMu orders agent-text input. agentTurnEndPending is an STT
+	// agent end of turn that found the input queue full; it goes ahead of
+	// the next agent text, ahead of the next caller input when both fit, or
+	// last before the provider closes. agentTextRunes counts the agent text
+	// queued, which managed sessions bound (AgentTextRunesPerAuthorizedSecond).
+	agentTextMu         sync.Mutex
+	agentTurnEndPending atomic.Bool
+	agentTextRunes      int64
 }
 
 // AudioInput transfers ownership of Data to the session after SubmitAudio
@@ -567,7 +576,7 @@ func (s *Session) SubmitAudio(input AudioInput) error {
 	if len(input.Data) == 0 {
 		return fmt.Errorf("runtime: audio input is empty")
 	}
-	return s.input.tryPush(inputMessage{kind: inputAudio, audio: audioInput{data: input.Data, release: input.Release}})
+	return s.pushAfterPendingAgentTurnEnd(inputMessage{kind: inputAudio, audio: audioInput{data: input.Data, release: input.Release}})
 }
 
 // CommitAudio marks an STT boundary after all earlier audio frames.
@@ -575,11 +584,91 @@ func (s *Session) CommitAudio() error {
 	if s.kind != protocol.SessionKindSTT && s.kind != protocol.SessionKindRealtime {
 		return ErrUnsupportedOperation
 	}
-	return s.input.tryPush(inputMessage{kind: inputAudioCommit})
+	return s.pushAfterPendingAgentTurnEnd(inputMessage{kind: inputAudioCommit})
 }
 
-// AppendText queues TTS or LLM input after prior session input.
+// AgentTextRunesPerAuthorizedSecond bounds the agent text a managed STT
+// session sends: Soniox bills agent text as input text tokens, which the
+// session's audio-duration reservation does not cover. An agent speaking
+// without pause says about 15 characters a second; text past the bound is
+// dropped. BYOK sessions are not bounded.
+const AgentTextRunesPerAuthorizedSecond = 25
+
+// pushAfterPendingAgentTurnEnd queues caller input, preceded by an agent end
+// of turn that found the input queue full, so the provider hears the turn
+// end before the caller's later audio. The two are queued together or the
+// turn end keeps waiting: it never takes the slot the caller's input needs,
+// which would fail the session with ErrBackpressure.
+func (s *Session) pushAfterPendingAgentTurnEnd(message inputMessage) error {
+	if s.agentTurnEndPending.Load() {
+		s.agentTextMu.Lock()
+		if s.agentTurnEndPending.Load() {
+			err := s.input.tryPushPair(inputMessage{kind: inputTextCommit}, message)
+			if !errors.Is(err, ErrBackpressure) {
+				if err == nil {
+					s.agentTurnEndPending.Store(false)
+				}
+				s.agentTextMu.Unlock()
+				return err
+			}
+		}
+		s.agentTextMu.Unlock()
+	}
+	return s.input.tryPush(message)
+}
+
+// queuePendingAgentTurnEndLocked queues an agent end of turn that found the
+// input queue full, ahead of the agent text that follows it. It reports
+// false while the queue still has no room. A turn end still held when input
+// closes is sent after the last queued input, before the provider closes.
+func (s *Session) queuePendingAgentTurnEndLocked() bool {
+	if !s.agentTurnEndPending.Load() {
+		return true
+	}
+	if s.input.tryPush(inputMessage{kind: inputTextCommit}) != nil {
+		return false
+	}
+	s.agentTurnEndPending.Store(false)
+	return true
+}
+
+// AppendText queues TTS or LLM input after prior session input. On an STT
+// session it queues the voice agent's next spoken words, in order with the
+// caller's audio, when the stream was opened with agent text on
+// (AgentTextProviderStream); every other STT session refuses it here, before
+// anything is queued. Agent text is context, not input the transcript is
+// made of: while the provider is slow to take input (the queue a quarter
+// full) it is dropped rather than queued, so it can neither crowd out the
+// caller's audio nor fail the session with ErrBackpressure.
 func (s *Session) AppendText(text string) error {
+	if s.kind == protocol.SessionKindSTT {
+		if !s.agentText() {
+			return ErrUnsupportedOperation
+		}
+		if text == "" {
+			return fmt.Errorf("runtime: text input is empty")
+		}
+		if utf8.RuneCountInString(text) > MaxAgentTextAppendRunes {
+			return fmt.Errorf("runtime: agent text input exceeds %d characters", MaxAgentTextAppendRunes)
+		}
+		runes := int64(utf8.RuneCountInString(text))
+		s.agentTextMu.Lock()
+		defer s.agentTextMu.Unlock()
+		// The last turn's end comes first. While it still finds no room, this
+		// text is dropped with it waiting, never joined to that turn.
+		if !s.queuePendingAgentTurnEndLocked() {
+			return nil
+		}
+		if s.plan.Execution.CredentialSource == protocol.CredentialsManaged &&
+			s.agentTextRunes+runes > s.plan.Reservation.Usage.AuthorizedUnits*AgentTextRunesPerAuthorizedSecond {
+			return nil
+		}
+		queued, err := s.input.tryPushOptional(inputMessage{kind: inputTextAppend, text: text})
+		if queued {
+			s.agentTextRunes += runes
+		}
+		return err
+	}
 	if s.kind != protocol.SessionKindTTS && s.kind != protocol.SessionKindLLM && s.kind != protocol.SessionKindRealtime {
 		return ErrUnsupportedOperation
 	}
@@ -602,12 +691,42 @@ func (s *Session) AppendText(text string) error {
 	return nil
 }
 
-// CommitText marks a TTS or LLM utterance boundary.
+// CommitText marks a TTS or LLM utterance boundary. On an STT session with
+// agent text on, it marks the end of the agent's turn, or the point where the
+// agent was interrupted. It may use the whole queue, unlike agent text, since
+// a lost end of turn joins the agent's next turn to this one. One that finds
+// the queue full does not fail the session: it is kept and queued ahead of
+// the next agent text.
 func (s *Session) CommitText() error {
+	if s.kind == protocol.SessionKindSTT {
+		if !s.agentText() {
+			return ErrUnsupportedOperation
+		}
+		s.agentTextMu.Lock()
+		defer s.agentTextMu.Unlock()
+		if s.agentTurnEndPending.Load() {
+			// The turn already has its end waiting; this one adds nothing.
+			s.queuePendingAgentTurnEndLocked()
+			return nil
+		}
+		err := s.input.tryPush(inputMessage{kind: inputTextCommit})
+		if errors.Is(err, ErrBackpressure) {
+			s.agentTurnEndPending.Store(true)
+			return nil
+		}
+		return err
+	}
 	if s.kind != protocol.SessionKindTTS && s.kind != protocol.SessionKindLLM && s.kind != protocol.SessionKindRealtime {
 		return ErrUnsupportedOperation
 	}
 	return s.input.tryPush(inputMessage{kind: inputTextCommit})
+}
+
+// agentText reports whether this STT session's stream takes agent text. The
+// stream is fixed at Open, so the answer never changes for a session.
+func (s *Session) agentText() bool {
+	stream, ok := s.stream.(AgentTextProviderStream)
+	return ok && stream.AgentTextEnabled()
 }
 
 // Cancel requests best-effort cancellation after all earlier queued input.
@@ -713,6 +832,14 @@ func (s *Session) runInput() {
 		message, ok := s.input.pop(s.ctx)
 		if !ok {
 			if s.ctx.Err() == nil {
+				// An agent end of turn still held when input closed (the
+				// queue had no room for it) goes last, before the close.
+				if s.agentTurnEndPending.Swap(false) {
+					if err := s.dispatch(inputMessage{kind: inputTextCommit}); err != nil {
+						s.fail(err)
+						return
+					}
+				}
 				s.closeProvider()
 			}
 			return
