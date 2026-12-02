@@ -525,8 +525,9 @@ type Session struct {
 	usageOnce          sync.Once
 
 	// agentTextMu orders agent-text input. agentTurnEndPending is an STT
-	// agent end of turn that found the input queue full; it is queued ahead
-	// of the next input of any kind. agentTextRunes counts the agent text
+	// agent end of turn that found the input queue full; it goes ahead of
+	// the next agent text, ahead of the next caller input when both fit, or
+	// last before the provider closes. agentTextRunes counts the agent text
 	// queued, which managed sessions bound (AgentTextRunesPerAuthorizedSecond).
 	agentTextMu         sync.Mutex
 	agentTurnEndPending atomic.Bool
@@ -575,8 +576,7 @@ func (s *Session) SubmitAudio(input AudioInput) error {
 	if len(input.Data) == 0 {
 		return fmt.Errorf("runtime: audio input is empty")
 	}
-	s.queuePendingAgentTurnEnd()
-	return s.input.tryPush(inputMessage{kind: inputAudio, audio: audioInput{data: input.Data, release: input.Release}})
+	return s.pushAfterPendingAgentTurnEnd(inputMessage{kind: inputAudio, audio: audioInput{data: input.Data, release: input.Release}})
 }
 
 // CommitAudio marks an STT boundary after all earlier audio frames.
@@ -584,8 +584,7 @@ func (s *Session) CommitAudio() error {
 	if s.kind != protocol.SessionKindSTT && s.kind != protocol.SessionKindRealtime {
 		return ErrUnsupportedOperation
 	}
-	s.queuePendingAgentTurnEnd()
-	return s.input.tryPush(inputMessage{kind: inputAudioCommit})
+	return s.pushAfterPendingAgentTurnEnd(inputMessage{kind: inputAudioCommit})
 }
 
 // AgentTextRunesPerAuthorizedSecond bounds the agent text a managed STT
@@ -595,19 +594,33 @@ func (s *Session) CommitAudio() error {
 // dropped. BYOK sessions are not bounded.
 const AgentTextRunesPerAuthorizedSecond = 25
 
-// queuePendingAgentTurnEnd queues an agent end of turn that found the input
-// queue full, ahead of the input about to follow it, so the provider hears
-// the turn end before later caller audio, agent text or close. It reports
-// false while the queue still has no room.
-func (s *Session) queuePendingAgentTurnEnd() bool {
-	if !s.agentTurnEndPending.Load() {
-		return true
+// pushAfterPendingAgentTurnEnd queues caller input, preceded by an agent end
+// of turn that found the input queue full, so the provider hears the turn
+// end before the caller's later audio. The two are queued together or the
+// turn end keeps waiting: it never takes the slot the caller's input needs,
+// which would fail the session with ErrBackpressure.
+func (s *Session) pushAfterPendingAgentTurnEnd(message inputMessage) error {
+	if s.agentTurnEndPending.Load() {
+		s.agentTextMu.Lock()
+		if s.agentTurnEndPending.Load() {
+			err := s.input.tryPushPair(inputMessage{kind: inputTextCommit}, message)
+			if !errors.Is(err, ErrBackpressure) {
+				if err == nil {
+					s.agentTurnEndPending.Store(false)
+				}
+				s.agentTextMu.Unlock()
+				return err
+			}
+		}
+		s.agentTextMu.Unlock()
 	}
-	s.agentTextMu.Lock()
-	defer s.agentTextMu.Unlock()
-	return s.queuePendingAgentTurnEndLocked()
+	return s.input.tryPush(message)
 }
 
+// queuePendingAgentTurnEndLocked queues an agent end of turn that found the
+// input queue full, ahead of the agent text that follows it. It reports
+// false while the queue still has no room. A turn end still held when input
+// closes is sent after the last queued input, before the provider closes.
 func (s *Session) queuePendingAgentTurnEndLocked() bool {
 	if !s.agentTurnEndPending.Load() {
 		return true
@@ -746,7 +759,6 @@ func (s *Session) Close() {
 		s.finish(nil)
 		return
 	}
-	s.queuePendingAgentTurnEnd()
 	s.input.close()
 }
 
@@ -820,6 +832,14 @@ func (s *Session) runInput() {
 		message, ok := s.input.pop(s.ctx)
 		if !ok {
 			if s.ctx.Err() == nil {
+				// An agent end of turn still held when input closed (the
+				// queue had no room for it) goes last, before the close.
+				if s.agentTurnEndPending.Swap(false) {
+					if err := s.dispatch(inputMessage{kind: inputTextCommit}); err != nil {
+						s.fail(err)
+						return
+					}
+				}
 				s.closeProvider()
 			}
 			return

@@ -349,3 +349,67 @@ func countCalls(calls []mock.Call, kind string) int {
 	}
 	return count
 }
+
+// With one slot free and an end of turn held, the caller's audio takes the
+// slot: queuing the turn end there would leave the audio ErrBackpressure,
+// which fails the session. The turn end waits for room for both.
+func TestSTTSessionHeldTurnEndNeverTakesTheCallersSlot(t *testing.T) {
+	t.Parallel()
+
+	adapter := newAgentTextAdapter(true)
+	base := mock.NewSTTAdapter("mock.stt.v1")
+	entered := make(chan struct{}, 256)
+	tokens := make(chan struct{})
+	gate := func() {
+		entered <- struct{}{}
+		<-tokens
+	}
+	adapter.base = mock.NewAdapter(base.ID(), func(request runtimepkg.AdapterRequest) *mock.Stream {
+		stream := base.Factory(request)
+		stream.WriteAudioHook = func(context.Context, []byte) error { gate(); return nil }
+		stream.AppendTextHook = func(context.Context, string) error { gate(); return nil }
+		stream.CommitTextHook = func(context.Context) error { gate(); return nil }
+		return stream
+	})
+	limits := runtimepkg.DefaultLimits()
+	engine := newEngine(t, adapter, limits, runtimepkg.NopTelemetry{})
+	session := openSession(t, engine, protocol.SessionKindSTT, adapter.ID())
+
+	if err := session.AppendText("first "); err != nil {
+		t.Fatalf("first append: %v", err)
+	}
+	<-entered // the provider is now stalled inside the first append
+	if err := session.AppendText("word "); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if err := session.CommitText(); err != nil {
+		t.Fatalf("end of turn: %v", err)
+	}
+	for index := 0; index < limits.MaxInputMessages-2; index++ {
+		if err := session.SubmitAudio(runtimepkg.AudioInput{Data: []byte{1, 2}}); err != nil {
+			t.Fatalf("audio frame %d: %v", index, err)
+		}
+	}
+	if err := session.CommitText(); err != nil {
+		t.Fatalf("end of turn into a full queue: %v", err)
+	}
+	// Let the provider take exactly one queued message: one slot frees.
+	tokens <- struct{}{}
+	<-entered
+	if err := session.SubmitAudio(runtimepkg.AudioInput{Data: []byte{7}}); err != nil {
+		t.Fatalf("audio into the one free slot: %v", err)
+	}
+	close(tokens)
+	session.Close()
+	collectEvents(t, session)
+	if err := session.Err(); err != nil {
+		t.Fatalf("session failed: %v", err)
+	}
+	kinds := callKinds(adapter.last.Calls())
+	if tail := kinds[len(kinds)-3:]; !reflect.DeepEqual(tail, []string{"audio", "text.commit", "session.close"}) {
+		t.Fatalf("calls end with %v", tail)
+	}
+	if got := countCalls(adapter.last.Calls(), "text.commit"); got != 2 {
+		t.Fatalf("ends of turn = %d", got)
+	}
+}

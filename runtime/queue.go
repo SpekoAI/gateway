@@ -73,6 +73,31 @@ func (q *inputQueue) tryPush(message inputMessage) error {
 	return nil
 }
 
+// tryPushPair queues first and then second, or neither: ErrBackpressure
+// when the queue cannot take both.
+func (q *inputQueue) tryPushPair(first, second inputMessage) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if q.closed {
+		return ErrSessionClosed
+	}
+	bytes := len(first.audio.data) + len(second.audio.data)
+	if bytes > q.maxBytes {
+		return ErrFrameTooLarge
+	}
+	if q.count+2 > len(q.items) || q.bytes+bytes > q.maxBytes {
+		return ErrBackpressure
+	}
+	for _, message := range []inputMessage{first, second} {
+		q.items[(q.head+q.count)%len(q.items)] = message
+		q.count++
+	}
+	q.bytes += bytes
+	q.signalLocked()
+	return nil
+}
+
 // tryPushOptional queues input the session can do without, such as agent
 // text on STT, only while the queue is under a quarter full. It reports
 // whether the message was queued; a message left out is not an error, so
