@@ -174,7 +174,8 @@ func TestSTTSessionBoundsOneAgentTextAppend(t *testing.T) {
 
 // A provider slow to take input must not let agent text fail the call: past
 // a quarter of the input queue, agent text is dropped while the caller's
-// audio keeps the rest of the room, and an end of turn still gets in.
+// audio keeps the rest of the room, an end of turn still gets in, and one
+// that finds the queue full is dropped.
 func TestSTTSessionDropsAgentTextBeforeItCrowdsOutAudio(t *testing.T) {
 	t.Parallel()
 
@@ -219,6 +220,14 @@ func TestSTTSessionDropsAgentTextBeforeItCrowdsOutAudio(t *testing.T) {
 		if err := session.SubmitAudio(runtimepkg.AudioInput{Data: []byte{1, 2}}); err != nil {
 			t.Fatalf("audio frame %d behind dropped agent text: %v", index, err)
 		}
+	}
+	// The queue is full: audio is refused as before, but an end of turn is
+	// dropped rather than failing the session.
+	if err := session.SubmitAudio(runtimepkg.AudioInput{Data: []byte{1, 2}}); !errors.Is(err, runtimepkg.ErrBackpressure) {
+		t.Fatalf("audio into a full queue = %v", err)
+	}
+	if err := session.CommitText(); err != nil {
+		t.Fatalf("end of turn into a full queue: %v", err)
 	}
 	close(release)
 	session.Close()

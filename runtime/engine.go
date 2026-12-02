@@ -624,15 +624,18 @@ func (s *Session) AppendText(text string) error {
 
 // CommitText marks a TTS or LLM utterance boundary. On an STT session with
 // agent text on, it marks the end of the agent's turn, or the point where the
-// agent was interrupted. Unlike agent text it is never dropped: a lost end
-// of turn would join the agent's next turn to this one. It fails only when
-// the queue is full, as the caller's next audio would.
+// agent was interrupted. It may use the whole queue, unlike agent text, since
+// a lost end of turn joins the agent's next turn to this one; only a full
+// queue drops it, and even then it does not fail the session.
 func (s *Session) CommitText() error {
 	if s.kind == protocol.SessionKindSTT {
 		if !s.agentText() {
 			return ErrUnsupportedOperation
 		}
-		return s.input.tryPush(inputMessage{kind: inputTextCommit})
+		if err := s.input.tryPush(inputMessage{kind: inputTextCommit}); !errors.Is(err, ErrBackpressure) {
+			return err
+		}
+		return nil
 	}
 	if s.kind != protocol.SessionKindTTS && s.kind != protocol.SessionKindLLM && s.kind != protocol.SessionKindRealtime {
 		return ErrUnsupportedOperation

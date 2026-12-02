@@ -260,6 +260,16 @@ def test_only_spoken_words_are_sent() -> None:
     long = "[" + "x" * speko_livekit._MARKUP_HOLD + " still open"
     assert spoken(long) == long
     assert spoken("Hi ", "there ") == "Hi there "
+    # Brackets holding anything but words are spoken.
+    assert spoken("Your code is [1234].") == "Your code is [1234]."
+    assert spoken("[sighs softly] Okay, [", "Room 4B] is free.") == " Okay, [Room 4B] is free."
+
+
+def test_text_full_of_openers_is_stripped_in_linear_time() -> None:
+    noisy = "[" * 200_000 + "<a" * 50_000
+    started = time.monotonic()
+    assert spoken(noisy) == noisy
+    assert time.monotonic() - started < 1.0
 
 
 async def test_agent_text_reaches_only_the_job_that_asked_for_it(monkeypatch) -> None:

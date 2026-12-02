@@ -1090,8 +1090,9 @@ class _AgentTextOutput(voice_io.TextOutput):
 class _SpokenText:
     """Remove what a TTS reads but does not say from streamed agent text.
 
-    That is tags such as ``<break time="1s"/>`` and short bracketed cues such
-    as ``[laughs]``. A tag split across chunks is held until it closes; one
+    That is tags such as ``<break time="1s"/>`` and short bracketed cues of
+    words only, such as ``[laughs]`` or ``[sighs softly]``; ``[1234]`` is
+    spoken and stays. A tag split across chunks is held until it closes; one
     that stays open past _MARKUP_HOLD characters, or at the end of the turn,
     goes out as text. A ``<`` that cannot open a tag, as in ``3 < 5``, is text.
     """
@@ -1109,11 +1110,13 @@ class _SpokenText:
                 out.append(buffer[index:])
                 break
             out.append(buffer[index:start])
-            end = buffer.find(">" if buffer[start] == "<" else "]", start + 1)
+            # The search window is bounded, so text full of openers costs
+            # linear time, not a scan to the end of the chunk per opener.
+            end = buffer.find(">" if buffer[start] == "<" else "]", start + 1, start + _MARKUP_HOLD + 1)
             if end < 0 and len(buffer) - start <= _MARKUP_HOLD:
                 self._held = buffer[start:]
                 break
-            if end < 0 or end - start > _MARKUP_HOLD:
+            if end < 0 or (buffer[start] == "[" and not _is_cue(buffer[start + 1 : end])):
                 out.append(buffer[start])
                 index = start + 1
                 continue
@@ -1135,6 +1138,11 @@ def _markup_start(buffer: str, index: int) -> int:
             if not following or following.isalpha() or following in "/!?":
                 return position
     return -1
+
+
+def _is_cue(inner: str) -> bool:
+    """A bracketed span the TTS performs instead of saying: words only."""
+    return inner[:1].isalpha() and all(char.isalpha() or char in " -'" for char in inner)
 
 
 def _job_scope() -> object | None:
