@@ -131,7 +131,7 @@ response. The same key with a different body returns 409.
 | `request.max_session_seconds` | Requested hard ceiling. Policy may shorten it, never extend it |
 | `request.client_session_id` | Session ID chosen by the caller. At most 128 characters, no whitespace or slashes |
 | `request.objective`, `request.region_hint`, `request.allow`, `request.deny` | Routing hints for managed plans. These are sent to Speko, so they must not hold user content |
-| `request.stt` | STT options: `diarization`, `language_identification`, `keywords`, `noise_reduction`, `word_timestamps`, `translation.target_language`, `provider_options` |
+| `request.stt` | STT options: `diarization`, `language_identification`, `keywords`, `noise_reduction`, `word_timestamps`, `translation.target_language`, `agent_text`, `provider_options` |
 | `request.tts` | TTS options: `provider_options` |
 | `request.s2s` | Realtime options. See [Realtime sessions](#realtime-sessions-openai-realtime-and-gpt-live) |
 | `media` | Audio format: `encoding`, `sample_rate_hz`, `channels` |
@@ -148,6 +148,8 @@ Rules for options:
 - The other STT options fail closed: a session routed to a provider that
   cannot honor one is refused with `stt_option_unsupported`.
 - `word_timestamps` is a batch option. No streaming session honors it.
+- `agent_text` needs a direct provider connection. See
+  [Agent text: Soniox](#agent-text-soniox).
 
 BYOK planning requires `credential_source=byok`,
 `provider_route=provider_direct` (or `auto`) and `relay_policy=forbidden`. If
@@ -414,6 +416,31 @@ On the Router, the runs map to `segments[].language`. Deltas can contain
 untimed runs and later revise their labels. Final segments still require both
 timings. The final's full text remains available even when a run has no
 ordered span. Use only measured, finalized runs to identify audio intervals.
+
+### Agent text: Soniox
+
+Set `request.stt.agent_text: true` on a Soniox `stt-rt-v6` streaming
+session to also send Soniox what the voice agent says. Soniox uses it as
+context for the caller's reply: short answers, names, numbers and words the
+agent just spoke ([Soniox docs](https://soniox.com/docs/stt/rt/agent-text-input)).
+
+- The session is refused with `stt_option_unsupported` naming `agent_text`
+  when the route is not Soniox `stt-rt-v6`, or when the plan routes through
+  the Speko relay.
+- On the stream, `text.append` sends the agent's words and `text.commit`
+  ends the agent's turn. The Gateway sends them to Soniox in order with the
+  caller's audio. Pieces join exactly as sent, so keep the spaces.
+- Send each word as it is played, and end the turn when playback ends or the
+  caller interrupts. Text the caller never heard misleads the transcription.
+  Send text only, without SSML or other markup.
+- One `text.append` carries 1 to 4,096 characters.
+- A `text.commit` with no agent text since the last one sends nothing.
+- `text.append` or `text.commit` on an STT session that did not ask for
+  agent text fails the stream, as any unsupported command does.
+- Agent text adds no events. Transcripts still describe only the caller's
+  audio.
+- Soniox bills agent text as input text tokens. `usage.observed` reports
+  audio only.
 
 ## Realtime sessions: OpenAI Realtime and GPT-Live
 

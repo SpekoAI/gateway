@@ -33,6 +33,12 @@ from livekit.agents import (
 )
 from livekit.agents.llm.tool_context import get_raw_function_info
 from livekit.agents.utils import is_given
+from livekit.agents.voice import io as voice_io
+
+try:
+    from livekit.agents.tts._provider_format import TranscriptMarkupStripper
+except ImportError:  # livekit-agents before 1.6 has no transcript markup stripper
+    TranscriptMarkupStripper = None  # type: ignore[assignment,misc]
 
 from ._livekit_bridge import (
     LiveKitSpeechEvent,
@@ -165,6 +171,17 @@ _NEWER_STT_CAPABILITIES = frozenset({"keyterms", "chat_context", "manual_flush"}
 # about 50 ms server-side; the session stays open after it.
 _FLUSH_ON_TURN_END_PROVIDERS = frozenset({"soniox", "omi"})
 
+# Agent text rides the STT socket in pieces well under the Gateway's
+# 4096-character bound on one text.append.
+_AGENT_TEXT_PIECE = 2048
+# Pieces waiting on a slow socket before newer text is dropped. An end of
+# turn is never dropped: losing one would join the next agent turn to this.
+_AGENT_TEXT_BACKLOG = 256
+# How long a finishing stream waits for queued agent text to go out.
+_AGENT_TEXT_DRAIN_SECONDS = 1.0
+_AGENT_TURN_END = object()
+_AGENT_TEXT_STOP = object()
+
 
 def _stt_capabilities(**declared: Any) -> stt.STTCapabilities:
     """Build STTCapabilities, omitting newer fields the installed release lacks.
@@ -204,7 +221,14 @@ class STT(stt.STT):
         turn_vad: vad.VAD | None = None,
         auto_reconnect: bool | None = None,
         on_continuation: Callable[[CanonicalEvent], None] | None = None,
+        agent_text: bool | None = None,
     ) -> None:
+        # agent_text also sends the provider what the agent says, so it can
+        # read the caller's reply in context (Soniox stt-rt-v6 on a direct
+        # provider connection; the Gateway refuses other routes at create).
+        # Wire it with agent_text_output().
+        if agent_text and isinstance(client, RelaySpeechClient):
+            raise ValueError("agent_text needs a colocated Speko Gateway, not the native relay")
         # auto_reconnect continues a dropped relay STT stream in a new session
         # (speko_gateway._relay_continuation). Not passed (None): only a
         # stream with exact seams (covered_ms) continues; True: every stream.
@@ -228,7 +252,10 @@ class STT(stt.STT):
             keywords=keywords,
             noise_reduction=noise_reduction,
             provider_options=provider_options,
+            agent_text=agent_text,
         )
+        self._agent_text = bool(agent_text)
+        self._agent_text_output: _AgentTextOutput | None = None
         super().__init__(
             capabilities=_stt_capabilities(
                 streaming=True,
@@ -270,6 +297,36 @@ class STT(stt.STT):
     def prewarm(self) -> None:
         if not isinstance(self._client, RelaySpeechClient):
             bind_local_transcript(self)
+
+    def agent_text_output(
+        self, next_in_chain: voice_io.TextOutput | None = None
+    ) -> voice_io.TextOutput:
+        """A transcription output that sends the agent's words to this STT.
+
+        Pass it as ``room_io.TextOutputOptions(next_in_chain=...)``: RoomIO's
+        transcript synchronizer then releases the words as their audio plays
+        and stops at an interruption, so the provider hears what the caller
+        heard. It forwards everything to ``next_in_chain`` unchanged.
+
+        Every open stream of this STT receives the text, so use one STT per
+        AgentSession. Needs ``STT(agent_text=True)``.
+        """
+        if not self._agent_text:
+            raise ValueError("agent_text_output() needs STT(agent_text=True)")
+        if self._agent_text_output is not None:
+            raise ValueError("agent_text_output() was already called; use one STT per AgentSession")
+        self._agent_text_output = _AgentTextOutput(self, next_in_chain)
+        return self._agent_text_output
+
+    def _push_agent_text(self, text: str) -> None:
+        for stream in list(self._streams):
+            if isinstance(stream, SpeechStream):
+                stream._push_agent_text(text)
+
+    def _end_agent_turn(self) -> None:
+        for stream in list(self._streams):
+            if isinstance(stream, SpeechStream):
+                stream._end_agent_turn()
 
     def bind_agent(self, agent: Agent) -> None:
         """Locate the owned session through its initial Agent at stream start.
@@ -661,6 +718,7 @@ class STT(stt.STT):
                 language=resolved_language,
                 conn_options=conn_options,
                 sample_rate=self._sample_rate,
+                agent_text=self._agent_text and not recognize,
             )
         self._streams.add(stream)
         return stream
@@ -710,6 +768,7 @@ class SpeechStream(stt.RecognizeStream):
         language: str,
         conn_options: APIConnectOptions,
         sample_rate: int,
+        agent_text: bool = False,
     ) -> None:
         super().__init__(
             stt=stt_instance,
@@ -724,6 +783,12 @@ class SpeechStream(stt.RecognizeStream):
         self._speaking = False
         self._saw_final_for_turn = False
         self._awaiting_final = False
+        # Agent text is accepted only while a Gateway session that asked for
+        # it is open; each retry of _run opens its own.
+        self._takes_agent_text = agent_text
+        self._agent_text_queue: asyncio.Queue[object] | None = None
+        self._agent_text_task: asyncio.Task[None] | None = None
+        self._agent_text_dropped = False
 
     async def _run(self) -> None:
         first_frame = None
@@ -739,6 +804,8 @@ class SpeechStream(stt.RecognizeStream):
             self._gateway_stream = await self._bridge.start(first_frame)
             _report_stream_leg("stt", self._gateway_stream)
             await self._gateway_stream.push_frame(first_frame)
+            if self._takes_agent_text:
+                self._start_agent_text(self._gateway_stream)
             send_task = asyncio.create_task(
                 self._send_audio(), name="speko.livekit.stt.send"
             )
@@ -767,11 +834,75 @@ class SpeechStream(stt.RecognizeStream):
         except OSError as err:
             raise APIConnectionError("Speko Gateway STT transport failed") from err
         finally:
+            await self._stop_agent_text(drain=False)
             if self._gateway_stream is not None:
                 try:
                     await asyncio.shield(self._gateway_stream.aclose())
                 except (GatewayError, OSError):
                     pass
+
+    def _start_agent_text(self, gateway_stream: LiveKitSTTStream) -> None:
+        queue: asyncio.Queue[object] = asyncio.Queue()
+        self._agent_text_queue = queue
+        self._agent_text_task = asyncio.create_task(
+            self._send_agent_text(gateway_stream, queue),
+            name="speko.livekit.stt.agent_text",
+        )
+
+    async def _stop_agent_text(self, *, drain: bool) -> None:
+        queue, self._agent_text_queue = self._agent_text_queue, None
+        task = self._agent_text_task
+        if task is None:
+            return
+        try:
+            if drain and queue is not None and not task.done():
+                queue.put_nowait(_AGENT_TEXT_STOP)
+                await asyncio.wait({task}, timeout=_AGENT_TEXT_DRAIN_SECONDS)
+        finally:
+            if self._agent_text_task is task:
+                self._agent_text_task = None
+            await utils.aio.cancel_and_wait(task)
+
+    def _push_agent_text(self, text: str) -> None:
+        queue = self._agent_text_queue
+        if queue is None:
+            return
+        for start in range(0, len(text), _AGENT_TEXT_PIECE):
+            if queue.qsize() >= _AGENT_TEXT_BACKLOG:
+                if not self._agent_text_dropped:
+                    self._agent_text_dropped = True
+                    _logger.warning("Speko Gateway STT agent text backlog full; dropping agent text")
+                return
+            queue.put_nowait(text[start : start + _AGENT_TEXT_PIECE])
+
+    def _end_agent_turn(self) -> None:
+        queue = self._agent_text_queue
+        if queue is not None:
+            queue.put_nowait(_AGENT_TURN_END)
+
+    async def _send_agent_text(
+        self, gateway_stream: LiveKitSTTStream, queue: asyncio.Queue[object]
+    ) -> None:
+        turn_open = False
+        while True:
+            item = await queue.get()
+            if item is _AGENT_TEXT_STOP:
+                return
+            try:
+                if item is _AGENT_TURN_END:
+                    if turn_open:
+                        turn_open = False
+                        await gateway_stream.end_agent_turn()
+                elif isinstance(item, str):
+                    await gateway_stream.append_agent_text(item)
+                    turn_open = True
+            except Exception:
+                # Agent text is context for the transcription, never the
+                # transcription itself: losing it must not end the stream.
+                _logger.warning("Speko Gateway STT agent text stopped", exc_info=True)
+                if self._agent_text_queue is queue:
+                    self._agent_text_queue = None
+                return
 
     async def _send_audio(self) -> None:
         assert self._gateway_stream is not None
@@ -786,6 +917,8 @@ class SpeechStream(stt.RecognizeStream):
                 last_was_flush = False
         if not last_was_flush:
             await self._gateway_stream.flush()
+        # Queued agent text goes out before session.close, never after it.
+        await self._stop_agent_text(drain=True)
         await self._gateway_stream.finish()
 
     async def _receive_events(self) -> None:
@@ -889,6 +1022,47 @@ class SpeechStream(stt.RecognizeStream):
                 request_id=self._request_id,
             )
         )
+
+
+class _AgentTextOutput(voice_io.TextOutput):
+    """Copy the agent's transcript into an STT that takes agent text.
+
+    Each flush ends one agent turn. Markup the TTS reads (SSML-like tags,
+    bracketed expression cues) is stripped where livekit-agents can strip it;
+    the chain below receives the text exactly as it arrived.
+    """
+
+    def __init__(self, owner: STT, next_in_chain: voice_io.TextOutput | None) -> None:
+        super().__init__(label="SpekoAgentText", next_in_chain=next_in_chain)
+        self._owner = owner
+        self._stripper = _markup_stripper()
+
+    async def capture_text(self, text: str) -> None:
+        try:
+            clean = str(self._stripper.push(text)) if self._stripper else str(text)
+            if clean:
+                self._owner._push_agent_text(clean)
+        except Exception:
+            _logger.debug("Speko agent text capture failed", exc_info=True)
+        if self.next_in_chain is not None:
+            await self.next_in_chain.capture_text(text)
+
+    def flush(self) -> None:
+        try:
+            if self._stripper is not None:
+                tail = str(self._stripper.flush())
+                self._stripper = _markup_stripper()
+                if tail:
+                    self._owner._push_agent_text(tail)
+            self._owner._end_agent_turn()
+        except Exception:
+            _logger.debug("Speko agent text flush failed", exc_info=True)
+        if self.next_in_chain is not None:
+            self.next_in_chain.flush()
+
+
+def _markup_stripper() -> Any:
+    return TranscriptMarkupStripper() if TranscriptMarkupStripper is not None else None
 
 
 # LiveKit does not close the TTS when the AgentSession ends, so this bound is

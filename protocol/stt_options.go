@@ -53,6 +53,14 @@ type SttOptions struct {
 	// a separate `translation` field of the same event, so a consumer that
 	// predates translation never reads a second language as the transcript.
 	Translation *SttTranslation `json:"translation,omitempty"`
+	// AgentText asks for a streaming session that also takes what the voice
+	// agent is saying: the caller sends the agent's spoken words with
+	// text.append as it plays them and marks the end of the agent's turn (or
+	// its interruption) with text.commit, and the recognizer uses them as
+	// context for the caller's reply. The agent's words never appear in the
+	// transcript. Fails closed like Diarization: only a Soniox stt-rt-v6
+	// streaming route on a direct provider connection takes it.
+	AgentText *bool `json:"agent_text,omitempty"`
 	// ProviderOptions maps a provider name to that vendor's own settings,
 	// e.g. {"deepgram": {"numerals": true}, "elevenlabs":
 	// {"vad_silence_threshold_secs": 0.7}}. Scalars only; each adapter
@@ -100,6 +108,10 @@ var reservedSttOptionKeys = map[string]struct{}{
 	// A translation block smuggled in as a vendor setting would skip the
 	// fail-closed gate AND change what the transcript text means.
 	"translation": {}, "translation_config": {}, "target_language": {},
+	// Agent text rides the canonical AgentText field and the text.append
+	// input: a vendor flag forwarded alone would switch the input on with
+	// nothing able to send it, and would skip the route gate.
+	"agent_text": {}, "enable_agent_text_input": {},
 }
 
 // SttOptionKeyReserved reports whether a provider setting name, folded the
@@ -114,7 +126,12 @@ func SttOptionKeyReserved(key string) bool {
 // that predates this type.
 func (o *SttOptions) IsZero() bool {
 	return o == nil ||
-		(o.Diarization == nil && o.LanguageIdentification == nil && len(o.Keywords) == 0 && o.NoiseReduction == nil && o.WordTimestamps == nil && o.Translation == nil && len(o.ProviderOptions) == 0)
+		(o.Diarization == nil && o.LanguageIdentification == nil && len(o.Keywords) == 0 && o.NoiseReduction == nil && o.WordTimestamps == nil && o.Translation == nil && o.AgentText == nil && len(o.ProviderOptions) == 0)
+}
+
+// WantsAgentText reports whether the caller will send the agent's words.
+func (o *SttOptions) WantsAgentText() bool {
+	return o != nil && o.AgentText != nil && *o.AgentText
 }
 
 // TranslationTarget returns the trimmed target language, or "" when no

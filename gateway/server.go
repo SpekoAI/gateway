@@ -714,6 +714,9 @@ func (s *Server) openSession(ctx context.Context, body CreateSessionRequest, pla
 		if err := validateSttRouteSupport(plan.Route.Provider, plan.Route.Model, body.Request.STT); err != nil {
 			return nil, err
 		}
+		if err := validateSttExecutionSupport(plan.Execution.ProviderRoute, plan.Route.Provider, body.Request.STT); err != nil {
+			return nil, err
+		}
 	}
 	if body.Kind == protocol.SessionKindTTS {
 		if err := ttsoptions.Validate(plan.Route.Provider, plan.Route.Model, body.Request.TTS); err != nil {

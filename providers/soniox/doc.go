@@ -10,6 +10,17 @@
 //	stt: soniox.stt.v1, model stt-rt-v6, wss://stt-rt.soniox.com/transcribe-websocket
 //	tts: soniox.tts.v1, model tts-rt-v2,  wss://tts-rt.soniox.com/tts-websocket
 //
+// # Agent text input
+//
+// On stt-rt-v6 an STT session asked for agent_text sets
+// enable_agent_text_input on the start frame, and the session's text input
+// becomes the voice agent's side of the conversation: each AppendText is sent
+// as {"type":"agent_text","text":...} beside the caller's audio, and
+// CommitText as {"type":"agent_text","text":"","end_of_segment":true} when
+// the agent's turn ends or is interrupted. Soniox uses the agent's words as
+// context for the caller's reply and filters leftover agent echo; they never
+// appear in the transcript (docs.soniox.com/stt/rt/agent-text-input).
+//
 // # Authentication is a single mechanism, not two
 //
 // Every other adapter in this repository chooses a header by

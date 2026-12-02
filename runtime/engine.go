@@ -578,8 +578,24 @@ func (s *Session) CommitAudio() error {
 	return s.input.tryPush(inputMessage{kind: inputAudioCommit})
 }
 
-// AppendText queues TTS or LLM input after prior session input.
+// AppendText queues TTS or LLM input after prior session input. On an STT
+// session it queues the voice agent's next spoken words, in order with the
+// caller's audio, when the stream was opened with agent text on
+// (AgentTextProviderStream); every other STT session refuses it here, before
+// anything is queued.
 func (s *Session) AppendText(text string) error {
+	if s.kind == protocol.SessionKindSTT {
+		if !s.agentText() {
+			return ErrUnsupportedOperation
+		}
+		if text == "" {
+			return fmt.Errorf("runtime: text input is empty")
+		}
+		if utf8.RuneCountInString(text) > MaxAgentTextAppendRunes {
+			return fmt.Errorf("runtime: agent text input exceeds %d characters", MaxAgentTextAppendRunes)
+		}
+		return s.input.tryPush(inputMessage{kind: inputTextAppend, text: text})
+	}
 	if s.kind != protocol.SessionKindTTS && s.kind != protocol.SessionKindLLM && s.kind != protocol.SessionKindRealtime {
 		return ErrUnsupportedOperation
 	}
@@ -602,12 +618,27 @@ func (s *Session) AppendText(text string) error {
 	return nil
 }
 
-// CommitText marks a TTS or LLM utterance boundary.
+// CommitText marks a TTS or LLM utterance boundary. On an STT session with
+// agent text on, it marks the end of the agent's turn, or the point where the
+// agent was interrupted.
 func (s *Session) CommitText() error {
+	if s.kind == protocol.SessionKindSTT {
+		if !s.agentText() {
+			return ErrUnsupportedOperation
+		}
+		return s.input.tryPush(inputMessage{kind: inputTextCommit})
+	}
 	if s.kind != protocol.SessionKindTTS && s.kind != protocol.SessionKindLLM && s.kind != protocol.SessionKindRealtime {
 		return ErrUnsupportedOperation
 	}
 	return s.input.tryPush(inputMessage{kind: inputTextCommit})
+}
+
+// agentText reports whether this STT session's stream takes agent text. The
+// stream is fixed at Open, so the answer never changes for a session.
+func (s *Session) agentText() bool {
+	stream, ok := s.stream.(AgentTextProviderStream)
+	return ok && stream.AgentTextEnabled()
 }
 
 // Cancel requests best-effort cancellation after all earlier queued input.

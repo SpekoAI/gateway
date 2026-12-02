@@ -113,6 +113,41 @@ options `turn_prediction` and `multilang_mode`, which other Scribe models
 refuse. With diarization, a final waits up to 0.8 s after its commit for the
 speaker labels and is delivered without them when they do not arrive.
 
+### Agent text: Soniox
+
+Soniox `stt-rt-v6` can also hear what the agent says, as context for the
+caller's reply: short answers, names and numbers the agent just read out.
+Ask for it on the STT and pass its text output to RoomIO:
+
+```python
+from livekit.agents import AgentSession, room_io
+
+stt = STT(provider="soniox", model="stt-rt-v6", agent_text=True)
+session = AgentSession(stt=stt, llm=..., tts=TTS())
+await session.start(
+    agent,
+    room=ctx.room,
+    room_options=room_io.RoomOptions(
+        text_output=room_io.TextOutputOptions(next_in_chain=stt.agent_text_output()),
+    ),
+)
+```
+
+- RoomIO's transcript synchronizer releases each word as its audio plays and
+  stops at an interruption, so Soniox receives what the caller heard. Each
+  agent turn ends at its last played word. Keep `sync_transcription` on
+  (the default). Without it, text goes out as the LLM writes it, including
+  words that an interruption cut.
+- `agent_text_output(next_in_chain)` forwards everything to the output you
+  pass, unchanged. The copy sent to Soniox has markup tags stripped on
+  `livekit-agents` 1.6 and later.
+- Every open stream of the `STT` receives the text, so use one `STT` per
+  `AgentSession`. A second `agent_text_output()` call raises.
+- The Gateway refuses the session at create with `stt_option_unsupported`
+  when the route is not Soniox `stt-rt-v6` or goes through the Speko relay.
+  `RelaySpeechClient` refuses `agent_text` in the constructor.
+- A failure to send agent text is logged and leaves transcription running.
+
 ### TTS options and standby sessions
 
 `TTS(provider_options=...)` passes a vendor's synthesis settings, for example
