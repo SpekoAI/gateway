@@ -438,14 +438,17 @@ agent just spoke ([Soniox docs](https://soniox.com/docs/stt/rt/agent-text-input)
 - While Soniox is slow to take input, `text.append` past a quarter of the
   session's input queue is dropped, so it never takes room the caller's
   audio needs. `text.commit` can use the whole queue. One that finds it
-  full is kept and sent ahead of the next `text.append`. Neither fails the
-  stream.
+  full is kept and sent ahead of the next input of any kind: audio, agent
+  text or the close. Neither fails the stream.
+- With managed credentials a session sends at most 25 characters of agent
+  text per authorized second of the session, more than an agent says
+  without pause. Text past that is dropped. BYOK sessions are not bounded.
 - `text.append` or `text.commit` on an STT session that did not ask for
   agent text fails the stream, as any unsupported command does.
 - Agent text adds no events. Transcripts still describe only the caller's
   audio.
 - Soniox bills agent text as input text tokens. `usage.observed` reports
-  audio only.
+  audio only. The bound above caps that cost on managed credentials.
 
 ## Realtime sessions: OpenAI Realtime and GPT-Live
 

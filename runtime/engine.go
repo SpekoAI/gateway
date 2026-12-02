@@ -524,11 +524,13 @@ type Session struct {
 	usageSealed        bool
 	usageOnce          sync.Once
 
-	// agentTextMu guards agentTurnEndPending: an STT agent end of turn that
-	// found the input queue full and must reach the provider before any
-	// later agent text does.
+	// agentTextMu orders agent-text input. agentTurnEndPending is an STT
+	// agent end of turn that found the input queue full; it is queued ahead
+	// of the next input of any kind. agentTextRunes counts the agent text
+	// queued, which managed sessions bound (AgentTextRunesPerAuthorizedSecond).
 	agentTextMu         sync.Mutex
-	agentTurnEndPending bool
+	agentTurnEndPending atomic.Bool
+	agentTextRunes      int64
 }
 
 // AudioInput transfers ownership of Data to the session after SubmitAudio
@@ -573,6 +575,7 @@ func (s *Session) SubmitAudio(input AudioInput) error {
 	if len(input.Data) == 0 {
 		return fmt.Errorf("runtime: audio input is empty")
 	}
+	s.queuePendingAgentTurnEnd()
 	return s.input.tryPush(inputMessage{kind: inputAudio, audio: audioInput{data: input.Data, release: input.Release}})
 }
 
@@ -581,7 +584,39 @@ func (s *Session) CommitAudio() error {
 	if s.kind != protocol.SessionKindSTT && s.kind != protocol.SessionKindRealtime {
 		return ErrUnsupportedOperation
 	}
+	s.queuePendingAgentTurnEnd()
 	return s.input.tryPush(inputMessage{kind: inputAudioCommit})
+}
+
+// AgentTextRunesPerAuthorizedSecond bounds the agent text a managed STT
+// session sends: Soniox bills agent text as input text tokens, which the
+// session's audio-duration reservation does not cover. An agent speaking
+// without pause says about 15 characters a second; text past the bound is
+// dropped. BYOK sessions are not bounded.
+const AgentTextRunesPerAuthorizedSecond = 25
+
+// queuePendingAgentTurnEnd queues an agent end of turn that found the input
+// queue full, ahead of the input about to follow it, so the provider hears
+// the turn end before later caller audio, agent text or close. It reports
+// false while the queue still has no room.
+func (s *Session) queuePendingAgentTurnEnd() bool {
+	if !s.agentTurnEndPending.Load() {
+		return true
+	}
+	s.agentTextMu.Lock()
+	defer s.agentTextMu.Unlock()
+	return s.queuePendingAgentTurnEndLocked()
+}
+
+func (s *Session) queuePendingAgentTurnEndLocked() bool {
+	if !s.agentTurnEndPending.Load() {
+		return true
+	}
+	if s.input.tryPush(inputMessage{kind: inputTextCommit}) != nil {
+		return false
+	}
+	s.agentTurnEndPending.Store(false)
+	return true
 }
 
 // AppendText queues TTS or LLM input after prior session input. On an STT
@@ -603,20 +638,22 @@ func (s *Session) AppendText(text string) error {
 		if utf8.RuneCountInString(text) > MaxAgentTextAppendRunes {
 			return fmt.Errorf("runtime: agent text input exceeds %d characters", MaxAgentTextAppendRunes)
 		}
+		runes := int64(utf8.RuneCountInString(text))
 		s.agentTextMu.Lock()
 		defer s.agentTextMu.Unlock()
-		if s.agentTurnEndPending {
-			// The last turn's end comes first. While it still finds no room,
-			// this text is dropped with it waiting, never joined to that turn.
-			if err := s.input.tryPush(inputMessage{kind: inputTextCommit}); err != nil {
-				if errors.Is(err, ErrBackpressure) {
-					return nil
-				}
-				return err
-			}
-			s.agentTurnEndPending = false
+		// The last turn's end comes first. While it still finds no room, this
+		// text is dropped with it waiting, never joined to that turn.
+		if !s.queuePendingAgentTurnEndLocked() {
+			return nil
 		}
-		_, err := s.input.tryPushOptional(inputMessage{kind: inputTextAppend, text: text})
+		if s.plan.Execution.CredentialSource == protocol.CredentialsManaged &&
+			s.agentTextRunes+runes > s.plan.Reservation.Usage.AuthorizedUnits*AgentTextRunesPerAuthorizedSecond {
+			return nil
+		}
+		queued, err := s.input.tryPushOptional(inputMessage{kind: inputTextAppend, text: text})
+		if queued {
+			s.agentTextRunes += runes
+		}
 		return err
 	}
 	if s.kind != protocol.SessionKindTTS && s.kind != protocol.SessionKindLLM && s.kind != protocol.SessionKindRealtime {
@@ -654,13 +691,15 @@ func (s *Session) CommitText() error {
 		}
 		s.agentTextMu.Lock()
 		defer s.agentTextMu.Unlock()
-		err := s.input.tryPush(inputMessage{kind: inputTextCommit})
-		switch {
-		case errors.Is(err, ErrBackpressure):
-			s.agentTurnEndPending = true
+		if s.agentTurnEndPending.Load() {
+			// The turn already has its end waiting; this one adds nothing.
+			s.queuePendingAgentTurnEndLocked()
 			return nil
-		case err == nil:
-			s.agentTurnEndPending = false
+		}
+		err := s.input.tryPush(inputMessage{kind: inputTextCommit})
+		if errors.Is(err, ErrBackpressure) {
+			s.agentTurnEndPending.Store(true)
+			return nil
 		}
 		return err
 	}
@@ -707,6 +746,7 @@ func (s *Session) Close() {
 		s.finish(nil)
 		return
 	}
+	s.queuePendingAgentTurnEnd()
 	s.input.close()
 }
 

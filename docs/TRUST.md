@@ -457,6 +457,8 @@ provider operation.
   says. It travels on the same socket as the caller's audio, as
   `agent_text` messages, and only on direct provider connections.
 - Billing observations still count audio only. They hold no agent text.
+  With managed credentials a session sends at most 25 characters of agent
+  text per authorized second.
 
 ### Gemini batch option validation
 

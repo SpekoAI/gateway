@@ -267,11 +267,15 @@ def test_only_spoken_words_are_sent() -> None:
     assert spoken("Try [Maple Cafe](https://example.com/maple) tonight.") == "Try Maple Cafe tonight."
     assert spoken("Try [Maple Cafe]", "(https://exa", "mple.com) or [Room 4B](/r/4b).") == "Try Maple Cafe or Room 4B."
     assert spoken("Ends with a cue [laughs]") == "Ends with a cue "
+    # A link that never closes is text, as LiveKit leaves it for the TTS.
+    assert spoken("Choose [option 2](press pound ", "to confirm.") == "Choose [option 2](press pound to confirm."
+    unclosed = "[a](" + "x" * speko_livekit._LINK_URL_LIMIT + " spoken"
+    assert spoken(unclosed, " on") == unclosed + " on"
     assert spoken("Code [1234]") == "Code [1234]"
 
 
 def test_text_full_of_openers_is_stripped_in_linear_time() -> None:
-    noisy = "[" * 200_000 + "<a" * 50_000
+    noisy = "[" * 200_000 + "<a" * 50_000 + "[a](" * 50_000
     started = time.monotonic()
     assert spoken(noisy) == noisy
     assert time.monotonic() - started < 1.0

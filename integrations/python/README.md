@@ -151,6 +151,8 @@ await session.start(
   when the route is not Soniox `stt-rt-v6` or goes through the Speko relay.
   `RelaySpeechClient` refuses `agent_text` in the constructor.
 - A failure to send agent text is logged and leaves transcription running.
+- With managed credentials the Gateway sends at most 25 characters of
+  agent text per authorized second of the session and drops the rest.
 
 ### TTS options and standby sessions
 

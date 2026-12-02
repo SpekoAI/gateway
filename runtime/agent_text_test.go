@@ -173,14 +173,13 @@ func TestSTTSessionBoundsOneAgentTextAppend(t *testing.T) {
 	}
 }
 
-// A provider slow to take input must not let agent text fail the call: past
-// a quarter of the input queue, agent text is dropped while the caller's
-// audio keeps the rest of the room, an end of turn still gets in, and one
-// that finds the queue full waits and reaches the provider ahead of the
-// agent's next words.
-func TestSTTSessionDropsAgentTextBeforeItCrowdsOutAudio(t *testing.T) {
-	t.Parallel()
-
+// stalledAgentTextSession opens an agent-text STT session whose provider
+// stalls on its first append, then fills the input queue the way a burst
+// does behind a slow provider: agent text up to its quarter (the rest is
+// dropped, not refused), an end of turn, and audio in all the room left.
+// A last end of turn then finds the queue full and is held.
+func stalledAgentTextSession(t *testing.T) (*runtimepkg.Session, *agentTextAdapter, func(), int) {
+	t.Helper()
 	adapter := newAgentTextAdapter(true)
 	base := mock.NewSTTAdapter("mock.stt.v1")
 	stalled := make(chan struct{})
@@ -218,7 +217,8 @@ func TestSTTSessionDropsAgentTextBeforeItCrowdsOutAudio(t *testing.T) {
 	if err := session.CommitText(); err != nil {
 		t.Fatalf("end of turn under a stalled provider: %v", err)
 	}
-	for index := 0; index < limits.MaxInputMessages-share-1; index++ {
+	audioFrames := limits.MaxInputMessages - share - 1
+	for index := 0; index < audioFrames; index++ {
 		if err := session.SubmitAudio(runtimepkg.AudioInput{Data: []byte{1, 2}}); err != nil {
 			t.Fatalf("audio frame %d behind dropped agent text: %v", index, err)
 		}
@@ -234,29 +234,109 @@ func TestSTTSessionDropsAgentTextBeforeItCrowdsOutAudio(t *testing.T) {
 	if err := session.AppendText("still full "); err != nil {
 		t.Fatalf("agent text behind a waiting end of turn: %v", err)
 	}
-	close(release)
-	audioFrames := limits.MaxInputMessages - share - 1
-	deadline := time.Now().Add(2 * time.Second)
-	for countCalls(adapter.last.Calls(), "audio") < audioFrames {
-		if time.Now().After(deadline) {
-			t.Fatal("provider never drained the queue")
+	drain := func() {
+		close(release)
+		deadline := time.Now().Add(2 * time.Second)
+		for countCalls(adapter.last.Calls(), "audio") < audioFrames {
+			if time.Now().After(deadline) {
+				t.Fatal("provider never drained the queue")
+			}
+			time.Sleep(time.Millisecond)
 		}
-		time.Sleep(time.Millisecond)
 	}
-	if err := session.AppendText("Anything else?"); err != nil {
-		t.Fatalf("agent text after the queue drained: %v", err)
+	return session, adapter, drain, 1 + share
+}
+
+// A provider slow to take input must not let agent text fail the call, and
+// an end of turn that found the queue full reaches the provider ahead of
+// whatever input comes next: agent text, caller audio or the close.
+func TestSTTSessionKeepsAgentTextBehindAStalledProvider(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		next func(*runtimepkg.Session) error
+		tail []string
+	}{
+		{"agent text", func(s *runtimepkg.Session) error { return s.AppendText("Anything else?") }, []string{"text.commit", "text.append:Anything else?", "session.close"}},
+		{"caller audio", func(s *runtimepkg.Session) error { return s.SubmitAudio(runtimepkg.AudioInput{Data: []byte{9}}) }, []string{"text.commit", "audio", "session.close"}},
+		{"close", func(*runtimepkg.Session) error { return nil }, []string{"audio", "text.commit", "session.close"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			session, adapter, drain, appended := stalledAgentTextSession(t)
+			drain()
+			if err := tc.next(session); err != nil {
+				t.Fatalf("input after the queue drained: %v", err)
+			}
+			session.Close()
+			collectEvents(t, session)
+			if err := session.Err(); err != nil {
+				t.Fatalf("session failed: %v", err)
+			}
+			calls := adapter.last.Calls()
+			if got := countCalls(calls, "text.commit"); got != 2 {
+				t.Fatalf("ends of turn = %d in %v", got, callKinds(calls))
+			}
+			if got := countCalls(calls, "text.append"); got < appended || got > appended+1 {
+				t.Fatalf("appends = %d in %v", got, callKinds(calls))
+			}
+			kinds := callKinds(calls)
+			if tail := kinds[len(kinds)-len(tc.tail):]; !reflect.DeepEqual(tail, tc.tail) {
+				t.Fatalf("calls end with %v, want %v", tail, tc.tail)
+			}
+		})
 	}
-	session.Close()
-	collectEvents(t, session)
-	if err := session.Err(); err != nil {
-		t.Fatalf("session failed: %v", err)
-	}
-	calls := callKinds(adapter.last.Calls())
-	if countCalls(adapter.last.Calls(), "text.append") != 2+share || countCalls(adapter.last.Calls(), "text.commit") != 2 || countCalls(adapter.last.Calls(), "audio") != audioFrames {
-		t.Fatalf("provider calls = %v", calls)
-	}
-	if tail := calls[len(calls)-3:]; !reflect.DeepEqual(tail, []string{"text.commit", "text.append:Anything else?", "session.close"}) {
-		t.Fatalf("calls end with %v", tail)
+}
+
+// Soniox bills agent text by the token, which a managed session's audio
+// reservation does not cover: a managed session sends at most
+// AgentTextRunesPerAuthorizedSecond characters per authorized second and
+// drops the rest without failing. A BYOK session is not bounded.
+func TestSTTSessionBoundsManagedAgentText(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		source protocol.CredentialSource
+		want   []string
+	}{
+		{protocol.CredentialsManaged, []string{"text.append:" + strings.Repeat("a", 40), "text.append:" + strings.Repeat("c", 10)}},
+		{protocol.CredentialsBYOK, []string{"text.append:" + strings.Repeat("a", 40), "text.append:" + strings.Repeat("b", 20), "text.append:" + strings.Repeat("c", 10)}},
+	} {
+		t.Run(string(tc.source), func(t *testing.T) {
+			t.Parallel()
+			adapter := newAgentTextAdapter(true)
+			engine := newEngine(t, adapter, runtimepkg.DefaultLimits(), runtimepkg.NopTelemetry{})
+			plan := validPlan(protocol.SessionKindSTT, adapter.ID(), 60)
+			plan.Reservation.Usage.AuthorizedUnits = 2 // 50 characters when managed
+			plan.Execution.CredentialSource = tc.source
+			if tc.source == protocol.CredentialsManaged {
+				plan.Route.Credential = &protocol.DelegatedCredential{Kind: protocol.CredentialBearer, Value: "short-lived", ExpiresAt: fixedNow.Add(time.Minute)}
+			}
+			session, err := engine.Open(context.Background(), runtimepkg.OpenRequest{Kind: protocol.SessionKindSTT, Plan: plan, Media: &protocol.MediaFormat{Encoding: "pcm_s16le", SampleRateHz: 16_000, Channels: 1}})
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			for _, text := range []string{strings.Repeat("a", 40), strings.Repeat("b", 20), strings.Repeat("c", 10)} {
+				if err := session.AppendText(text); err != nil {
+					t.Fatalf("append %q: %v", text[:1], err)
+				}
+			}
+			session.Close()
+			collectEvents(t, session)
+			if err := session.Err(); err != nil {
+				t.Fatalf("session failed: %v", err)
+			}
+			var appends []string
+			for _, kind := range callKinds(adapter.last.Calls()) {
+				if strings.HasPrefix(kind, "text.append") {
+					appends = append(appends, kind)
+				}
+			}
+			if !reflect.DeepEqual(appends, tc.want) {
+				t.Fatalf("appends = %v", appends)
+			}
+		})
 	}
 }
 
