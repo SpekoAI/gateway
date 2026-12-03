@@ -168,8 +168,8 @@ reply's first text does not wait for a session to open.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `standby_sessions` | `1` with `GatewayClient`, `0` with `RelaySpeechClient` | Sessions kept open ahead of the next reply. `0` opens each session at the reply's first text |
-| `max_input_characters` | `10000` | Character limit of one reply, about ten minutes of speech. The Gateway refuses text past it and the reply fails |
+| `standby_sessions` | `1` with `GatewayClient`, `0` with `RelaySpeechClient` | Sessions kept open ahead of the next reply. `0` opens each session at the reply's first text. With `RelaySpeechClient`, `0` keeps one stream for all replies (below); more than `0` opens a stream per reply |
+| `max_input_characters` | `10000` | Characters one session is admitted for, about ten minutes of speech. With a session per reply, the Gateway refuses text past it and the reply fails. With one stream for all replies, the stream closes between utterances before it would pass the limit and the reply goes on a new one, so a reply is not cut at it |
 
 - LiveKit calls `prewarm()` when the agent starts, which opens the standby.
   Each reply opens the next one.
@@ -183,6 +183,44 @@ reply's first text does not wait for a session to open.
 - With managed credentials, Speko reserves credit for each open session's
   `max_input_characters`, so a standby holds a second reservation. Lower
   `max_input_characters` to reserve less.
+
+### One TTS stream per call on the native relay
+
+With `RelaySpeechClient` and no `standby_sessions`, `TTS` opens one admitted
+relay stream at the first reply's text and sends each later reply as more
+utterances on it (`input.commit` per utterance). The relay renews the
+stream's lease itself.
+
+- The stream is reused while the options are unchanged. A change through
+  `update_options` closes it and the next reply opens a new one.
+- A stream that the relay or the provider ended, or that failed while idle,
+  is dropped and the next reply opens a new one. A reply that meets a failure
+  fails; its text is never sent again.
+- A stream idle for 15 seconds closes, before the relay's 30-second
+  inactivity timeout would end it as a failed request. The next reply
+  reopens it, so a reply that comes within 15 seconds of the previous one
+  skips the open and a later one opens a new stream as before.
+- Before a reply would pass `max_input_characters` on one stream, the stream
+  closes between utterances and the reply continues on a new one.
+- When the caller interrupts a reply, the stream closes: the utterance is
+  cancelled (`input.cancel`), then `session.close` ends the stream so its
+  usage is reported. The next reply opens a new stream. The relay does not
+  say when a provider has finished cancelling, so only uninterrupted replies
+  share a stream.
+- A stream holds the organization's TTS slot until it has closed, so the
+  stream that replaces it opens only after that: after an interruption, an
+  idle close, an option change and at the character limit.
+- Whitespace alone is sent only with the text that follows it. A reply's
+  trailing whitespace is not sent.
+- A closing stream waits up to 2 seconds in all for the relay's terminal
+  frame, so a slow close ends before an agent worker's own 5-second
+  teardown bound. A close that times out drops the connection, loses the
+  stream's usage receipt and logs a warning.
+- Replies share the stream one at a time. A reply waits for the previous one
+  to let go.
+- `aclose()` ends the stream with `session.close`. Until then the stream is
+  open and holds the organization's TTS slot and its reservation. The
+  terminal receipt for the call's speech arrives when the stream closes.
 
 ### LiveKit versions
 

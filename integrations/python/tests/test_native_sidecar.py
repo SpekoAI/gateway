@@ -347,7 +347,8 @@ async def test_native_tts_preserves_literal_text(native_binary, text):
             stream.end_input()
             frames = await asyncio.wait_for(collect_stream(stream), 3)
             assert frames and sum(event.is_final for event in frames) == 1
-            assert "".join(appended) == text
+            # Whitespace that no text follows is held back, never sent alone.
+            assert "".join(appended) == text.rstrip()
         finally:
             await stream.aclose()
 
@@ -454,6 +455,8 @@ async def test_native_tts_explicit_flush_finishes_audio_before_end_input(native_
             assert not closed, "final audio must precede end_input and session.close"
             stream.end_input()
             assert await asyncio.wait_for(collect_stream(stream), 3) == []
+            assert not closed, "the reply ends; the call's stream stays open"
+            await model.aclose()
             assert closed
         finally:
             await stream.aclose()
