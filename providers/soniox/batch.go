@@ -229,13 +229,16 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 		}
 	})
 	if err != nil {
-		return nil, err
+		// Soniox accepted the job, so it may have started on the audio, but
+		// it stated no duration. Report the job as an incomplete operation:
+		// that tells a dispatched request whose cost is unknown apart from
+		// one that never ran.
+		return &runtimepkg.BatchTranscription{Billing: batchObservation(model, job.ID, nil), ProviderRequestID: job.ID}, err
 	}
 
 	// Soniox has finished the job, so it has metered the audio: from here on
 	// every return carries the job's billing report, a failed transcript
-	// fetch included. Earlier failures return none, because Soniox reported
-	// no processed duration for them.
+	// fetch included.
 	billing := batchObservation(model, job.ID, finalBody)
 	failed := func(err error) (*runtimepkg.BatchTranscription, error) {
 		return &runtimepkg.BatchTranscription{Billing: billing, ProviderRequestID: job.ID}, err

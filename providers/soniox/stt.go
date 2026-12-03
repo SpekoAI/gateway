@@ -758,13 +758,13 @@ func (s *sttStream) readLoop() {
 					message = "Soniox closed the streaming connection as idle"
 					hint = "Soniox closed the stream with WebSocket code 1001; retry the request, and if it recurs, route to another STT provider."
 				}
-				s.emit(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{
+				s.emitTerminal(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{
 					Code:      "provider_unavailable",
 					Message:   message,
 					Hint:      hint,
 					Retryable: true,
 					Cause:     err,
-				}, Billing: s.unfinishedBilling()})
+				}})
 			}
 			return
 		}
@@ -772,7 +772,7 @@ func (s *sttStream) readLoop() {
 			continue
 		}
 		if err := s.handleMessage(payload); err != nil {
-			s.emit(runtimepkg.ProviderEvent{Err: err, Billing: s.unfinishedBilling()})
+			s.emitTerminal(runtimepkg.ProviderEvent{Err: err})
 			return
 		}
 		if s.finishedSeen.Load() {
@@ -780,6 +780,17 @@ func (s *sttStream) readLoop() {
 			// cannot turn the completed transcript and usage into a failure.
 			return
 		}
+	}
+}
+
+// emitTerminal emits the error that ends the read loop with the stream's
+// billing observation on it. If the event cannot be delivered (an abort
+// cancelled the stream), the observation stays pending so the read loop's
+// final billing event tries again.
+func (s *sttStream) emitTerminal(event runtimepkg.ProviderEvent) {
+	event.Billing = s.unfinishedBilling()
+	if s.emit(event) != nil && event.Billing != nil {
+		s.billingReported = false
 	}
 }
 

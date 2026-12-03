@@ -47,8 +47,8 @@ func sttStreamObservation(model, requestID string, processedMS int64, seen, comp
 }
 
 // batchObservation reports the audio_duration_ms of a completed async job.
-// A job body without the field yields an incomplete operation, never a
-// zero-second one.
+// A job body without the field, or no body at all (a job that never reached
+// completed), yields an incomplete operation, never a zero-second one.
 func batchObservation(model, transcriptionID string, job json.RawMessage) *protocol.BillingReport {
 	observation := metering.Duration(batchOperationID, model, "batch", job, 1, "audio_duration_ms")
 	observation.ProviderRequestID = transcriptionID

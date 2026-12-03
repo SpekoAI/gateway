@@ -303,8 +303,9 @@ func runBatch(t *testing.T, server *httptest.Server, model string) (*runtimepkg.
 // TestBatchReportsTheJobAudioDuration pins the async operation: the completed
 // job's audio_duration_ms under the async model dialed. Once Soniox completed
 // the job it metered the audio, so a transcript fetch that fails afterwards
-// still returns the report beside its error. A job Soniox failed returns
-// none: Soniox reported no processed duration for it.
+// still returns the report beside its error. A job Soniox accepted but did
+// not complete returns an incomplete operation with its id: dispatched, with
+// no stated duration.
 func TestBatchReportsTheJobAudioDuration(t *testing.T) {
 	t.Parallel()
 	completed := `{"id":"tx_1","status":"completed","audio_duration_ms":1823170}`
@@ -320,7 +321,7 @@ func TestBatchReportsTheJobAudioDuration(t *testing.T) {
 		{name: "v6", model: "stt-async-v6", status: completed, transcript: http.StatusOK, wantReport: true, wantComplete: true, wantDuration: 1_823_170},
 		{name: "transcript fetch fails after completion", model: "stt-async-v5", status: completed, transcript: http.StatusInternalServerError, wantErr: true, wantReport: true, wantComplete: true, wantDuration: 1_823_170},
 		{name: "completed without a duration", model: "stt-async-v5", status: `{"id":"tx_1","status":"completed"}`, transcript: http.StatusOK, wantReport: true},
-		{name: "job failed", model: "stt-async-v5", status: `{"id":"tx_1","status":"error","error_type":"invalid_request","error_message":"bad audio"}`, transcript: http.StatusOK, wantErr: true},
+		{name: "job failed", model: "stt-async-v5", status: `{"id":"tx_1","status":"error","error_type":"invalid_request","error_message":"bad audio"}`, transcript: http.StatusOK, wantErr: true, wantReport: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
