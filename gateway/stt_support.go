@@ -8,6 +8,7 @@ import (
 
 	"github.com/SpekoAI/gateway/protocol"
 	"github.com/SpekoAI/gateway/providers/assemblyai"
+	"github.com/SpekoAI/gateway/providers/soniox"
 )
 
 // sttSupport records which caller STT options a provider's streaming adapter
@@ -235,6 +236,9 @@ func validateSttRouteSupport(provider, model string, options *protocol.SttOption
 	if options.IdentifyLanguage() && (name != "soniox" || (model != "stt-rt-v5" && model != "stt-rt-v6")) {
 		return &SttSupportError{Provider: name, Option: "language_identification", Detail: "spoken-language labels require a Soniox stt-rt-v5 or stt-rt-v6 streaming route"}
 	}
+	if options.WantsAgentText() && (name != "soniox" || !soniox.AgentTextModel(model)) {
+		return &SttSupportError{Provider: name, Option: "agent_text", Detail: "agent text input requires a Soniox stt-rt-v6 streaming route"}
+	}
 	if len(options.GetKeywords()) > 0 && !support.keywords {
 		return &SttSupportError{Provider: name, Option: "keywords", Detail: "this provider has no vocabulary-biasing parameter on its streaming transport"}
 	}
@@ -296,6 +300,19 @@ func validateSttRouteSupport(provider, model string, options *protocol.SttOption
 			Option:   "provider_options.assemblyai.voice_focus_threshold",
 			Detail:   "voice_focus_threshold needs voice focus on; set noise_reduction true or providerOptions.assemblyai.voice_focus",
 		}
+	}
+	return nil
+}
+
+// validateSttExecutionSupport fails closed on asks that depend on how the
+// plan reaches the provider, not only on which provider it reaches. Agent
+// text is written onto the provider's own socket beside the audio, and only
+// a direct provider connection is known to carry it there: a relay route
+// would accept the session and then answer whatever the relay does with an
+// input it was never built to forward.
+func validateSttExecutionSupport(route protocol.ProviderRoute, provider string, options *protocol.SttOptions) error {
+	if options.WantsAgentText() && route != protocol.RouteProviderDirect {
+		return &SttSupportError{Provider: strings.ToLower(provider), Option: "agent_text", Detail: "agent text is sent only on a direct provider connection; this plan routes through the Speko relay"}
 	}
 	return nil
 }
@@ -444,6 +461,8 @@ func firstSttAsk(options *protocol.SttOptions) string {
 		return "word_timestamps"
 	case options.TranslationTarget() != "":
 		return "translation"
+	case options.WantsAgentText():
+		return "agent_text"
 	default:
 		return ""
 	}

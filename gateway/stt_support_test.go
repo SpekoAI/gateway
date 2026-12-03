@@ -91,6 +91,16 @@ func TestSttRouteSupportFailsClosedByOptionAndProvider(t *testing.T) {
 			options: &protocol.SttOptions{LanguageIdentification: boolPointer(true)}, refused: true, option: "language_identification"},
 		{name: "false does not require language labels", provider: "deepgram", model: "nova-3",
 			options: &protocol.SttOptions{LanguageIdentification: boolPointer(false)}},
+		{name: "soniox v6 takes agent text", provider: "soniox", model: "stt-rt-v6",
+			options: &protocol.SttOptions{AgentText: boolPointer(true)}},
+		{name: "soniox v5 refuses agent text", provider: "soniox", model: "stt-rt-v5",
+			options: &protocol.SttOptions{AgentText: boolPointer(true)}, refused: true, option: "agent_text"},
+		{name: "deepgram refuses agent text", provider: "deepgram", model: "nova-3",
+			options: &protocol.SttOptions{AgentText: boolPointer(true)}, refused: true, option: "agent_text"},
+		{name: "unlisted provider refuses agent text by name", provider: "cartesia", model: "ink-2",
+			options: &protocol.SttOptions{AgentText: boolPointer(true)}, refused: true, option: "agent_text"},
+		{name: "false does not require agent text", provider: "deepgram", model: "nova-3",
+			options: &protocol.SttOptions{AgentText: boolPointer(false)}},
 		{name: "soniox translates", provider: "soniox", model: "stt-rt-v5",
 			options: &protocol.SttOptions{Translation: &protocol.SttTranslation{TargetLanguage: "es"}}, refused: false},
 		{name: "deepgram has no translation", provider: "deepgram", model: "nova-3",
@@ -406,6 +416,25 @@ func TestElevenLabsSupportRowMatchesTheAdaptersModelTable(t *testing.T) {
 		err := validateSttRouteSupport("elevenlabs", model, &protocol.SttOptions{Diarization: boolPointer(true)})
 		if (err == nil) != diarizes {
 			t.Errorf("%s: gateway diarization refusal = %v, adapter diarizes = %v", model, err, diarizes)
+		}
+	}
+}
+
+// Agent text rides the provider's own socket, so only a direct provider
+// connection takes it; a relay plan is refused with the option named.
+func TestAgentTextNeedsADirectProviderConnection(t *testing.T) {
+	t.Parallel()
+	ask := &protocol.SttOptions{AgentText: boolPointer(true)}
+	if err := validateSttExecutionSupport(protocol.RouteProviderDirect, "soniox", ask); err != nil {
+		t.Fatalf("direct route refused: %v", err)
+	}
+	var supportError *SttSupportError
+	if err := validateSttExecutionSupport(protocol.RouteSpekoRelay, "Soniox", ask); !errors.As(err, &supportError) || supportError.Option != "agent_text" || supportError.Provider != "soniox" {
+		t.Fatalf("relay route = %v", err)
+	}
+	for _, options := range []*protocol.SttOptions{nil, {}, {AgentText: boolPointer(false)}} {
+		if err := validateSttExecutionSupport(protocol.RouteSpekoRelay, "soniox", options); err != nil {
+			t.Fatalf("relay route without the ask refused: %v", err)
 		}
 	}
 }

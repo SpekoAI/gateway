@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"unicode/utf8"
 )
@@ -61,13 +62,19 @@ const (
 	// conversational surface this socket does not have, so it gets its own
 	// public route: GET /v1/realtime/translations/qwen?model=<id>.
 	SpeechProtocolAlibabaLiveTranslateV1 SpeechProtocol = "alibaba.livetranslate.v1"
+	// SpeechProtocolInworldRealtimeV1 is Inworld Realtime: the OpenAI
+	// Realtime event protocol plus response.speak, with usage reported per
+	// component on each response.done and metered into the s2s_* component
+	// budget groups instead of s2s_duration. Public route: GET
+	// /v1/realtime?model=<id>; the exact model selects this protocol.
+	SpeechProtocolInworldRealtimeV1 SpeechProtocol = "inworld.realtime.v1"
 )
 
 // ValidSpeechProtocol reports whether p names a known speech protocol.
 func ValidSpeechProtocol(p SpeechProtocol) bool {
 	switch p {
 	case SpeechProtocolOpenAIRealtimeV1, SpeechProtocolOpenAILiveV1, SpeechProtocolGoogleLiveV1, SpeechProtocolXAIRealtimeV1,
-		SpeechProtocolOpenAIRealtimeTranslationV1, SpeechProtocolAlibabaLiveTranslateV1:
+		SpeechProtocolOpenAIRealtimeTranslationV1, SpeechProtocolAlibabaLiveTranslateV1, SpeechProtocolInworldRealtimeV1:
 		return true
 	}
 	return false
@@ -77,7 +84,7 @@ func ValidSpeechProtocol(p SpeechProtocol) bool {
 // natively, or "" for protocols the Router does not expose.
 func (p SpeechProtocol) PublicRoute() string {
 	switch p {
-	case SpeechProtocolOpenAIRealtimeV1, SpeechProtocolXAIRealtimeV1:
+	case SpeechProtocolOpenAIRealtimeV1, SpeechProtocolXAIRealtimeV1, SpeechProtocolInworldRealtimeV1:
 		return "/v1/realtime"
 	case SpeechProtocolOpenAILiveV1:
 		return "/v1/live"
@@ -490,6 +497,14 @@ var realtimeProviderControls = map[string]bool{
 	"output_audio_buffer.clear":  true,
 }
 
+// Inworld Realtime client commands: the Realtime set plus Inworld's
+// response.speak.
+var inworldRealtimeProviderControls = func() map[string]bool {
+	table := maps.Clone(realtimeProviderControls)
+	table["response.speak"] = true
+	return table
+}()
+
 // Realtime translation client commands the hop forwards. The session has one
 // command besides audio: session.update, restricted to the translation
 // session shape (ValidateTranslationSessionUpdate). The audio append is the
@@ -559,6 +574,8 @@ func ProviderControlAllowed(protocol SpeechProtocol, controlType string) bool {
 		return translationProviderControls[controlType]
 	case SpeechProtocolAlibabaLiveTranslateV1:
 		return liveTranslateProviderControls[controlType]
+	case SpeechProtocolInworldRealtimeV1:
+		return inworldRealtimeProviderControls[controlType]
 	}
 	return false
 }
@@ -575,6 +592,8 @@ func ProviderControlTypes(protocol SpeechProtocol) []string {
 		table = translationProviderControls
 	case SpeechProtocolAlibabaLiveTranslateV1:
 		table = liveTranslateProviderControls
+	case SpeechProtocolInworldRealtimeV1:
+		table = inworldRealtimeProviderControls
 	}
 	types := make([]string, 0, len(table))
 	for name := range table {

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpekoAI/gateway/protocol"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 	"github.com/coder/websocket"
 )
@@ -419,12 +420,32 @@ func TestBilledCallerAudioExcludesPaddingWhereverItSits(t *testing.T) {
 			fake := newFakeRealtime(t)
 			fake.closingReplies = []string{fmt.Sprintf(`{"type":"audioProgress","audioProcessedMs":%d}`, test.reported)}
 			fake.holdOpenAfterEndStream = !test.hangUp
-			h := openPadded(t, fake, func(a *STTAdapter) { a.closeDrainTimeout = 200 * time.Millisecond })
+			// The drain ends only once the closing progress has landed, so a
+			// slow runner cannot close the socket before the reply is read.
+			drained := make(chan time.Time)
+			h := openPadded(t, fake, func(a *STTAdapter) {
+				a.newTimer = func(time.Duration) (<-chan time.Time, func()) { return drained, func() {} }
+			})
 			test.layout(h)
 			if err := h.stream.Close(h.ctx); err != nil {
 				t.Fatal(err)
 			}
-			final := mergeLikeConnector(t, drainBilling(t, h.stream, false))
+			var observations []protocol.BillingObservation
+			released := false
+			for event := range h.stream.Events() {
+				if event.Err != nil {
+					t.Fatal(event.Err)
+				}
+				if event.Billing == nil {
+					continue
+				}
+				observations = append(observations, *event.Billing)
+				if _, reported := event.Billing.Quantities["duration_seconds"]; reported && !released {
+					close(drained)
+					released = true
+				}
+			}
+			final := mergeLikeConnector(t, observations)
 			if final.Quantities["duration_seconds"] != test.billed || final.Complete != test.complete {
 				t.Fatalf("final = %+v, want %d ms, complete %v", final, test.billed, test.complete)
 			}

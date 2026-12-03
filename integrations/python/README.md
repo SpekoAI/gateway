@@ -113,6 +113,47 @@ options `turn_prediction` and `multilang_mode`, which other Scribe models
 refuse. With diarization, a final waits up to 0.8 s after its commit for the
 speaker labels and is delivered without them when they do not arrive.
 
+### Agent text: Soniox
+
+Soniox `stt-rt-v6` can also hear what the agent says, as context for the
+caller's reply: short answers, names and numbers the agent just read out.
+Ask for it on the STT and pass its text output to RoomIO:
+
+```python
+from livekit.agents import AgentSession, room_io
+
+stt = STT(provider="soniox", model="stt-rt-v6", agent_text=True)
+session = AgentSession(stt=stt, llm=..., tts=TTS())
+await session.start(
+    agent,
+    room=ctx.room,
+    room_options=room_io.RoomOptions(
+        text_output=room_io.TextOutputOptions(next_in_chain=stt.agent_text_output()),
+    ),
+)
+```
+
+- RoomIO's transcript synchronizer releases each word as its audio plays and
+  stops at an interruption, so Soniox receives what the caller heard. Each
+  agent turn ends at its last played word. Keep `sync_transcription` on
+  (the default). Without it, text goes out as the LLM writes it, including
+  words that an interruption cut.
+- `agent_text_output(next_in_chain)` forwards everything to the output you
+  pass, unchanged. The copy sent to Soniox leaves out what the TTS reads
+  but does not say: tags such as `<break time="1s"/>`, short bracketed
+  cues of words only, such as `[laughs]`, and the URL of a Markdown link,
+  whose text stays. `[1234]` is spoken and stays.
+- Call `agent_text_output()` in the job entrypoint. The text then reaches
+  only streams that job opens. Within a job every open stream of the `STT`
+  receives it, so use one `STT` per `AgentSession`. A second
+  `agent_text_output()` call raises.
+- The Gateway refuses the session at create with `stt_option_unsupported`
+  when the route is not Soniox `stt-rt-v6` or goes through the Speko relay.
+  `RelaySpeechClient` refuses `agent_text` in the constructor.
+- A failure to send agent text is logged and leaves transcription running.
+- With managed credentials the Gateway sends at most 25 characters of
+  agent text per authorized second of the session and drops the rest.
+
 ### TTS options and standby sessions
 
 `TTS(provider_options=...)` passes a vendor's synthesis settings, for example
@@ -408,6 +449,55 @@ What to supply:
   that reads the stream itself uses `stream(manual_turns=True)`.
   `recognize()` on a complete buffer needs no binding.
 
+Stream continuation (STT):
+
+- `RelaySpeechClient.open`, the LiveKit `STT` and the Pipecat
+  `SpekoSTTService` take `auto_reconnect`. It covers live STT on
+  `pcm_s16le`, LiveKit `recognize()` included. TTS and other encodings open
+  a plain session.
+- Not passed (the default): a dropped stream continues only when it is exact,
+  that is, a final has carried `covered_ms` before the drop (Deepgram Listen
+  on mono PCM, or Soniox on mono PCM without Soniox's own translation). Otherwise the drop fails the stream with its original
+  error, as with `auto_reconnect=False`. The continuation ask still goes out
+  in `session.configure`, so the relay sends `covered_ms`.
+- `auto_reconnect=True` continues every stream, with the limits below for
+  streams without `covered_ms`.
+- When the socket drops, the client opens a new session that continues the
+  old one. It replays the buffered audio (about 15 s) from the last point the
+  transcript is known to cover and drops the words it already delivered at
+  the seam. Times stay on one timeline.
+- The stream emits `session.reconnecting`, then `session.continued` (or
+  `session.restarted` when the server does not confirm continuation).
+  `session.gap` `{from_ms, to_ms}` marks audio whose transcript cannot be
+  trusted: the seam could not be proven, or the audio fell out of the buffer.
+  `on_continuation` receives these events.
+- Replayed audio is billed again, as audio of the new session.
+- Exact seam points (`covered_ms`) come only from Deepgram Listen on mono
+  PCM and from Soniox on mono PCM without Soniox's own translation. In such a stream only `covered_ms` moves the replay point; a final
+  without it (an empty commit answer included) never does.
+- With `auto_reconnect=True` and other providers the replay starts at the
+  end of the last timed final, or, for finals without times, about 5 s back,
+  with repeated words dropped by matching. `exact` on `session.continued`
+  is false then. Known limits there: when finals carry no times, the replay
+  point is a guess (5 s before the last final arrived), and a final that
+  arrives more than 5 s late can lose speech without a `session.gap`. Empty
+  commit answers and out-of-order finals (OpenAI) can move the replay point
+  or merge turns across a replay.
+- A drop on an idle stream does not open a new session until audio arrives.
+  A stream gives up after 3 attempts or 30 s without a session.
+- `auto_reconnect=False` keeps a plain session: a drop fails the stream.
+- A refused first open raises the relay's own error (status, code,
+  request_id), the same as with `auto_reconnect=False`.
+- The setting changes the `session.configure` bytes, and the relay ties an
+  `idempotency_key` to those bytes. An open that passes its own
+  `idempotency_key` and no `auto_reconnect` argument keeps the old default
+  (a plain session), so a retry of an open sent before the upgrade matches.
+  Pass `auto_reconnect=True` with a key to continue. A retry with the other
+  setting gets `idempotency_conflict`: keep the original key and setting. A
+  new key is a new request: it starts new billable work and does not resume
+  the old one. The LiveKit and Pipecat classes pass no key, so they send the
+  continuation ask and continue exact streams by default.
+
 How LiveKit STT behaves:
 
 - The LiveKit stream stays open across turns. Each VAD turn is its own
@@ -577,7 +667,7 @@ has prepared and registered for one piece of work. Use the first for a
 | `request_body` | The exact request string, at most 262144 UTF-8 bytes. It is sent untouched |
 | `work_nonce`, `input_blinder` | 64 lowercase hex characters each, from the platform |
 | `idempotency_key` | The work's original key |
-| `attempt_id` | Lowercase UUID. Required for `agent-graph/openai-responses/v2` and `agent-graph/anthropic-messages/v2`, refused for other renderings |
+| `attempt_id` | Lowercase UUID. Required for the attempt renderings: `agent-graph/openai-responses/v2`, `agent-graph/anthropic-messages/v2`, `agent-graph-localize-say/openai-responses/v1`, `agent-graph-localize-say/anthropic-messages/v1`, `agent-graph-collect-ahead/openai-responses/v1` and `agent-graph-collect-ahead/anthropic-messages/v1`. Refused for other renderings |
 
 - Each call makes one `POST /v1/llm/responses` with
   `Speko-Client-Session-ID`. Invalid input is refused before any HTTP
@@ -593,7 +683,9 @@ has prepared and registered for one piece of work. Use the first for a
 
 - `RelaySpeechClient`, `RelayTTSClient` and the registered-request methods
   never retry, follow redirects or fall back to another provider or
-  transport. The same holds for `RelayLLMClient` on the native socket. A
+  transport. The one exception is STT stream continuation (`auto_reconnect`;
+  by default only for streams with `covered_ms`), which opens a new session
+  for the same provider and model after a drop. The same holds for `RelayLLMClient` on the native socket. A
   retry hint, a timeout or a transport error does not prove that the
   provider was not called.
 - With `RelaySpeechClient`, the LiveKit classes turn off LiveKit's automatic

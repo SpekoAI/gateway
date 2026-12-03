@@ -883,6 +883,233 @@ async def test_native_worker_framework_vad_and_local_turn_detector_drain_partial
             await client.aclose()
 
 
+@pytest.mark.parametrize("frame_samples", [161, 337])
+async def test_native_worker_turn_commits_while_live_frames_keep_arriving(frame_samples):
+    """A live call never goes idle: frames keep arriving after the speaker stops, so the count of audio the
+    local detector has not analysed yet is almost never exactly zero. The turn must commit with a partial
+    inference window pending; waiting for zero stalled live turns for seconds (eu1, 2026-11-27)."""
+    source = owned_probability_vad("inference", min_silence_duration=0.032)
+    framework_vad = DrainingVAD(owned_probability_vad("inference", min_silence_duration=0.25), flush_mode="reset")
+    predictions, turns, opened = [], asyncio.Queue(), []
+    detector = owned_local_turn_detector(predictions)
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        opened.append(1)
+        await ready(ws)
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.TEXT and json.loads(message.data)["type"] == "session.close":
+                await ws.send_json({"type": "transcript.final", "text": "live turn"})
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    class OwnedAgent(Agent):
+        async def on_user_turn_completed(self, turn_ctx, new_message):
+            turns.put_nowait(new_message.text_content)
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=source)
+        session = AgentSession(
+            stt=model, llm=None, tts=None, vad=framework_vad,
+            turn_handling={"turn_detection": detector, "endpointing": {"min_delay": 0.05, "max_delay": 0.5}, "interruption": {"mode": "vad", "enabled": True}},
+        )
+        audio = OwnedAudioInput()
+        session.input.audio = audio
+        agent = OwnedAgent(instructions="Live frame cadence")
+        model.bind_session(session)
+        stop = asyncio.Event()
+        pace = frame_samples / 16000
+
+        async def feed(payload):
+            for offset in range(0, len(payload), frame_samples * 2):
+                chunk = payload[offset : offset + frame_samples * 2]
+                await audio.frames.put(rtc.AudioFrame(data=chunk, sample_rate=16000, num_channels=1, samples_per_channel=len(chunk) // 2))
+                await asyncio.sleep(pace)
+
+        async def silence():
+            while not stop.is_set():
+                await feed(b"\0\0" * frame_samples)
+
+        feeder = None
+        try:
+            await session.start(agent=agent, record=False)
+            # Quiet, then a short voiced burst, then quiet: nothing here may insert silence into the burst.
+            await feed(b"\0\0" * frame_samples * 40)
+            await feed(b"\x4c\x04" * frame_samples * 9)
+            feeder = asyncio.create_task(silence())
+            committed = await asyncio.wait_for(turns.get(), 2)
+            assert committed == "live turn"
+            assert len(opened) == 1, "the burst is one speech request"
+            assert not model._native_failed
+        finally:
+            stop.set()
+            if feeder is not None:
+                await feeder
+            await audio.frames.put(None)
+            await session.aclose()
+            await model.aclose()
+            await client.aclose()
+
+
+async def test_native_worker_resumed_speech_while_endpointing_waits_is_still_detected():
+    """Speech that resumes while the framework is still in its endpointing delay must open its own request,
+    whatever the commit gate does with the audio pending at the time."""
+    source = owned_probability_vad("inference", min_silence_duration=0.032)
+    framework_vad = DrainingVAD(owned_probability_vad("inference", min_silence_duration=0.25), flush_mode="reset")
+    predictions, turns, opened = [], asyncio.Queue(), []
+    detector = owned_local_turn_detector(predictions)
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        opened.append(1)
+        await ready(ws)
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.TEXT and json.loads(message.data)["type"] == "session.close":
+                await ws.send_json({"type": "transcript.final", "text": "live turn"})
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    class OwnedAgent(Agent):
+        async def on_user_turn_completed(self, turn_ctx, new_message):
+            turns.put_nowait(new_message.text_content)
+
+    frame_samples = 161
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=source)
+        session = AgentSession(
+            stt=model, llm=None, tts=None, vad=framework_vad,
+            turn_handling={"turn_detection": detector, "endpointing": {"min_delay": 1.0, "max_delay": 1.5}, "interruption": {"mode": "vad", "enabled": True}},
+        )
+        audio = OwnedAudioInput()
+        session.input.audio = audio
+        agent = OwnedAgent(instructions="Resumed speech")
+        model.bind_session(session)
+        stop = asyncio.Event()
+
+        async def feed(payload):
+            for offset in range(0, len(payload), frame_samples * 2):
+                chunk = payload[offset : offset + frame_samples * 2]
+                await audio.frames.put(rtc.AudioFrame(data=chunk, sample_rate=16000, num_channels=1, samples_per_channel=len(chunk) // 2))
+                await asyncio.sleep(frame_samples / 16000)
+
+        async def silence():
+            while not stop.is_set():
+                await feed(b"\0\0" * frame_samples)
+
+        async def until(check):
+            while not check():
+                await asyncio.sleep(0.01)
+
+        feeder = None
+        try:
+            await session.start(agent=agent, record=False)
+            await feed(b"\0\0" * frame_samples * 40)
+            await feed(b"\x4c\x04" * frame_samples * 9)
+            await feed(b"\0\0" * frame_samples * 22)
+            await asyncio.wait_for(until(lambda: len(opened) == 1), 2)
+            # The first turn has its transcript and the framework waits out its 1 s delay; the speaker resumes.
+            await feed(b"\x4c\x04" * frame_samples * 9)
+            feeder = asyncio.create_task(silence())
+            await asyncio.wait_for(until(lambda: len(opened) == 2), 2)
+            assert await asyncio.wait_for(turns.get(), 5)
+            assert not model._native_failed
+        finally:
+            stop.set()
+            if feeder is not None:
+                await feeder
+            await audio.frames.put(None)
+            await session.aclose()
+            await model.aclose()
+            await client.aclose()
+
+
+async def test_native_worker_each_resumed_burst_in_a_renewed_endpointing_delay_is_detected():
+    """After a rejected commit the framework starts a new endpointing delay when speech continues; each further
+    burst in it opens its own request."""
+    source = owned_probability_vad("inference", min_silence_duration=0.032)
+    framework_vad = DrainingVAD(owned_probability_vad("inference", min_silence_duration=0.25), flush_mode="reset")
+    predictions, turns, opened = [], asyncio.Queue(), []
+    detector = owned_local_turn_detector(predictions)
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        opened.append(1)
+        await ready(ws)
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.TEXT and json.loads(message.data)["type"] == "session.close":
+                await ws.send_json({"type": "transcript.final", "text": "live turn"})
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    class OwnedAgent(Agent):
+        async def on_user_turn_completed(self, turn_ctx, new_message):
+            turns.put_nowait(new_message.text_content)
+
+    frame_samples = 161
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=source)
+        session = AgentSession(
+            stt=model, llm=None, tts=None, vad=framework_vad,
+            turn_handling={"turn_detection": detector, "endpointing": {"min_delay": 1.0, "max_delay": 1.5}, "interruption": {"mode": "vad", "enabled": True}},
+        )
+        audio = OwnedAudioInput()
+        session.input.audio = audio
+        agent = OwnedAgent(instructions="Resumed speech")
+        model.bind_session(session)
+        stop = asyncio.Event()
+
+        async def feed(payload):
+            for offset in range(0, len(payload), frame_samples * 2):
+                chunk = payload[offset : offset + frame_samples * 2]
+                await audio.frames.put(rtc.AudioFrame(data=chunk, sample_rate=16000, num_channels=1, samples_per_channel=len(chunk) // 2))
+                await asyncio.sleep(frame_samples / 16000)
+
+        async def silence():
+            while not stop.is_set():
+                await feed(b"\0\0" * frame_samples)
+
+        async def until(check):
+            while not check():
+                await asyncio.sleep(0.01)
+
+        feeder = None
+        try:
+            await session.start(agent=agent, record=False)
+            await feed(b"\0\0" * frame_samples * 40)
+            await feed(b"\x4c\x04" * frame_samples * 9)
+            await feed(b"\0\0" * frame_samples * 22)
+            await asyncio.wait_for(until(lambda: len(opened) == 1), 2)
+            # The first turn has its transcript and the framework waits out its 1 s delay; the speaker resumes.
+            await feed(b"\x4c\x04" * frame_samples * 9)
+            await feed(b"\0\0" * frame_samples * 22)
+            await asyncio.wait_for(until(lambda: len(opened) == 2), 2)
+            await feed(b"\x4c\x04" * frame_samples * 9)
+            feeder = asyncio.create_task(silence())
+            await asyncio.wait_for(until(lambda: len(opened) == 3), 2)
+            assert await asyncio.wait_for(turns.get(), 5)
+            assert not model._native_failed
+        finally:
+            stop.set()
+            if feeder is not None:
+                await feeder
+            await audio.frames.put(None)
+            await session.aclose()
+            await model.aclose()
+            await client.aclose()
+
+
 async def test_native_end_input_drains_new_real_audio_behind_inflight_padding():
     from livekit.agents import inference
 
@@ -1750,6 +1977,9 @@ async def test_actual_agent_stt_recovery_pump_cannot_readmit_a_failed_native_req
             provider="fixture",
             model="fixture-model",
             credential_source="managed",
+            # A continuing stream redials by design; this is the plain
+            # session's no-retry contract.
+            auto_reconnect=False,
             turn_vad=source,
             diarization=wrapper in ("multi_speaker", "nested"),
         )
@@ -1959,7 +2189,10 @@ async def test_actual_livekit_tts_cannot_replay_native_speech_even_with_retry_en
             api_key="sk_speko_agent_fixture",
             session_id=str(uuid.uuid4()),
             base_url=origin,
-            setup_timeout=0.1,
+            # Only the setup-timeout case may run out of setup time: with a
+            # short budget a slow runner gives up before the other cases
+            # even send their configure.
+            setup_timeout=0.1 if failure == "setup-timeout" else 15,
         )
         model = TTS(
             client,
@@ -1980,8 +2213,14 @@ async def test_actual_livekit_tts_cannot_replay_native_speech_even_with_retry_en
             with pytest.raises(APIConnectionError):
                 async for _ in stream:
                     pass
-            assert len(seen) == 1
-            assert inputs == ([] if failure == "setup-timeout" else ["synthetic"])
+            if failure == "setup-timeout":
+                # The client may give up before its configure lands; what
+                # matters is that it never dials again.
+                assert len(seen) <= 1
+                assert inputs == []
+            else:
+                assert len(seen) == 1
+                assert inputs == ["synthetic"]
             assert options.max_retry == 3
         finally:
             await stream.aclose()
@@ -2016,6 +2255,9 @@ async def test_actual_livekit_stt_cannot_retry_an_ambiguous_native_error(method)
             provider="fixture",
             model="fixture-model",
             credential_source="managed",
+            # A continuing stream redials by design; this is the plain
+            # session's no-retry contract.
+            auto_reconnect=False,
             turn_vad=ControlledVAD(automatic=True),
         )
         stream = None
@@ -2118,6 +2360,62 @@ async def test_native_recognition_chunks_a_completed_audio_buffer_and_keeps_ever
         finally:
             await model.aclose()
             await client.aclose()
+
+
+async def test_native_recognition_continues_after_a_drop():
+    configures = []
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        configures.append(await ws.receive_json())
+        connection = len(configures)
+        await ws.send_json(
+            {
+                "type": "session.ready",
+                "request_id": f"request-{connection}",
+                "route": {
+                    "provider": "fixture",
+                    "model": "fixture-model",
+                    "region": "fixture-region",
+                },
+                "continuation": True,
+            }
+        )
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                if connection == 1:
+                    # Drop after the first audio reached the relay.
+                    await ws.close()
+                    break
+            elif json.loads(message.data)["type"] == "session.close":
+                await ws.send_json({"type": "transcript.final", "text": "recovered"})
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        model = STT(
+            client,
+            provider="fixture",
+            model="fixture-model",
+            credential_source="managed",
+            turn_vad=ControlledVAD(),
+            auto_reconnect=True,
+        )
+        try:
+            result = await asyncio.wait_for(model.recognize(frame()), 5)
+            assert result.alternatives[0].text == "recovered"
+        finally:
+            await model.aclose()
+            await client.aclose()
+    assert len(configures) == 2
+    assert configures[1]["continuation"]["of"] == "request-1"
 
 
 async def test_native_stt_publishes_interims_while_audio_is_still_streaming():
@@ -4626,3 +4924,87 @@ async def test_native_onset_recovery_distinguishes_paused_and_progressing_real_t
 @pytest.mark.parametrize("duration", [0.05, 0.2])
 async def test_draining_quiet_after_reset_cannot_start_the_fresh_interruption_clock(duration):
     await test_draining_framework_vad_preserves_actual_response_interruption("stt_flush_quiet_old", interruption=duration)
+
+
+
+async def test_native_turn_waits_for_a_continuation_beyond_the_connect_timeout():
+    source = ControlledVAD()
+    connections = []
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        index = len(connections)
+        connections.append(await ws.receive_json())
+        if index == 1:
+            # Opening the continued session outlasts conn_options.timeout.
+            await asyncio.sleep(0.8)
+        await ws.send_json(
+            {
+                "type": "session.ready",
+                "request_id": f"owned-livekit-{index}",
+                "route": {"provider": "fixture", "model": "fixture-model", "region": "owned"},
+                "continuation": True,
+                "commit_ids": True,
+            }
+        )
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                if index == 0:
+                    await ws.send_json({"type": "transcript.delta", "text": "streaming"})
+                    await ws.close()
+                    return ws
+                continue
+            control = json.loads(message.data)
+            if control["type"] == "input.commit":
+                await ws.send_json({"type": "transcript.final", "text": "complete", "commit_id": control["commit_id"]})
+            elif control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        model = STT(
+            client,
+            provider="fixture",
+            model="fixture-model",
+            credential_source="managed",
+            turn_vad=source,
+            auto_reconnect=True,
+        )
+        stream = model.stream(
+            manual_turns=True,
+            conn_options=APIConnectOptions(max_retry=0, timeout=0.3),
+        )
+        try:
+            audio = frame()
+            stream.push_frame(audio)
+            await asyncio.wait_for(source.frames.get(), 2)
+            source.processed(audio)
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            assert (
+                await asyncio.wait_for(anext(stream), 2)
+            ).type is stt.SpeechEventType.START_OF_SPEECH
+            interim = await asyncio.wait_for(anext(stream), 2)
+            assert interim.alternatives[0].text == "streaming"
+            # The drop voids the interim text.
+            cleared = await asyncio.wait_for(anext(stream), 2)
+            assert cleared.type is stt.SpeechEventType.INTERIM_TRANSCRIPT
+            assert cleared.alternatives[0].text == ""
+            source.emit(vad.VADEventType.END_OF_SPEECH)
+            final = await asyncio.wait_for(anext(stream), 3)
+            assert final.type is stt.SpeechEventType.FINAL_TRANSCRIPT
+            assert final.alternatives[0].text == "complete"
+            assert (
+                await asyncio.wait_for(anext(stream), 2)
+            ).type is stt.SpeechEventType.END_OF_SPEECH
+            assert connections[1]["continuation"]["of"] == "owned-livekit-0"
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()

@@ -33,7 +33,6 @@ import (
 	"github.com/SpekoAI/gateway/providers/hamsa"
 	"github.com/SpekoAI/gateway/providers/hopper"
 	"github.com/SpekoAI/gateway/providers/inworld"
-	"github.com/SpekoAI/gateway/providers/maya"
 	"github.com/SpekoAI/gateway/providers/meta"
 	"github.com/SpekoAI/gateway/providers/minimax"
 	"github.com/SpekoAI/gateway/providers/modulate"
@@ -131,6 +130,10 @@ func run() error {
 		return err
 	}
 	heartbeatInterval, err := durationEnv("SPEKO_INSTANCE_HEARTBEAT_INTERVAL", defaultHeartbeatTime)
+	if err != nil {
+		return err
+	}
+	drainTimeout, err := durationEnv("SPEKO_DRAIN_TIMEOUT", defaultDrainTimeout)
 	if err != nil {
 		return err
 	}
@@ -287,10 +290,6 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	mayaTTSAdapter, err := maya.New(maya.Config{})
-	if err != nil {
-		return err
-	}
 	speechifyTTSAdapter, err := speechify.New(speechify.Config{})
 	if err != nil {
 		return err
@@ -344,7 +343,7 @@ func run() error {
 		openaiSTTAdapter, openaiTTSAdapter, openaiRealtimeAdapter, openaiLiveAdapter, xaiRealtimeAdapter, googleRealtimeAdapter, alibabaSTTAdapter, alibabaTTSAdapter,
 		gradiumSTTAdapter, gradiumTTSAdapter, rimeAdapter,
 		inworldSTTAdapter, xaiSTTAdapter, hamsaSTTAdapter,
-		palabraSTTAdapter, palabraTTSAdapter, mayaTTSAdapter, speechifyTTSAdapter, speechmaticsSTTAdapter,
+		palabraSTTAdapter, palabraTTSAdapter, speechifyTTSAdapter, speechmaticsSTTAdapter,
 		geminiSTTAdapter, geminiTTSAdapter, metaSTTAdapter, nariSTTAdapter, nariTTSAdapter,
 		paxaTTSAdapter, munsitSTTAdapter, munsitTTSAdapter, hamsaTTSAdapter,
 		hopperSTTAdapter, hopperTTSAdapter, omiSTTAdapter,
@@ -533,7 +532,7 @@ func run() error {
 		}
 		warmPlans.Run(ctx)
 	}
-	return serveGateway(processCtx, server, listener, reporter, heartbeat, heartbeatInterval, warm)
+	return serveGateway(processCtx, server, listener, reporter, heartbeat, heartbeatInterval, warm, drainTimeout)
 }
 
 func instanceHeartbeat(stats gateway.Stats, telemetryDropped uint64, descriptor protocol.RuntimeDescriptor, workload *protocol.Workload, startedAt time.Time) controlplane.InstanceHeartbeat {

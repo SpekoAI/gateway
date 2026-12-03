@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import AsyncIterator
+from collections import Counter
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import Any, Protocol
@@ -64,13 +65,17 @@ class LiveKitSTTBridge:
         provider: str = "auto",
         credential_source: CredentialSource = "auto",
         stt_options: dict[str, Any] | None = None,
+        auto_reconnect: bool | None = None,
+        on_continuation: Callable[[CanonicalEvent], None] | None = None,
     ) -> None:
         self._client = client
+        self._on_continuation = on_continuation
         self._language = language
         self._model = model
         self._provider = provider
         self._credential_source = credential_source
         self._stt_options = stt_options
+        self._auto_reconnect = auto_reconnect
 
     async def start(self, frame: AudioFrameLike) -> LiveKitSTTStream:
         request: dict[str, Any] = {
@@ -80,6 +85,13 @@ class LiveKitSTTBridge:
         }
         if self._stt_options:
             request["stt"] = self._stt_options
+        # Only a RelaySpeechClient takes the flag; other clients keep their
+        # own signature.
+        reconnect = (
+            {"auto_reconnect": self._auto_reconnect}
+            if isinstance(self._client, RelaySpeechClient)
+            else {}
+        )
         session = await self._client.open(
             SessionConfig(
                 kind="stt",
@@ -95,10 +107,13 @@ class LiveKitSTTBridge:
                     "version": _INTEGRATION_VERSION,
                     "transport": "livekit-webrtc",
                 },
-            )
+            ),
+            **reconnect,
         )
         return LiveKitSTTStream(
-            session, local_speakers=not isinstance(self._client, RelaySpeechClient)
+            session,
+            local_speakers=not isinstance(self._client, RelaySpeechClient),
+            on_continuation=self._on_continuation,
         )
 
 
@@ -206,10 +221,35 @@ class LiveKitTTSStream:
                 )
 
 
+def _commit_failed() -> GatewayError:
+    return GatewayError(
+        "Speko Gateway STT commit failed",
+        code="commit_failed",
+        source="relay",
+        retryable=False,
+    )
+
+
 class LiveKitSTTStream:
-    def __init__(self, session: SpeechSession, *, local_speakers: bool = False) -> None:
+    def __init__(
+        self,
+        session: SpeechSession,
+        *,
+        local_speakers: bool = False,
+        on_continuation: Callable[[CanonicalEvent], None] | None = None,
+    ) -> None:
         self._session = session
         self._local_speakers = local_speakers
+        self._on_continuation = on_continuation
+        # Each session.continued or restarted starts a new provider session,
+        # whose speaker labels name other people than the same labels before.
+        self._generation = 0
+        self.continuation_counts: Counter[str] = Counter()
+
+    @property
+    def recovering(self) -> bool:
+        """True while a dropped stream is being continued (auto_reconnect)."""
+        return getattr(self._session, "recovering", False) is True
 
     @property
     def request_id(self) -> str:
@@ -233,6 +273,14 @@ class LiveKitSTTStream:
     async def flush(self) -> None:
         await self._session.commit_audio()
 
+    async def append_agent_text(self, text: str) -> None:
+        """Send words the agent is speaking on a session opened with agent_text."""
+        await self._session.append_text(text)
+
+    async def end_agent_turn(self) -> None:
+        """Close the agent's current turn on a session opened with agent_text."""
+        await self._session.commit_text()
+
     async def finish(self) -> None:
         await self._session.finish()
 
@@ -240,6 +288,7 @@ class LiveKitSTTStream:
         await self._session.aclose()
 
     async def events(self) -> AsyncIterator[LiveKitSpeechEvent]:
+        failed_commit = False
         async for event in self._session.events():
             if event.type == "error":
                 raise _stream_error(event)
@@ -254,8 +303,61 @@ class LiveKitSTTStream:
                     event.data.get("provider_request_id", ""),
                 )
                 continue
+            if event.type in _CONTINUATION_EVENTS:
+                self._continuation_event(event)
+                # The stream sees session.reconnecting (interim text is void)
+                # and session.gap (the turn's transcript may miss words).
+                yield LiveKitSpeechEvent(type=event.type)
+                continue
+            if event.type == "transcript.final" and event.data.get("commit_failed"):
+                # A commit answered without its transcript. Lost audio fails
+                # the turn now rather than finish it with words missing. A
+                # stream that is failing raises its own error next, which
+                # wins; a clean end still fails the turn below.
+                self.continuation_counts["commit_failed"] += 1
+                if event.data["commit_failed"] == "audio_fell_out_of_log":
+                    raise _commit_failed()
+                failed_commit = True
+                continue
             for mapped in _speech_events(event, local_speakers=self._local_speakers):
-                yield mapped
+                yield self._scoped(mapped)
+        if failed_commit:
+            raise _commit_failed()
+
+    def _continuation_event(self, event: CanonicalEvent) -> None:
+        self.continuation_counts[event.type] += 1
+        if event.type in {"session.continued", "session.restarted"}:
+            self._generation += 1
+        log = _logger.warning if event.type == "session.gap" else _logger.info
+        log("Speko Gateway STT %s: %s", event.type, event.data)
+        if self._on_continuation is not None:
+            self._on_continuation(event)
+
+    def _scoped(self, event: LiveKitSpeechEvent) -> LiveKitSpeechEvent:
+        if not self._generation:
+            return event
+
+        def scope(speaker: str | None) -> str | None:
+            return None if speaker is None else f"{speaker}@{self._generation}"
+
+        return replace(
+            event,
+            speaker_id=scope(event.speaker_id),
+            speaker_segments=tuple(
+                replace(part, speaker_id=scope(part.speaker_id))
+                for part in event.speaker_segments
+            ),
+        )
+
+
+_CONTINUATION_EVENTS = frozenset(
+    {
+        "session.reconnecting",
+        "session.continued",
+        "session.restarted",
+        "session.gap",
+    }
+)
 
 
 def _stream_error(event: CanonicalEvent) -> GatewayError:

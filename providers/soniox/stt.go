@@ -144,6 +144,13 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 	if err != nil {
 		return nil, err
 	}
+	// The gateway refuses this ask before planning reaches here; an adapter
+	// driven directly refuses it too rather than opening a socket Soniox
+	// closes on its start frame.
+	agentText := request.Options.STT.WantsAgentText()
+	if agentText && !AgentTextModel(model) {
+		return nil, fmt.Errorf("soniox stt agent text input requires model stt-rt-v6, got %q", model)
+	}
 	credential := request.Plan.Route.Credential
 	if credential == nil || !acceptableCredentialKind(request.Plan.Execution.ProviderRoute, credential.Kind) || strings.TrimSpace(credential.Value) == "" {
 		return nil, errors.New("soniox stt requires a bearer credential")
@@ -197,6 +204,10 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		// translated tokens (translation_status "translation") with the
 		// original ones, and the read loop keeps them apart.
 		Translation: sttTranslationFor(request.Options.STT.TranslationTarget()),
+		// Agent text input: the caller streams the agent's spoken words
+		// (AppendText) and marks the end of its turn (CommitText). Soniox
+		// refuses agent_text messages on a session that did not ask here.
+		EnableAgentTextInput: agentText,
 	}
 	payload, err := sttStartPayload(start, request.Options.STT.Provider("soniox"))
 	if err != nil {
@@ -223,6 +234,12 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		diarize:          start.EnableSpeakerDiariz,
 		identifyLanguage: identifyLanguage,
 		translating:      start.Translation != nil,
+		agentText:        agentText,
+	}
+	// covered_ms is proven only for one channel of fixed-rate PCM and
+	// without Soniox's own translation (see coveredPoint).
+	if request.Media.Channels == 1 && !stream.translating {
+		stream.pcmBytesPerSecond = sttPCMBytesPerSecond(*request.Media)
 	}
 	stream.lastAudio.Store(time.Now().UnixNano())
 	go stream.readLoop()
@@ -345,6 +362,13 @@ type sttStream struct {
 	// translating is set once at Open: the start frame asked Soniox for its
 	// own translation. Such a session is never cut (cutLongSegment).
 	translating bool
+	// agentText is set once at Open: the start frame switched agent text
+	// input on, so AppendText and CommitText carry the agent's words.
+	agentText bool
+	// agentSegmentOpen is true between the first agent_text piece of an
+	// agent turn and the end_of_segment that closes it. Owned by the
+	// runtime-serialized write side (AppendText, CommitText).
+	agentSegmentOpen bool
 
 	// Read-loop owned; never touched by the write side.
 	segment sttSegment
@@ -363,6 +387,25 @@ type sttStream struct {
 	finalizeSent atomic.Bool
 	// lastAudio is the UnixNano time of the last audio frame or keepalive.
 	lastAudio atomic.Int64
+
+	// pcmBytesPerSecond is the byte rate of the mono PCM sent; 0 turns
+	// covered_ms off (multichannel, translating, or no fixed rate).
+	// attemptedBytes counts audio handed to the connection, a write in flight
+	// included, and bounds which final_audio_proc_ms values are believable;
+	// sentBytes counts only audio whose write succeeded and bounds what
+	// covered_ms publishes.
+	pcmBytesPerSecond int64
+	attemptedBytes    atomic.Int64
+	sentBytes         atomic.Int64
+	// Read-loop owned. coveredProven is the latest final_audio_proc_ms proven
+	// to be in finals already emitted (coveredPoint); previousProcMS is the
+	// final_audio_proc_ms of the message before the one being read;
+	// coveredPublished is the last covered_ms put on a final; coveredOff is
+	// set for good once Soniox's clock ran ahead of the audio sent.
+	coveredProven    int64
+	previousProcMS   int64
+	coveredPublished *int64
+	coveredOff       bool
 }
 
 func (s *sttStream) Events() <-chan runtimepkg.ProviderEvent { return s.events }
@@ -374,9 +417,17 @@ func (s *sttStream) WriteAudio(ctx context.Context, audio []byte) error {
 	if len(audio) == 0 {
 		return errors.New("soniox stt audio is empty")
 	}
+	size := int64(len(audio))
+	// Attempted before the write, so a final for audio still in flight is
+	// believable; a failed write takes it back.
+	s.attemptedBytes.Add(size)
 	if err := s.write(ctx, websocket.MessageBinary, audio); err != nil {
+		s.attemptedBytes.Add(-size)
 		return err
 	}
+	// Sent only once the write succeeded: a final read before this line
+	// publishes a lower covered_ms (more replay, never a skip).
+	s.sentBytes.Add(size)
 	s.lastAudio.Store(time.Now().UnixNano())
 	s.finalizeSent.Store(false)
 	return nil
@@ -424,11 +475,93 @@ func (s *sttStream) CommitAudio(ctx context.Context) error {
 	return nil
 }
 
-func (s *sttStream) AppendText(context.Context, string) error {
-	return runtimepkg.ErrUnsupportedOperation
+// AgentTextEnabled reports whether the start frame switched agent text input
+// on (runtimepkg.AgentTextProviderStream).
+func (s *sttStream) AgentTextEnabled() bool { return s.agentText }
+
+// AppendText sends the voice agent's next spoken words as Soniox agent text.
+// Soniox places each piece at the point in the audio stream where it
+// arrives and joins the pieces exactly as sent, so the caller sends text as
+// it is played and the adapter forwards it verbatim, split into bounded
+// frames at character boundaries.
+func (s *sttStream) AppendText(ctx context.Context, text string) error {
+	if !s.agentText {
+		return runtimepkg.ErrUnsupportedOperation
+	}
+	for _, piece := range sttAgentTextPieces(text) {
+		if err := s.writeJSON(ctx, sttAgentTextMessage{Type: sttAgentTextType, Text: piece}); err != nil {
+			return err
+		}
+		s.agentSegmentOpen = true
+	}
+	return nil
 }
 
-func (s *sttStream) CommitText(context.Context) error { return runtimepkg.ErrUnsupportedOperation }
+// CommitText ends the agent's turn with Soniox's end_of_segment: the turn
+// finished, or the caller interrupted it and the rest was never played. A
+// commit with no agent text since the last one sends nothing.
+func (s *sttStream) CommitText(ctx context.Context) error {
+	if !s.agentText {
+		return runtimepkg.ErrUnsupportedOperation
+	}
+	if !s.agentSegmentOpen {
+		return runtimepkg.ErrNothingToCommit
+	}
+	if err := s.writeJSON(ctx, sttAgentTextMessage{Type: sttAgentTextType, EndOfSegment: true}); err != nil {
+		return err
+	}
+	s.agentSegmentOpen = false
+	return nil
+}
+
+// AgentTextModel reports whether a Soniox real-time model takes agent text
+// input. Soniox documents it for stt-rt-v6; an earlier model ends the stream
+// on the start flag.
+func AgentTextModel(model string) bool {
+	return model == "stt-rt-v6"
+}
+
+const (
+	sttAgentTextType = "agent_text"
+	// sttAgentTextFrameBytes bounds one agent_text frame by the UTF-8 bytes
+	// of its text, the unit Soniox counts after JSON decoding. A frame over
+	// 1,000 bytes is refused with "Agent text too long: 1001 bytes, the
+	// maximum is 1000" and ends the stream. Soniox joins pieces exactly as
+	// sent and caps neither a turn nor a session (31 turns of 999 bytes and
+	// one turn of 21 such frames were accepted; live stt-rt-v6, 2026-12-03),
+	// so a long append is split here rather than risked whole.
+	sttAgentTextFrameBytes = 1000
+)
+
+// sttAgentTextMessage is Soniox's agent text input frame. text is always
+// written: an end_of_segment frame carries it empty.
+type sttAgentTextMessage struct {
+	Type         string `json:"type"`
+	Text         string `json:"text"`
+	EndOfSegment bool   `json:"end_of_segment,omitempty"`
+}
+
+// sttAgentTextPieces splits text into frames of at most
+// sttAgentTextFrameBytes bytes, never inside a UTF-8 sequence. Invalid UTF-8
+// is replaced first: JSON encoding would turn each bad byte into a 3-byte
+// U+FFFD after the split had counted it as one.
+func sttAgentTextPieces(text string) []string {
+	text = strings.ToValidUTF8(text, "\uFFFD")
+	var pieces []string
+	for text != "" {
+		end := 0
+		for end < len(text) {
+			_, size := utf8.DecodeRuneInString(text[end:])
+			if end+size > sttAgentTextFrameBytes {
+				break
+			}
+			end += size
+		}
+		pieces = append(pieces, text[:end])
+		text = text[end:]
+	}
+	return pieces
+}
 
 // Cancel closes the stream because the transcribe protocol has no cancel
 // command, then aborts rather than waiting for a trailing final result.
@@ -663,7 +796,9 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		}
 	}
 
-	if err := s.handleTokens(message, raw); err != nil {
+	s.checkCoveredClock(message.FinalAudioProcMS)
+	err := s.handleTokens(message, raw)
+	if err != nil {
 		return err
 	}
 
@@ -674,7 +809,9 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		// The socket is about to close. Flush whatever the endpointer never
 		// got round to marking, then report the provider's own measure of
 		// processed audio, which is the unit an STT reservation is priced in.
-		if _, err := s.flushSegment(raw); err != nil {
+		// Every token of this message has been read, so its own
+		// final_audio_proc_ms is proven by the flush.
+		if _, err := s.flushSegment(raw, message.FinalAudioProcMS); err != nil {
 			return err
 		}
 		processed := message.TotalAudioProcMS
@@ -689,8 +826,8 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		if s.closed.Load() {
 			s.completeGracefulClose()
 		}
-		return nil
 	}
+	s.previousProcMS = max(s.previousProcMS, message.FinalAudioProcMS)
 	return nil
 }
 
@@ -710,9 +847,9 @@ func (s *sttStream) handleTokens(message sttInboundMessage, raw json.RawMessage)
 	// Keep tail tokens only when building speaker or language runs.
 	var tailSpoken []sttToken
 
-	for _, token := range message.Tokens {
+	for index, token := range message.Tokens {
 		if token.Text == endToken || token.Text == finToken {
-			answered, err := s.flushSegment(raw)
+			answered, err := s.flushSegment(raw, s.coveredPoint(message, index))
 			if err != nil {
 				return err
 			}
@@ -854,18 +991,27 @@ func (s *sttStream) appendFinal(token sttToken) {
 // nothing left to say: empty, as a commit's answer to silence is, so a
 // consumer holding the interim text until its segment closes is not left
 // waiting. It reports whether it emitted a final.
-func (s *sttStream) flushSegment(raw json.RawMessage) (bool, error) {
+//
+// proven is the final_audio_proc_ms this flush proves (coveredPoint): after
+// it, every final token Soniox sent for audio before proven is in a final
+// already emitted or in this one.
+func (s *sttStream) flushSegment(raw json.RawMessage, proven int64) (bool, error) {
 	spoken, cut, languageRuns := s.segment.spoken, s.segment.cut, s.segment.languageRuns
 	text, language, confidence, startMS, endMS := s.segment.flush(s.diarize)
 	translation := s.translated.flush()
+	s.coveredProven = max(s.coveredProven, proven)
 	if text == "" && translation == "" {
 		if !cut {
 			return false, nil
 		}
-		// Whitespace has no confidence worth reporting.
+		// Whitespace has no confidence worth reporting. An empty final
+		// never carries or moves covered_ms.
 		confidence = nil
 	}
 	data := sttTranscriptFields(text, translation, language, true, startMS, endMS, confidence, s.requestID)
+	if text != "" {
+		s.setCovered(data, true)
+	}
 	if s.diarize {
 		sttSetSpeakers(data, spoken)
 	}
@@ -877,6 +1023,99 @@ func (s *sttStream) flushSegment(raw json.RawMessage) (bool, error) {
 		Data:       sonioxMarshalData(data),
 		Extensions: sttExtension(raw),
 	})
+}
+
+// covered_ms on Soniox finals.
+//
+// Soniox's WebSocket API (https://docs.soniox.com/stt/api-reference/websocket-api,
+// read 2026-11-30) defines final_audio_proc_ms on every response as "Audio
+// processed into final tokens", and its real-time guide
+// (https://docs.soniox.com/stt/rt/real-time-transcription, read 2026-11-30)
+// says "Final tokens are sent only once and never repeated" and "Once marked
+// final, it will never change in future responses". So once response m has
+// been read, every final token for audio before its final_audio_proc_ms has
+// arrived in responses up to m.
+//
+// This adapter does not emit final tokens as they arrive: it holds them in
+// the open segment until <end>, <fin> or finished flushes it. A flush emits
+// everything held, so right after the flush at token i of response m:
+//
+//   - every final token of responses before m is in finals emitted, which
+//     proves response m-1's final_audio_proc_ms;
+//   - if no final spoken token follows i in response m, all of m's final
+//     tokens are in finals too, which proves m's own final_audio_proc_ms.
+//     A final token after <end> in the same response stays in the new
+//     segment, so then only m-1's value is proven.
+//
+// Only a final with text carries covered_ms, set to the proven value capped
+// by the audio whose write succeeded; an empty final (a commit answering
+// silence, the close of a cut segment) carries none and a cut prefix
+// (cutLongSegment) repeats the last value. The value never goes backwards.
+//
+// Soniox's clock is the audio it received: spoken tokens' times "align to the
+// exact position in the audio"
+// (https://docs.soniox.com/translation/stt-translation/rt-translation, read
+// 2026-11-30), and the adapter sends no audio of its own (keepalive and
+// finalize are text controls). A final_audio_proc_ms more than
+// sttCoveredClockSlackMS past the audio handed to the connection would mean
+// that clock is not ours, so covered_ms is switched off for the rest of the
+// stream rather than trusted.
+//
+// Left out where not proven: more than one channel (the docs say nothing on
+// how channels are finalized), Soniox's own translation (translated tokens
+// carry no times and "may not align" with the words, and trail them), and
+// any encoding without a fixed byte rate.
+const sttCoveredClockSlackMS = 1_000
+
+// coveredPoint is the final_audio_proc_ms that a flush at token index of
+// message proves.
+func (s *sttStream) coveredPoint(message sttInboundMessage, index int) int64 {
+	for _, token := range message.Tokens[index+1:] {
+		if token.IsFinal && token.Text != endToken && token.Text != finToken {
+			return s.previousProcMS
+		}
+	}
+	return max(s.previousProcMS, message.FinalAudioProcMS)
+}
+
+// checkCoveredClock switches covered_ms off for good when Soniox reports
+// finalized audio past what was handed to the connection.
+func (s *sttStream) checkCoveredClock(procMS int64) {
+	if s.pcmBytesPerSecond <= 0 || s.coveredOff {
+		return
+	}
+	attempted := s.attemptedBytes.Load() * 1_000 / s.pcmBytesPerSecond
+	if procMS < 0 || procMS > attempted+sttCoveredClockSlackMS {
+		s.coveredOff = true
+	}
+}
+
+// setCovered puts covered_ms on a final's data: with advance, the proven
+// point capped by the audio sent; without, the last value published. Nothing
+// when covered_ms is off or was never published.
+func (s *sttStream) setCovered(data map[string]any, advance bool) {
+	if s.pcmBytesPerSecond <= 0 || s.coveredOff {
+		return
+	}
+	if advance {
+		covered := min(s.coveredProven, s.sentBytes.Load()*1_000/s.pcmBytesPerSecond)
+		if s.coveredPublished != nil {
+			covered = max(covered, *s.coveredPublished)
+		}
+		s.coveredPublished = &covered
+	}
+	if s.coveredPublished != nil {
+		data["covered_ms"] = *s.coveredPublished
+	}
+}
+
+// sttPCMBytesPerSecond is the byte rate of 16-bit PCM, or 0 for any other
+// encoding.
+func sttPCMBytesPerSecond(media protocol.MediaFormat) int64 {
+	if media.Encoding != "pcm_s16le" || media.SampleRateHz <= 0 || media.Channels <= 0 {
+		return 0
+	}
+	return int64(media.SampleRateHz) * 2 * int64(media.Channels)
 }
 
 // A labelled segment's finalized part is cut once it spans more than
@@ -922,6 +1161,9 @@ func (s *sttStream) cutLongSegment(raw json.RawMessage) error {
 	// with finals must not take this one as the answer (docs/PROTOCOL.md).
 	data["speech_final"] = false
 	data["interim"] = true
+	// The rest of the segment's final tokens are still held, so this final
+	// proves nothing new: it repeats the last covered_ms, if any.
+	s.setCovered(data, false)
 	if s.diarize {
 		sttSetSpeakers(data, prefix)
 	}
@@ -1425,6 +1667,7 @@ type sttStartRequest struct {
 	EnableSpeakerDiariz          bool                  `json:"enable_speaker_diarization,omitempty"`
 	Context                      *sttContext           `json:"context,omitempty"`
 	Translation                  *sttTranslationConfig `json:"translation,omitempty"`
+	EnableAgentTextInput         bool                  `json:"enable_agent_text_input,omitempty"`
 }
 
 // sttStartPayload marshals the start frame with the caller's allow-listed

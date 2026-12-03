@@ -384,7 +384,7 @@ async def test_native_refusals_and_lost_terminal_usage_do_not_retry_or_leak_cont
         )
         try:
             with pytest.raises(GatewayError) as failure:
-                stream = await client.open(config())
+                stream = await client.open(config(), auto_reconnect=False)
                 async for _ in stream.events():
                     pass
             assert not failure.value.retryable
@@ -393,6 +393,106 @@ async def test_native_refusals_and_lost_terminal_usage_do_not_retry_or_leak_cont
         finally:
             await client.aclose()
     assert seen == [1]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "handshake-402",
+        "frame-invalid-request",
+        "frame-names-continuation",
+        "proxy-502",
+        "proxy-200",
+    ],
+)
+async def test_a_refused_open_raises_the_same_error_both_ways(refusal):
+    # A refused first open raises the relay's own error, unchanged, after one
+    # dial, whatever auto_reconnect says: no fallback, no second attempt.
+    dials = []
+
+    def envelope(code, message):
+        return {
+            "error": {
+                "code": code,
+                "message": message,
+                "hint": "owned remediation",
+                "retryable": False,
+                "request_id": f"refused-{len(dials)}",
+            }
+        }
+
+    async def handle(request):
+        dials.append(1)
+        if refusal == "proxy-502":
+            return web.Response(status=502, text="bad gateway")
+        if refusal == "proxy-200":
+            # A proxy that answers without upgrading the socket.
+            return web.Response(status=200, text="ok")
+        if refusal == "handshake-402":
+            return web.json_response(envelope("insufficient_credit", "private"), status=402)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        message = (
+            'json: unknown field "continuation"'
+            if refusal == "frame-names-continuation"
+            else "the session.configure frame is invalid: language"
+        )
+        await ws.send_json({"type": "error", **envelope("invalid_request", message)})
+        await ws.close()
+        return ws
+
+    seen = {}
+    async with server(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        try:
+            for auto_reconnect in (False, True):
+                dials.clear()
+                with pytest.raises(GatewayError) as failure:
+                    await client.open(config(), auto_reconnect=auto_reconnect)
+                assert dials == [1]
+                error = failure.value
+                assert not error.retryable
+                seen[auto_reconnect] = (
+                    str(error),
+                    error.code,
+                    error.status,
+                    error.request_id,
+                    error.source,
+                )
+        finally:
+            await client.aclose()
+    assert seen[True] == seen[False]
+    expected = {
+        "handshake-402": ("insufficient_credit", 402, "refused-1"),
+        "frame-invalid-request": ("invalid_request", None, "refused-1"),
+        "frame-names-continuation": ("invalid_request", None, "refused-1"),
+        "proxy-502": ("http_502", 502, ""),
+        "proxy-200": ("http_200", 200, ""),
+    }[refusal]
+    assert seen[True][1:4] == expected
+
+
+def test_open_docstring_covers_what_continuation_costs_and_promises():
+    doc = " ".join(RelaySpeechClient.open.__doc__.split())
+    for fact in (
+        "Not passed",
+        "fails the stream",
+        "billed again",
+        "session.gap",
+        "covered_ms",
+        "Deepgram Listen",
+        "mono PCM",
+        "auto_reconnect=False",
+        "old default",
+    ):
+        assert fact in doc, fact
+    # An older client's explicit auto_reconnect=True sends the same bytes.
+    assert "older client" not in doc
 
 
 async def test_redirect_is_refused_before_a_second_request():

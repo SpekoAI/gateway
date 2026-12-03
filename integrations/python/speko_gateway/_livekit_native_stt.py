@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import uuid
 from bisect import bisect_left, bisect_right
@@ -19,6 +20,8 @@ from ._livekit_native_speaker import NativeSpeechData
 from ._livekit_native_transcript import NativeFinalBatch, NativeTranscript
 from ._livekit_vad_audio import ProbabilityVAD, VADAudio
 from .client import GatewayError
+
+_log = logging.getLogger(__name__)
 
 
 class _InputChannel(utils.aio.Chan[Any]):
@@ -107,13 +110,15 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._request_start_sample = 0
         self._wait_for_turn_commit = wait_for_turn_commit
         self._continuation_delay = continuation_delay
-        self._reconsider_turn = reconsider_turn
+        self._reconsider_turn = lambda: (self._observe_commit_gate(), reconsider_turn())
         self._vad_speaking = False
         self._vad_onset_pending = False
         self._last_speech_end: int | None = None
         self._pending_transcript = False
         self._classifying_boundary = False
         self._awaiting_new_turn = False
+        self._last_gate: dict[str, bool] = {}
+        self._commit_mark: int | None = None
         self._turn_commit: asyncio.Future[None] | None = None
         self._turn_text = ""
         self._canonical_turn: NativeTranscript | None = None
@@ -357,14 +362,17 @@ class NativeSpeechStream(stt.RecognizeStream):
 
         def drain() -> None:
             self._vad_tail_timer = None
-            try:
-                self._pad_vad_tail()
-            except Exception:  # noqa: BLE001 -- detector errors can contain content
-                if not self._fatal.done():
-                    self._fatal.set_exception(GatewayError("Local speech inference could not drain input", retryable=False))
+            self._drain_vad_tail()
 
         loop = asyncio.get_running_loop()
         self._vad_tail_timer = loop.call_later(max(0, self._vad_idle_deadline - loop.time()), drain)
+
+    def _drain_vad_tail(self) -> None:
+        try:
+            self._pad_vad_tail()
+        except Exception:  # noqa: BLE001 -- detector errors can contain content
+            if not self._fatal.done():
+                self._fatal.set_exception(GatewayError("Local speech inference could not drain input", retryable=False))
 
     def _bound_vad_onset(self, *, progress: bool) -> None:
         if progress and self._vad_onset_timer is not None:
@@ -539,6 +547,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._canonical_turn = None
         self._awaiting_new_turn = False
         self._pending_transcript = True
+        self._commit_mark = None
         self._vad_speaking = True
         self._vad_onset_pending = False
         self._event_ch.send_nowait(
@@ -618,6 +627,9 @@ class NativeSpeechStream(stt.RecognizeStream):
                     self._finals.append(event)
                 elif event.type == "transcript.delta":
                     self._emit(event, stt.SpeechEventType.INTERIM_TRANSCRIPT)
+                elif event.type == "session.reconnecting":
+                    # The dropped session's interim text is void: clear it.
+                    self._emit(event, stt.SpeechEventType.INTERIM_TRANSCRIPT)
             if not self._finishing:
                 raise GatewayError(
                     "Native speech ended before its input boundary", retryable=False
@@ -682,14 +694,77 @@ class NativeSpeechStream(stt.RecognizeStream):
             and " ".join(transcript.split()) == self._turn_text
         ):
             self._turn_commit.set_result(None)
+            self._commit_mark = None
 
-    def permits_framework_commit(self, transcript: str) -> bool:
+    def _observe_commit_gate(self) -> None:
+        # The stream's own state changes (inference done, turn finished, new speech) reach here before any
+        # SDK commit attempt, so the log shows when the gate's stream-side conditions really opened.
+        if self._wait_for_turn_commit:
+            self._log_gate("stream", self._gate_open(self._turn_text))
+
+    def _gate_open(self, transcript: str) -> bool:
+        text_match = not self._turn_text or " ".join(transcript.split()) == self._turn_text
+        # Live frames never let the input go idle, so the count of audio the detector has not analysed is
+        # exactly zero only when frame and window boundaries line up (about every 6 s on a room track). The
+        # commit needs the audio that existed when the framework tried to commit to be analysed, not audio
+        # that arrived after, so resumed speech in it is still classified first.
+        analysed = self._available_samples == 0 or (
+            self._commit_mark is not None and self._processed_samples >= self._commit_mark
+        )
+        idle = not self._vad_speaking and not self._vad_onset_pending and analysed
         return not self._wait_for_turn_commit or self._task.done() or (
             not self._pending_transcript
             and not self._classifying_boundary
-            and (self._awaiting_new_turn or self._vad_finished or (not self._vad_speaking and not self._vad_onset_pending and self._available_samples == 0))
-            and (not self._turn_text or " ".join(transcript.split()) == self._turn_text)
+            and (self._awaiting_new_turn or self._vad_finished or idle)
+            and text_match
         )
+
+    def _log_gate(self, source: str, permitted: bool) -> None:
+        if self._last_gate.get(source) == permitted:
+            return
+        self._last_gate[source] = permitted
+        # Only flips are logged: state names and counts, never the transcript. `stream` is the stream's own
+        # view, `sdk` is what the framework's commit attempt saw (it also compares the transcript).
+        _log.info(
+            "native stt commit gate source=%s permitted=%s available=%d pending=%s classifying=%s "
+            "awaiting_new=%s vad_finished=%s speaking=%s onset=%s",
+            source, permitted, self._available_samples, self._pending_transcript, self._classifying_boundary,
+            self._awaiting_new_turn, self._vad_finished, self._vad_speaking, self._vad_onset_pending,
+        )
+
+    def permits_framework_commit(self, transcript: str, *, attempt: bool = False) -> bool:
+        if attempt and self._commit_mark is None:
+            # The framework's endpointing delay is over and it is committing: the audio received so far must be
+            # analysed first; later audio does not hold this commit. The mark stays for the framework's retries
+            # of the same turn (each is another attempt) and clears when speech resumes or the turn commits.
+            self._commit_mark = self._processed_samples + self._available_samples
+        permitted = self._gate_open(transcript)
+        self._log_gate("sdk", permitted)
+        return permitted
+
+    async def _wait_for_receiver(
+        self, stream: LiveKitSTTStream, receiver: asyncio.Task[None]
+    ) -> None:
+        """Wait for the turn's finals within conn_options.timeout, renewed while
+        a dropped stream is being continued and for one period after it caught
+        up (its last finals still arrive then). Reaching a session is bounded
+        by the outage budget and catching up by the bounded backlog at 2x."""
+        counts = getattr(stream, "continuation_counts", None)
+        seen = counts["session.reconnecting"] if counts is not None else 0
+        # A recovery already under way on entry earns its extra period too.
+        was_recovering = getattr(stream, "recovering", False) is True
+        while True:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(receiver), self._conn_options.timeout
+                )
+                return
+            except (TimeoutError, asyncio.TimeoutError):
+                reconnects = counts["session.reconnecting"] if counts is not None else 0
+                recovering = getattr(stream, "recovering", False) is True
+                if not (recovering or was_recovering or reconnects != seen):
+                    raise
+                seen, was_recovering = reconnects, recovering
 
     async def _finish_turn(self, speech_end: int | None = None) -> None:
         assert self._gateway_stream is not None and self._receiver is not None
@@ -697,7 +772,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._finishing = True
         await stream.flush()
         await stream.finish()
-        await asyncio.wait_for(asyncio.shield(receiver), self._conn_options.timeout)
+        await self._wait_for_receiver(stream, receiver)
         if self._wait_for_turn_commit:
             # Some SDK versions retain this stream across Agent handoffs.
             # Bind the actual current activity again before publishing finals,

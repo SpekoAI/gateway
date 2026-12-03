@@ -312,6 +312,66 @@ func TestSTTAdapterMapsProviderError(t *testing.T) {
 	}
 }
 
+// A vendor 400 or 413 refuses the request itself, on a refused handshake as on
+// an error frame, so neither is retried.
+var sttVendorRefusalCases = []struct {
+	status int
+	code   string
+}{
+	{400, "invalid_request"},
+	{413, "input_too_large"},
+}
+
+func TestSTTAdapterClassifiesRefusedHandshake(t *testing.T) {
+	t.Parallel()
+	for _, test := range sttVendorRefusalCases {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(test.status)
+		}))
+		adapter, err := NewSTT(sttTestConfig(server.URL))
+		if err != nil {
+			t.Fatalf("new STT adapter: %v", err)
+		}
+		_, err = adapter.Open(context.Background(), cartesiaSTTRequest(server.URL, protocol.CredentialsManaged))
+		server.Close()
+		var providerErr *runtimepkg.ProviderError
+		if !errors.As(err, &providerErr) || providerErr.Code != test.code || providerErr.ProviderStatus != test.status || providerErr.Retryable {
+			t.Errorf("handshake %d: error = %+v, want code %s, not retryable", test.status, err, test.code)
+		}
+	}
+}
+
+func TestSTTAdapterClassifiesErrorFrameStatus(t *testing.T) {
+	t.Parallel()
+	for _, test := range sttVendorRefusalCases {
+		server := newCartesiaSTTServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
+			_ = writeCartesiaJSON(ctx, conn, map[string]any{
+				"type": "error", "status_code": test.status, "message": "refused", "request_id": "cart-stt-error",
+			})
+		})
+		adapter, err := NewSTT(sttTestConfig(server.URL))
+		if err != nil {
+			t.Fatalf("new STT adapter: %v", err)
+		}
+		stream, err := adapter.Open(context.Background(), cartesiaSTTRequest(server.URL, protocol.CredentialsManaged))
+		if err != nil {
+			t.Fatalf("frame %d: open: %v", test.status, err)
+		}
+		var providerErr *runtimepkg.ProviderError
+		for event := range stream.Events() {
+			if event.Err != nil {
+				errors.As(event.Err, &providerErr)
+				break
+			}
+		}
+		_ = stream.Close(context.Background())
+		server.Close()
+		if providerErr == nil || providerErr.Code != test.code || providerErr.ProviderStatus != test.status || providerErr.Retryable {
+			t.Errorf("frame %d: error = %+v, want code %s, not retryable", test.status, providerErr, test.code)
+		}
+	}
+}
+
 func TestSTTBufferedDeliverySplitsAndPacesHundredMillisecondFrames(t *testing.T) {
 	t.Parallel()
 	received := make(chan []time.Time, 1)

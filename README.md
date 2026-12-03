@@ -184,6 +184,7 @@ without a restart.
 | `SPEKO_WORKLOAD_ID` | unset | Stable ID of the agent or service that uses this Gateway |
 | `SPEKO_WORKLOAD_TYPE` | `agent` when an ID is set | Workload category in the Speko dashboard |
 | `SPEKO_INSTANCE_HEARTBEAT_INTERVAL` | `20s` | How often a managed Gateway reports its session counts |
+| `SPEKO_DRAIN_TIMEOUT` | `8s` | On SIGTERM, how long open sessions may finish on their own before the Gateway closes them and reports their usage. Shutdown can take up to this plus 22 s, so keep that within your orchestrator's grace period (Kubernetes `terminationGracePeriodSeconds`, default 30 s) |
 | `SPEKO_WARM_PLAN_TARGET` | `4` | Session plans kept ready per route. `0` turns prefetching off |
 | `SPEKO_WARM_ROUTES` | unset | Routes to prefetch at startup |
 | `SPEKO_WARM_TTS_MAX_CHARACTERS` | `100000` | Character allowance of prefetched TTS plans |
@@ -198,7 +199,7 @@ without a restart.
 | Kind | `provider` names |
 | --- | --- |
 | STT | `alibaba`, `assemblyai`, `cartesia`, `deepgram`, `elevenlabs`, `gemini`, `gladia`, `gradium`, `hamsa`, `hopper`, `inworld`, `meta`, `modulate`, `munsit`, `nari`, `omi`, `openai`, `palabra`, `smallest`, `soniox`, `speechmatics`, `xai` |
-| TTS | `alibaba`, `cartesia`, `deepgram`, `elevenlabs`, `fish`, `gemini`, `gradium`, `hamsa`, `hopper`, `inworld`, `maya`, `minimax`, `munsit`, `nari`, `openai`, `palabra`, `paxa`, `rime`, `smallest`, `soniox`, `speechify`, `xai` |
+| TTS | `alibaba`, `cartesia`, `deepgram`, `elevenlabs`, `fish`, `gemini`, `gradium`, `hamsa`, `hopper`, `inworld`, `minimax`, `munsit`, `nari`, `openai`, `palabra`, `paxa`, `rime`, `smallest`, `soniox`, `speechify`, `xai` |
 | Realtime | `google`, `openai`, `xai` |
 
 - The BYOK variable is the name in upper case:

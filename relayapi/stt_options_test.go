@@ -247,6 +247,12 @@ func TestModelCapabilitiesGateSTTOptions(t *testing.T) {
 	}
 }
 
+// gatewayOnlySTTOptions are protocol.SttOptions fields the relay contract
+// leaves out on purpose. agent_text needs text.append on a local Gateway STT
+// session, which /v1/stt/stream has no frame for; the Gateway refuses it on
+// relay-routed plans, and relayapi reserves the key in provider_options.
+var gatewayOnlySTTOptions = map[string]bool{"agent_text": true}
+
 // TestSTTOptionsMatchGatewayProtocol holds the relayapi mirror and
 // protocol.SttOptions in step. The protocol import is test-only.
 func TestSTTOptionsMatchGatewayProtocol(t *testing.T) {
@@ -262,8 +268,13 @@ func TestSTTOptionsMatchGatewayProtocol(t *testing.T) {
 			}
 		}
 		for name := range protocolFields {
-			if !relayFields[name] {
+			if !relayFields[name] && !gatewayOnlySTTOptions[name] {
 				t.Fatalf("gateway protocol carries option %q that the relay contract does not", name)
+			}
+		}
+		for name := range gatewayOnlySTTOptions {
+			if relayFields[name] {
+				t.Fatalf("relayapi now carries %q: drop it from gatewayOnlySTTOptions", name)
 			}
 		}
 	})
@@ -323,6 +334,7 @@ func TestSTTOptionsMatchGatewayProtocol(t *testing.T) {
 			"keywords", "keyterm", "keyterms", "keyterms_prompt", "custom_vocabulary",
 			"format_turns", "interim_results", "include_partial_turns",
 			"include_timestamps", "commit_strategy", "intent",
+			"agent_text", "enable_agent_text_input",
 		} {
 			options := relayapi.STTOptions{ProviderOptions: map[string]map[string]any{"deepgram": {key: "value"}}}
 			if err := options.Validate(); err == nil {

@@ -131,7 +131,7 @@ response. The same key with a different body returns 409.
 | `request.max_session_seconds` | Requested hard ceiling. Policy may shorten it, never extend it |
 | `request.client_session_id` | Session ID chosen by the caller. At most 128 characters, no whitespace or slashes |
 | `request.objective`, `request.region_hint`, `request.allow`, `request.deny` | Routing hints for managed plans. These are sent to Speko, so they must not hold user content |
-| `request.stt` | STT options: `diarization`, `language_identification`, `keywords`, `noise_reduction`, `word_timestamps`, `translation.target_language`, `provider_options` |
+| `request.stt` | STT options: `diarization`, `language_identification`, `keywords`, `noise_reduction`, `word_timestamps`, `translation.target_language`, `agent_text`, `provider_options` |
 | `request.tts` | TTS options: `provider_options` |
 | `request.s2s` | Realtime options. See [Realtime sessions](#realtime-sessions-openai-realtime-and-gpt-live) |
 | `media` | Audio format: `encoding`, `sample_rate_hz`, `channels` |
@@ -148,6 +148,8 @@ Rules for options:
 - The other STT options fail closed: a session routed to a provider that
   cannot honor one is refused with `stt_option_unsupported`.
 - `word_timestamps` is a batch option. No streaming session honors it.
+- `agent_text` needs a direct provider connection. See
+  [Agent text: Soniox](#agent-text-soniox).
 
 BYOK planning requires `credential_source=byok`,
 `provider_route=provider_direct` (or `auto`) and `relay_policy=forbidden`. If
@@ -239,6 +241,32 @@ Turn consumers can stop waiting for more text.
   speech_final: false`).
 - Do not infer completion from `is_final` alone.
 - Do not use `speech.ended` instead. It can precede the last transcript.
+
+### Finalized audio: covered_ms
+
+Gateway sessions never carry `covered_ms`: the session drops it from
+`transcript.final` data. It is evidence for the hosted relay's stream
+continuation, which a client asks for on the relay wire.
+
+Two adapters put it on their finals: all audio before that position is
+reflected in finals already sent, this one included.
+
+- Deepgram Listen (not Flux), on mono PCM: it moves only along unbroken
+  is_final windows from 0.
+- Soniox real-time, on mono PCM without Soniox's own translation: it is the
+  vendor's `final_audio_proc_ms` once every final token before it has been
+  emitted. Only finals with text carry it; an empty final (a commit answering
+  silence) has none, and a cut prefix of a long diarized segment repeats the
+  last value. If Soniox ever reports finalized audio more than 1 s past the
+  audio sent, the stream stops carrying it.
+
+For both:
+
+- It is measured from the first audio byte sent on the provider connection.
+- It is rounded down, never passes the audio sent, and never goes backwards
+  within a stream.
+- Every other adapter, Speechmatics and Gladia included, leaves it out.
+  Absent means unknown, not 0.
 
 ### Speakers: ElevenLabs Scribe v3 Live
 
@@ -388,6 +416,40 @@ On the Router, the runs map to `segments[].language`. Deltas can contain
 untimed runs and later revise their labels. Final segments still require both
 timings. The final's full text remains available even when a run has no
 ordered span. Use only measured, finalized runs to identify audio intervals.
+
+### Agent text: Soniox
+
+Set `request.stt.agent_text: true` on a Soniox `stt-rt-v6` streaming
+session to also send Soniox what the voice agent says. Soniox uses it as
+context for the caller's reply: short answers, names, numbers and words the
+agent just spoke ([Soniox docs](https://soniox.com/docs/stt/rt/agent-text-input)).
+
+- The session is refused with `stt_option_unsupported` naming `agent_text`
+  when the route is not Soniox `stt-rt-v6`, or when the plan routes through
+  the Speko relay.
+- On the stream, `text.append` sends the agent's words and `text.commit`
+  ends the agent's turn. The Gateway sends them to Soniox in order with the
+  caller's audio. Pieces join exactly as sent, so keep the spaces.
+- Send each word as it is played, and end the turn when playback ends or the
+  caller interrupts. Text the caller never heard misleads the transcription.
+  Send text only, without SSML or other markup.
+- One `text.append` carries 1 to 4,096 characters.
+- A `text.commit` with no agent text since the last one sends nothing.
+- While Soniox is slow to take input, `text.append` past a quarter of the
+  session's input queue is dropped, so it never takes room the caller's
+  audio needs. `text.commit` can use the whole queue. One that finds it
+  full is kept. It goes ahead of the next agent text, ahead of the next
+  audio when there is room for both, or last before the close. Neither
+  fails the stream.
+- With managed credentials a session sends at most 25 characters of agent
+  text per authorized second of the session, more than an agent says
+  without pause. Text past that is dropped. BYOK sessions are not bounded.
+- `text.append` or `text.commit` on an STT session that did not ask for
+  agent text fails the stream, as any unsupported command does.
+- Agent text adds no events. Transcripts still describe only the caller's
+  audio.
+- Soniox bills agent text as input text tokens. `usage.observed` reports
+  audio only. The bound above caps that cost on managed credentials.
 
 ## Realtime sessions: OpenAI Realtime and GPT-Live
 
@@ -556,13 +618,18 @@ connectors.
 - Speech-to-speech relay plans (`kind: "s2s"`) also assert the native
   `protocol` (`protocol.SpeechProtocol`): `openai.realtime.v1`,
   `openai.live.v1`, `google.live.v1`, `xai.realtime.v1`,
-  `openai.realtime.translation.v1` or `alibaba.livetranslate.v1`. The
+  `openai.realtime.translation.v1`, `alibaba.livetranslate.v1` or
+  `inworld.realtime.v1`. The
   connector checks it against its embedded catalog before it reads a
   credential and dispatches the matching adapter.
 - Live plans may carry the `backend_input`, `backend_output` and
   `backend_tools` budget groups beside the renewable `s2s_duration` lease.
   They reserve a delegated Responses backend's tokens and billable tool
   calls separately from voice time.
+- `inworld.realtime.v1` plans are metered per response instead of by the
+  clock. They carry `s2s_llm_input`, `s2s_llm_output`, `s2s_tts_characters`
+  and `s2s_stt_duration` together, with no `s2s_duration` or backend groups.
+  No other protocol may carry those four groups.
 
 The Router's customer-facing wire contract (HTTP, SSE and WebSocket shapes
 for `router.speko.dev`) is the separate [`relayapi`](../relayapi/doc.go)

@@ -942,10 +942,18 @@ func newServerWithAdapter(t *testing.T, adapter runtimepkg.Adapter, maxSessions 
 
 func newServerConfigWithAdapter(t *testing.T, adapter runtimepkg.Adapter, maxSessions int, attachTimeout, streamWriteTimeout, setupTimeout time.Duration) (gateway.Config, *fakePlanClient) {
 	t.Helper()
+	return newServerConfigWithEngineTelemetry(t, adapter, nil, maxSessions, attachTimeout, streamWriteTimeout, setupTimeout)
+}
+
+// newServerConfigWithEngineTelemetry also routes the engine's session
+// telemetry (usage, open/close) to sink; nil keeps the engine's no-op sink.
+func newServerConfigWithEngineTelemetry(t *testing.T, adapter runtimepkg.Adapter, sink runtimepkg.TelemetrySink, maxSessions int, attachTimeout, streamWriteTimeout, setupTimeout time.Duration) (gateway.Config, *fakePlanClient) {
+	t.Helper()
 	engine, err := runtimepkg.New(runtimepkg.Config{
 		Adapters:         []runtimepkg.Adapter{adapter},
 		Verifier:         runtimepkg.PlanVerifierFunc(func(context.Context, protocol.SessionPlan) error { return nil }),
 		LocalCredentials: map[string]runtimepkg.LocalCredential{"mock": {Kind: protocol.CredentialBearer, Value: "customer-mock-key"}},
+		Telemetry:        sink,
 		Now:              func() time.Time { return gatewayNow },
 	})
 	if err != nil {

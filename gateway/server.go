@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -339,8 +340,15 @@ func (s *Server) BeginDrain() {
 	s.mu.Unlock()
 }
 
+// sessionCloseGrace is how long Drain lets gracefully closed sessions settle
+// their in-flight provider writes before it aborts them.
+const sessionCloseGrace = 2 * time.Second
+
 // Drain stops new session creation, allows existing sessions to finish, and
-// returns once all are gone or ctx expires. Existing WebSockets remain active.
+// returns once all are gone or ctx expires. Existing WebSockets remain active
+// until then. On ctx expiry, open sessions are closed gracefully so in-flight
+// writes resolve and usage.finalized carries a known quantity; any still open
+// after sessionCloseGrace are aborted, which also records usage.finalized.
 func (s *Server) Drain(ctx context.Context) error {
 	s.BeginDrain()
 	s.mu.Lock()
@@ -350,8 +358,34 @@ func (s *Server) Drain(ctx context.Context) error {
 	case <-drained:
 		return nil
 	case <-ctx.Done():
+	}
+	open := s.openSessions()
+	if len(open) == 0 {
 		return ctx.Err()
 	}
+	for _, session := range open {
+		session.Close()
+	}
+	select {
+	case <-drained:
+	case <-time.After(sessionCloseGrace):
+		for _, session := range open {
+			session.Abort()
+		}
+	}
+	log.Printf("drain timed out; finalized %d open sessions", len(open))
+	return ctx.Err()
+}
+
+// openSessions snapshots the registered sessions.
+func (s *Server) openSessions() []*runtimepkg.Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	open := make([]*runtimepkg.Session, 0, len(s.sessions))
+	for _, local := range s.sessions {
+		open = append(open, local.session)
+	}
+	return open
 }
 
 func (s *Server) health(writer http.ResponseWriter, _ *http.Request) {
@@ -678,6 +712,9 @@ func (s *Server) openWithFallback(ctx context.Context, body CreateSessionRequest
 func (s *Server) openSession(ctx context.Context, body CreateSessionRequest, plan protocol.SessionPlan, inflight *inflightCreate) (*runtimepkg.Session, error) {
 	if body.Kind == protocol.SessionKindSTT {
 		if err := validateSttRouteSupport(plan.Route.Provider, plan.Route.Model, body.Request.STT); err != nil {
+			return nil, err
+		}
+		if err := validateSttExecutionSupport(plan.Execution.ProviderRoute, plan.Route.Provider, body.Request.STT); err != nil {
 			return nil, err
 		}
 	}

@@ -10,17 +10,29 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
 import re
+import time
 import uuid
-from collections.abc import AsyncIterator
+import weakref
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 from urllib.parse import urlsplit
 
 import aiohttp
 
+from ._relay_continuation import (
+    _RELAY_CODES,
+    ContinuingSpeechSession,
+    DialCancelled,
+    DialRefused,
+    DialUnknown,
+)
 from ._relay_socket import NATIVE_SOCKET_ORIGIN, socket_headers, validate_session_id
 from ._user_agent import USER_AGENT
 from .client import CanonicalEvent, GatewayError, SessionConfig
+
+_log = logging.getLogger(__name__)
 
 _EVENTS = {
     "stt": {"transcript.delta", "transcript.final", "usage.updated"},
@@ -43,12 +55,14 @@ def _error(payload: dict[str, Any], *, status: int | None = None) -> GatewayErro
     value = payload.get("error", payload)
     value = value if isinstance(value, dict) else {}
     code = value.get("code", "")
-    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", code):
+    # Only the Router's closed code set passes: the code reaches integration
+    # logs, so unknown text never does.
+    if not isinstance(code, str) or code not in _RELAY_CODES:
         code = ""
     request_id = value.get("request_id", "")
     if not isinstance(request_id, str) or not re.fullmatch(r"[!-~]{1,256}", request_id):
         request_id = ""
-    return GatewayError(
+    error = GatewayError(
         "Relay speech request failed",
         code=code,
         source="relay",
@@ -58,6 +72,10 @@ def _error(payload: dict[str, Any], *, status: int | None = None) -> GatewayErro
         # Framework retries open a new request and could charge it twice.
         retryable=False,
     )
+    # Stream continuation reads the relay's own hint to decide on a new
+    # session; it never reaches framework retries.
+    error.relay_retryable = value.get("retryable") is True  # type: ignore[attr-defined]
+    return error
 
 
 def _json(message: aiohttp.WSMessage) -> dict[str, Any]:
@@ -137,6 +155,10 @@ class RelaySpeechClient:
         self._api_key = api_key
         self._platform_session_id = session_id
         self._setup_timeout = setup_timeout
+        # Continuing sessions to end when the client closes: one with no
+        # audio would otherwise wait for input forever.
+        self._continuing: weakref.WeakSet[ContinuingSpeechSession] = weakref.WeakSet()
+        self._closing = False
         trace = aiohttp.TraceConfig()
 
         async def reject_redirect(*_: Any) -> None:
@@ -196,6 +218,11 @@ class RelaySpeechClient:
         )
 
     async def aclose(self) -> None:
+        # Set first: a session that open() registers after this (its dial
+        # answered just before) still learns of the close.
+        self._closing = True
+        for session in list(self._continuing):
+            session.client_closed()
         await self._session.close()
 
     async def open(
@@ -203,7 +230,31 @@ class RelaySpeechClient:
         config: SessionConfig,
         *,
         idempotency_key: str | None = None,
-    ) -> RelaySpeechSession:
+        auto_reconnect: bool | None = None,
+    ) -> RelaySpeechSession | ContinuingSpeechSession:
+        """Open a native relay speech session.
+
+        ``auto_reconnect`` continues a dropped STT stream on 16-bit PCM in a
+        new session that replays the buffered audio and drops the words
+        already delivered at the seam; see ``speko_gateway._relay_continuation``.
+        Not passed (``None``), only an exact stream continues: one that has
+        had a final with ``covered_ms`` (Deepgram Listen on mono PCM, or Soniox on
+        mono PCM without Soniox's own translation); before
+        that a drop fails the stream with its original error, as a plain
+        session does. ``True`` continues every stream; without ``covered_ms``
+        it continues from the last timed final or an overlap, and empty commit
+        answers or out-of-order finals can move the replay point or merge
+        turns. Replayed audio is billed again, as audio of the new session.
+        ``session.gap`` marks audio whose transcript cannot be trusted. TTS
+        and other encodings open a plain session either way. ``auto_reconnect=False`` opens a plain session
+        that fails on a drop. For PCM STT the setting changes the
+        ``session.configure`` bytes (TTS and other encodings send the same
+        bytes either way), and the relay ties an ``idempotency_key`` to them. So an open that passes
+        its own ``idempotency_key`` and no ``auto_reconnect`` keeps the old
+        default (a plain session): a retry of an open sent before the upgrade
+        matches. Pass ``auto_reconnect=True`` with a key to continue; a key
+        replayed with the other setting gets ``idempotency_conflict``.
+        """
         if config.kind not in _EVENTS:
             raise ValueError("RelaySpeechClient supports only STT and TTS")
         execution = config.execution
@@ -239,6 +290,32 @@ class RelaySpeechClient:
             configure["voice"] = request.get("voice", "")
         if request.get(config.kind):
             configure["options"] = request[config.kind]
+        # Not passed: continue only exact sessions (covered_ms). An open with
+        # the caller's own idempotency_key may retry one sent before the
+        # upgrade: its configure bytes stay as they were unless the caller
+        # asks for continuation.
+        exact_only = auto_reconnect is None
+        if auto_reconnect is None:
+            auto_reconnect = idempotency_key is None
+        media = config.media or {}
+        if (
+            auto_reconnect
+            and config.kind == "stt"
+            and media.get("encoding") == "pcm_s16le"
+            and type(media.get("sample_rate_hz")) is int
+            and type(media.get("channels")) is int
+            and media["sample_rate_hz"] > 0
+            and media["channels"] > 0
+        ):
+            return await self._open_continuing(
+                config.kind,
+                configure,
+                provider,
+                model,
+                media,
+                idempotency_key,
+                exact_only=exact_only,
+            )
         text_limit = request.get("max_input_characters")
         if text_limit is not None and (type(text_limit) is not int or text_limit <= 0):
             raise ValueError("max_input_characters must be a positive integer")
@@ -298,6 +375,150 @@ class RelaySpeechClient:
                 ) from None
             raise
 
+    async def _open_continuing(
+        self,
+        kind: str,
+        configure: dict[str, Any],
+        provider: str,
+        model: str,
+        media: dict[str, Any],
+        idempotency_key: str | None,
+        *,
+        exact_only: bool = False,
+    ) -> ContinuingSpeechSession:
+        """A refused first dial raises the relay's own error, as the plain
+        path does."""
+
+        async def dial(
+            text: str, key: str, cancelled: Callable[[], bool]
+        ) -> tuple[Any, dict[str, Any]]:
+            return await self._dial(kind, text, key, provider, model, cancelled)
+
+        first = json.dumps({**configure, "continuation": {}}, separators=(",", ":"))
+        try:
+            websocket, ready = await dial(
+                first, idempotency_key or str(uuid.uuid4()), lambda: False
+            )
+        except DialRefused as refusal:
+            raise refusal.error or GatewayError(
+                "Relay speech request failed",
+                code=refusal.code,
+                source="relay",
+                retryable=False,
+            ) from None
+        except DialUnknown as unknown:
+            raise unknown.error or GatewayError(
+                "Relay speech connection failed", retryable=False
+            ) from None
+        session = ContinuingSpeechSession(
+            dial=dial,
+            configure=configure,
+            websocket=websocket,
+            ready=ready,
+            metadata={
+                "session_id": self._platform_session_id,
+                "request_id": ready["request_id"],
+                "route": dict(ready["route"]),
+            },
+            sample_rate=media["sample_rate_hz"],
+            channels=media["channels"],
+            exact_only=exact_only,
+        )
+        self._continuing.add(session)
+        if self._closing:
+            session.client_closed()
+        return session
+
+    async def _dial(
+        self,
+        kind: str,
+        text: str,
+        key: str,
+        provider: str,
+        model: str,
+        cancelled: Callable[[], bool],
+    ) -> tuple[aiohttp.ClientWebSocketResponse, dict[str, Any]]:
+        """One dial: DialRefused when the relay answered with an error,
+        DialUnknown when it may or may not have started the request,
+        DialCancelled when the stream was cancelled before the configure."""
+        websocket: aiohttp.ClientWebSocketResponse | None = None
+
+        async def establish() -> tuple[aiohttp.ClientWebSocketResponse, dict]:
+            nonlocal websocket
+            websocket = await self._session.ws_connect(
+                f"{self._origin}/v1/{kind}/stream",
+                headers={"Idempotency-Key": key},
+                max_msg_size=2 << 20,
+                heartbeat=15,
+            )
+            if cancelled():
+                # No configure went out, so no session started.
+                raise DialCancelled()
+            await websocket.send_str(text)
+            message = await websocket.receive()
+            if message.type is not aiohttp.WSMsgType.TEXT:
+                raise DialUnknown()
+            ready = _json(message)
+            if ready["type"] == "error":
+                refused = _error(ready)
+                # Only a well-formed code goes on: it names the cause in
+                # errors and logs.
+                raise DialRefused(
+                    refused.code or "error",
+                    refused.relay_retryable,  # type: ignore[attr-defined]
+                    refused,
+                )
+            route = ready.get("route")
+            if (
+                ready["type"] != "session.ready"
+                or not isinstance(ready.get("request_id"), str)
+                or not ready["request_id"]
+                or not isinstance(route, dict)
+                or route.get("provider") != provider
+                or route.get("model") != model
+            ):
+                raise GatewayError("Relay speech admission failed", retryable=False)
+            return websocket, ready
+
+        try:
+            return await asyncio.wait_for(establish(), self._setup_timeout)
+        except BaseException as error:
+            if websocket is not None:
+                await websocket.close()
+            if isinstance(error, GatewayError) and error.code and error.status:
+                if error.code.startswith("http_"):
+                    # No relay envelope: a proxy answered. A 5xx proves nothing
+                    # about the request behind it.
+                    if error.status >= 500:
+                        raise DialUnknown(error) from None
+                    raise
+                raise DialRefused(
+                    error.code, getattr(error, "relay_retryable", False), error
+                ) from None
+            if isinstance(error, aiohttp.WSServerHandshakeError):
+                # Answered without an upgrade (a proxy's 200, say): the plain
+                # path's error, which a first dial raises as is.
+                raise DialUnknown(
+                    GatewayError(
+                        "Relay speech handshake failed",
+                        source="relay",
+                        code=f"http_{error.status}",
+                        status=error.status,
+                        retryable=False,
+                    )
+                ) from None
+            if isinstance(
+                error,
+                (
+                    aiohttp.ClientError,
+                    ConnectionError,
+                    TimeoutError,
+                    asyncio.TimeoutError,
+                ),
+            ):
+                raise DialUnknown() from None
+            raise
+
 
 class RelaySpeechSession:
     """Native controls and events projected onto the shared speech interface."""
@@ -313,6 +534,7 @@ class RelaySpeechSession:
         self._websocket, self._kind, self.metadata = websocket, kind, metadata
         self._lock = asyncio.Lock()
         self._finishing = self._closed = self._reading = self._terminal = False
+        self._commit_sent_at: float | None = None
         self._text_limit, self._text_characters = text_limit, 0
 
     async def _send(self, value: dict[str, Any] | bytes) -> None:
@@ -347,6 +569,7 @@ class RelaySpeechSession:
     async def commit_audio(self) -> None:
         if self._kind != "stt":
             raise ValueError("Audio commit requires STT")
+        self._commit_sent_at = time.monotonic()
         await self._send({"type": "input.commit"})
 
     async def append_text(self, text: str) -> None:
@@ -400,6 +623,8 @@ class RelaySpeechSession:
                             "Relay speech ended without final usage", retryable=False
                         )
                     self._terminal = True
+                    if self._commit_sent_at is not None:
+                        _log.info("relay speech closed %.0f ms after commit", (time.monotonic() - self._commit_sent_at) * 1000)
                     yield CanonicalEvent(
                         type="usage.reported", data=payload.get("usage") or {}
                     )
