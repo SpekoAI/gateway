@@ -71,8 +71,10 @@ const (
 	// the same 16 KiB reserve for the multipart envelope.
 	BatchMaxAudioBytes25 int64 = batchRequestCeilingBytes25 - (16 << 10)
 	// BatchMaxDurationSeconds25 is the same reference's "shorter than 2 hours
-	// in audio duration". At 16 kHz mono it binds before the byte cap.
-	BatchMaxDurationSeconds25 int64 = 2 * 3600
+	// in audio duration", a second under it: the relay cuts job chunks at
+	// exactly this many seconds, and a two-hour chunk would be out of
+	// contract. At 16 kHz mono it binds before the byte cap.
+	BatchMaxDurationSeconds25 int64 = 2*3600 - 1
 
 	// officialHost is the regional Speech host family; resourceHost is the
 	// custom-subdomain family a Foundry resource answers on. Both are

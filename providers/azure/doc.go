@@ -103,8 +103,9 @@
 //   - phraseList takes up to 10,000 terms.
 //   - The MAI page no longer states file limits; it defers to the
 //     Transcriptions - Transcribe reference, "shorter than 2 hours in audio
-//     duration and smaller than 250 MB in size". The adapter holds 2.5 to
-//     those (BatchLimits) and leaves MAI-Transcribe-2 on its launch figures.
+//     duration and smaller than 250 MB in size". The adapter holds 2.5 under
+//     both (BatchLimits: 7,199 s, 250,000,000 bytes less the multipart
+//     reserve) and leaves MAI-Transcribe-2 on its launch figures.
 //   - The regions table's "Transcribe with MAI-Transcribe" column lists
 //     centralindia, centralus, eastus, northeurope, southeastasia,
 //     swedencentral, westeurope, westus and westus2; the catalog row names the

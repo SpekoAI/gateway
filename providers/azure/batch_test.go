@@ -449,7 +449,7 @@ func TestBatchSendsMAITranscribe25WithItsOwnLocales(t *testing.T) {
 // before it is sent.
 func TestBatchLimitsFollowTheModel(t *testing.T) {
 	t.Parallel()
-	if bytes, seconds := BatchLimits(Model25); bytes != 250_000_000-(16<<10) || seconds != 7_200 {
+	if bytes, seconds := BatchLimits(Model25); bytes != 250_000_000-(16<<10) || seconds != 7_199 {
 		t.Fatalf("BatchLimits(%s) = %d, %d", Model25, bytes, seconds)
 	}
 	for _, model := range []string{DefaultModel, "MAI-Transcribe-1.5", ""} {
