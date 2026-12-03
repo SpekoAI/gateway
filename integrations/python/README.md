@@ -178,6 +178,9 @@ own setting, from the Gateway's table (`providers/ttsoptions` `Neutral`):
 A speed outside the range becomes the nearest the provider takes. A provider
 or model that takes neither keeps its normal voice; the session is never
 refused for them. Explicit `provider_options` win key by key.
+`neutral_provider_options(provider, model, speed=..., instructions=...)`
+returns the same mapping for a request built by hand, such as a
+`RelayTTSClient.synthesize` request's `options.provider_options`.
 
 With the local Gateway, `TTS` keeps one Gateway session open in standby so a
 reply's first text does not wait for a session to open.

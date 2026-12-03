@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pytest
 
+import speko_gateway
 from speko_gateway._tts_neutral import MAX_INSTRUCTIONS, neutral_provider_options
 from speko_gateway.livekit import TTS
 
@@ -12,6 +13,10 @@ from speko_gateway.livekit import TTS
 class FakeClient:
     async def aclose(self) -> None:
         return None
+
+
+def test_the_mapping_is_public_for_requests_built_by_hand() -> None:
+    assert speko_gateway.neutral_provider_options is neutral_provider_options
 
 
 def test_speed_is_clamped_to_the_providers_range() -> None:

@@ -1,5 +1,6 @@
 """Framework integrations for the local Speko Gateway."""
 
+from ._tts_neutral import neutral_provider_options
 from .client import CanonicalEvent, GatewayClient, GatewayError, GatewaySession
 from .relay import (
     EvaluationAnswer,
@@ -26,4 +27,5 @@ __all__ = [
     "RelaySpeechClient",
     "RelaySpeechSession",
     "RelayTTSClient",
+    "neutral_provider_options",
 ]
