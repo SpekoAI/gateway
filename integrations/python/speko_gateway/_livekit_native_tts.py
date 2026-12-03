@@ -16,13 +16,14 @@ lends it to one reply at a time.
   commit and nothing disarms it, so it ends a stream that is idle that long
   with ``request_timeout``; the close has to come first.
 - Past ``max_input_characters`` the stream rotates between utterances.
-- A reply that is interrupted sends ``input.cancel`` for its own utterance and
-  leaves the stream open. The relay does not acknowledge a cancel, so events
-  of the cancelled utterance are dropped until the next ``utterance.started``.
-  A cancel before the first audio cannot be told apart from that next
-  utterance's start, so that stream gets the cancel and then a graceful
-  ``session.close`` (the edge reports the call's usage only to a closed stream)
-  and the next reply opens a new one.
+- A reply that is interrupted closes the stream: ``input.cancel`` for its
+  utterance, then a graceful ``session.close`` (the edge reports the stream's
+  usage only to a closed stream). The relay does not say when the provider has
+  finished cancelling, so only uninterrupted replies share a stream.
+- A stream holds the organization's TTS slot until it has closed, so its
+  replacement opens only after that.
+- Whitespace alone is held until text follows it: sent alone it would open a
+  provider utterance that nothing commits, and a close would wait on it.
 """
 
 from __future__ import annotations
@@ -63,10 +64,8 @@ class _Conn:
     def __init__(self, stream: LiveKitTTSStream, options: dict[str, Any]) -> None:
         self.stream, self.options = stream, options
         self.characters = 0
-        # idle | committed (no audio yet) | started (audio of the utterance)
-        self.phase = "idle"
-        self.appended = False
-        self.discard = False
+        # Text was appended and the audio of its utterance is not done.
+        self.busy = False
         self.dead = False
         self.sink: asyncio.Queue[Any] | None = None
         self.idle_timer: asyncio.TimerHandle | None = None
@@ -78,13 +77,8 @@ class _Conn:
     async def _read(self, events: AsyncIterator[LiveKitTTSEvent]) -> None:
         try:
             async for event in events:
-                if event.type == "audio.started":
-                    self.discard = False
-                    self.phase = "started"
-                elif self.discard:
-                    continue
-                elif event.type == "audio.done":
-                    self.phase = "idle"
+                if event.type == "audio.done":
+                    self.busy = False
                 if self.sink is not None:
                     self.sink.put_nowait(event)
             outcome: Any = GatewayError(
@@ -111,6 +105,14 @@ class _Conn:
         if not self.dead:
             try:
                 await asyncio.wait_for(self._end(cancel=cancel), _CLOSE_GRACE)
+            except asyncio.TimeoutError:
+                # The abrupt close below ends the stream without its usage report.
+                _logger.warning(
+                    "Speko Gateway TTS stream %s did not close within %g s; "
+                    "its usage receipt is lost",
+                    self.stream.session_id,
+                    _CLOSE_GRACE,
+                )
             except _CLOSE_ERRORS:
                 _logger.debug("Speko Gateway TTS stream did not close cleanly")
         try:
@@ -128,6 +130,7 @@ class NativeTTSReply:
         self._shared, self._conn = shared, conn
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         conn.sink = self._queue
+        self._space = ""
         self._released = False
 
     @property
@@ -139,25 +142,25 @@ class NativeTTSReply:
         return self._conn.stream.attempt_id
 
     async def append_text(self, text: str) -> None:
+        if not text.strip():
+            self._space += text
+            return
+        text, self._space = self._space + text, ""
         conn = self._conn
         limit = int(conn.options.get("max_input_characters") or 0)
         if (
             limit
             and conn.characters + len(text) > limit
             and conn.characters
-            and conn.phase == "idle"
-            and not conn.appended
+            and not conn.busy
         ):
             conn = self._conn = await self._shared._rotate(conn, self._queue)
-        # Whitespace alone is pending separator, never an utterance to cancel.
-        conn.appended = conn.appended or bool(text.strip())
+        conn.busy = True
         conn.characters += len(text)
         await conn.stream.append_text(text)
 
     async def commit(self) -> None:
-        conn = self._conn
-        conn.phase, conn.appended = "committed", False
-        await conn.stream.commit()
+        await self._conn.stream.commit()
 
     async def finish(self) -> None:
         """End this reply's events. The stream stays open for the next one."""
@@ -183,7 +186,6 @@ class NativeTTS:
         self._client = client
         self._lock = asyncio.Lock()
         self._conn: _Conn | None = None
-        self._cancel: asyncio.Task[None] | None = None
         self._closing: set[asyncio.Task[None]] = set()
         self._closed = False
 
@@ -193,8 +195,6 @@ class NativeTTS:
         try:
             if self._closed:
                 raise GatewayError("Relay speech session is closed", retryable=False)
-            if self._cancel is not None:
-                await asyncio.wait({self._cancel})
             conn = self._conn
             if conn is not None and (conn.dead or conn.options != options):
                 self._retire(conn)
@@ -209,6 +209,9 @@ class NativeTTS:
             raise
 
     async def _open(self, options: dict[str, Any]) -> _Conn:
+        # A closing stream holds the organization's TTS slot until it has closed.
+        if self._closing:
+            await asyncio.wait(self._closing)
         stream = await LiveKitTTSBridge(self._client, **options).start()
         return _Conn(stream, options)
 
@@ -222,27 +225,16 @@ class NativeTTS:
         try:
             if conn.dead or self._closed:
                 return
-            if conn.appended or conn.phase != "idle":
-                if conn.phase == "committed":
-                    self._retire(conn, cancel=True)
-                    return
-                conn.discard = conn.phase == "started"
-                conn.phase, conn.appended = "idle", False
-                self._cancel = asyncio.create_task(self._send_cancel(conn))
-                self._cancel.add_done_callback(_retrieve)
-            conn.sink = None
+            if conn.busy:
+                # Interrupted: nothing says when the provider has cancelled.
+                self._retire(conn, cancel=True)
+                return
             conn.idle_timer = asyncio.get_running_loop().call_later(
                 _IDLE_CLOSE, self._retire_idle, conn
             )
         finally:
             conn.sink = None
             self._lock.release()
-
-    async def _send_cancel(self, conn: _Conn) -> None:
-        try:
-            await conn.stream.cancel()
-        except _CLOSE_ERRORS:
-            conn.dead = True
 
     def _retire_idle(self, conn: _Conn) -> None:
         if conn is self._conn and not self._lock.locked():
@@ -259,8 +251,6 @@ class NativeTTS:
 
     async def aclose(self) -> None:
         self._closed = True
-        if self._cancel is not None:
-            await asyncio.wait({self._cancel})
         if self._conn is not None:
             self._retire(self._conn)
         if self._closing:

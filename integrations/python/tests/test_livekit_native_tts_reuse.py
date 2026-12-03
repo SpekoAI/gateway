@@ -20,7 +20,6 @@ PCM = {name: bytes([value, 0]) * 480 for name, value in (("one", 1), ("two", 2))
 # frames of 200 ms (4,800 samples at 24 kHz): audio heard mid-utterance needs
 # more than two frames to reach the reader before the utterance is done.
 HELD = PCM["one"] * 30
-STALE = b"\x09\x00" * 480
 
 
 class Relay:
@@ -33,8 +32,12 @@ class Relay:
         silent_start: bool = False,
         kill_idle_after: float = 0,
         ignore_close: bool = False,
+        one_slot: bool = False,
     ) -> None:
         self.ignore_close = ignore_close
+        self.one_slot = one_slot
+        self.active = 0
+        self.refused = 0
         self.texts: list[list[str]] = []
         self.kill_idle_after = kill_idle_after
         self.killed = 0
@@ -51,6 +54,25 @@ class Relay:
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         await ws.receive_json()
+        if self.one_slot and self.active:
+            # The stream before still holds the organization's only TTS slot.
+            self.refused += 1
+            await ws.send_json(
+                {
+                    "type": "error",
+                    "error": {"code": "concurrency_exhausted", "retryable": True},
+                }
+            )
+            await ws.close()
+            return ws
+        self.active += 1
+        try:
+            await self.serve(ws)
+        finally:
+            self.active -= 1
+        return ws
+
+    async def serve(self, ws: web.WebSocketResponse) -> None:
         self.connections += 1
         controls: list[str] = []
         self.controls.append(controls)
@@ -65,7 +87,7 @@ class Relay:
                 "route": {"provider": "fixture", "model": "fixture-model"},
             }
         )
-        sequence, late = 0, False
+        sequence = 0
         killer: asyncio.Task[None] | None = None
 
         async def kill() -> None:
@@ -95,25 +117,19 @@ class Relay:
                         await ws.send_bytes(HELD)
                     self.first_audio.set()
                     continue
-                if late:
-                    # Audio of the cancelled utterance still on its way.
-                    late = False
-                    await ws.send_bytes(STALE)
-                    await ws.send_json({"type": "utterance.done", "sequence": 1})
                 sequence += 1
                 await ws.send_json({"type": "utterance.started", "sequence": sequence})
                 await ws.send_bytes(PCM["two" if self.commits > 1 else "one"])
                 await ws.send_json({"type": "utterance.done", "sequence": sequence})
                 if self.kill_idle_after:
                     killer = asyncio.create_task(kill())
-            elif control["type"] == "input.cancel" and self.hold_first:
-                # The relay does not acknowledge a cancel.
-                late = True
             elif control["type"] == "session.close" and not self.ignore_close:
+                if self.one_slot:
+                    # The slot is held until the provider has closed.
+                    await asyncio.sleep(0.05)
                 self.closed[index] = True
                 await ws.send_json({"type": "session.closed", "usage": {}})
                 await ws.close()
-        return ws
 
 
 @asynccontextmanager
@@ -242,7 +258,7 @@ def test_the_close_grace_ends_before_the_agent_workers_teardown_bound() -> None:
 
 
 async def test_a_close_the_relay_never_answers_ends_within_the_grace(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(native_tts, "_CLOSE_GRACE", 0.2)
     relay = Relay(ignore_close=True)
@@ -252,6 +268,10 @@ async def test_a_close_the_relay_never_answers_ends_within_the_grace(
         await asyncio.wait_for(model.aclose(), 2)
         assert asyncio.get_running_loop().time() - started < 1.0
         assert relay.controls[0][-1] == "session.close"
+        # The abrupt close loses the stream's receipt, so it is not silent.
+        assert [r.levelname for r in caplog.records if "TTS stream" in r.message] == [
+            "WARNING"
+        ]
 
 
 @pytest.mark.parametrize("ending", ["\n", " ", ".  \n"])
@@ -261,66 +281,95 @@ async def test_a_reply_ending_in_whitespace_sends_no_cancel(ending: str) -> None
         assert PCM["one"] in await speak(model, f"hello there.{ending}")
         assert PCM["two"] in await speak(model, "again")
         await model.aclose()
-        # Every character is sent; the separator is never cancelled away.
-        assert "".join(relay.texts[0]) == f"hello there.{ending}again"
+        # Whitespace that no text follows is never sent, so nothing is left to cancel.
+        assert "".join(relay.texts[0]) == f"hello there.{ending}".rstrip() + "again"
         assert "input.cancel" not in relay.controls[0]
         assert relay.connections == 1
 
 
-async def test_a_reply_released_with_uncommitted_text_is_cancelled() -> None:
+async def test_whitespace_is_sent_with_the_text_that_follows_it() -> None:
     relay = Relay()
     async with model_on(relay) as model:
         reply = await model._native.acquire(model._session_options())
-        await reply.append_text("   ")
-        await reply.append_text("half a sentence")
+        await reply.append_text(" \n")
+        await reply.append_text("hello")
+        await reply.append_text(" ")
         reply.release()
-        await until(lambda: "input.cancel" in relay.controls[0])
-        assert relay.connections == 1
-        assert "session.close" not in relay.controls[0]
+        await model.aclose()
+        assert relay.texts[0] == [" \nhello"]
 
 
-async def test_a_released_reply_with_only_whitespace_is_not_cancelled() -> None:
+async def test_a_reply_of_whitespace_alone_sends_nothing() -> None:
     relay = Relay()
     async with model_on(relay) as model:
         reply = await model._native.acquire(model._session_options())
         await reply.append_text(" \n")
         reply.release()
-        await asyncio.sleep(0.05)
-        assert relay.controls[0] == ["input.append"]
+        await model.aclose()
+        assert relay.controls[0] == ["session.close"]
 
 
-async def test_barge_in_cancels_only_the_utterance_and_keeps_the_stream() -> None:
-    relay = Relay(hold_first=True)
+async def interrupt(model: TTS, relay: Relay, *, heard: bool) -> None:
+    """The caller talks over the first reply, after or before its first audio."""
+    first = model.stream(conn_options=APIConnectOptions(max_retry=0))
+    first.push_text("hello there")
+    first.end_input()
+    if heard:
+        await asyncio.wait_for(asyncio.create_task(anext(first)), 3)
+    await asyncio.wait_for(relay.first_audio.wait(), 3)
+    await first.aclose()
+
+
+@pytest.mark.parametrize("heard", [True, False], ids=["mid-audio", "before-audio"])
+async def test_barge_in_closes_the_stream_and_the_next_reply_opens_a_new_one(
+    heard: bool,
+) -> None:
+    relay = Relay(hold_first=True, silent_start=not heard)
     async with model_on(relay) as model:
-        first = model.stream(conn_options=APIConnectOptions(max_retry=0))
-        first.push_text("hello there")
-        first.end_input()
-        heard = asyncio.create_task(anext(first))
-        await asyncio.wait_for(relay.first_audio.wait(), 3)
-        await asyncio.wait_for(heard, 3)
-        await first.aclose()  # the caller talks over the reply
-        await until(lambda: "input.cancel" in relay.controls[0])
-        # Late audio of the cancelled utterance never reaches the next reply.
-        audio = await speak(model)
-        assert STALE not in audio and PCM["one"] not in audio
-        assert PCM["two"] in audio
-        assert relay.connections == 1
-        assert "session.close" not in relay.controls[0]
-
-
-async def test_barge_in_before_any_audio_does_not_reuse_an_unclear_stream() -> None:
-    relay = Relay(hold_first=True, silent_start=True)
-    async with model_on(relay) as model:
-        first = model.stream(conn_options=APIConnectOptions(max_retry=0))
-        first.push_text("hello there")
-        first.end_input()
-        await asyncio.wait_for(relay.first_audio.wait(), 3)
-        await first.aclose()
-        # The cancel is sent and the stream closed gracefully, so its usage is reported.
+        await interrupt(model, relay, heard=heard)
+        # The utterance is cancelled and the stream closed gracefully, so its
+        # usage is reported.
         await until(lambda: relay.closed[0])
         assert relay.controls[0][-2:] == ["input.cancel", "session.close"]
-        assert PCM["two"] in await speak(model)
+        audio = await speak(model)
+        assert PCM["two"] in audio and PCM["one"] not in audio
         assert relay.connections == 2
+        assert "input.cancel" not in relay.controls[1]
+
+
+async def test_a_reply_released_with_uncommitted_text_closes_the_stream() -> None:
+    relay = Relay()
+    async with model_on(relay) as model:
+        reply = await model._native.acquire(model._session_options())
+        await reply.append_text("half a sentence")
+        reply.release()
+        await until(lambda: relay.closed[0])
+        assert relay.controls[0] == ["input.append", "input.cancel", "session.close"]
+        assert PCM["one"] in await speak(model)
+        assert relay.connections == 2
+
+
+@pytest.mark.parametrize("how", ["rotation", "options", "barge-in", "idle-close"])
+async def test_a_replacement_opens_only_after_the_old_stream_freed_its_slot(
+    monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    monkeypatch.setattr(native_tts, "_IDLE_CLOSE", 0.05 if how == "idle-close" else 999)
+    relay = Relay(one_slot=True, hold_first=how == "barge-in")
+    limit = {"max_input_characters": 15} if how == "rotation" else {}
+    async with model_on(relay, **limit) as model:
+        if how == "barge-in":
+            await interrupt(model, relay, heard=True)
+        else:
+            await speak(model)
+        if how == "options":
+            model.update_options(voice="another")
+        if how == "idle-close":
+            await until(lambda: "session.close" in relay.controls[0])
+        # A second admission while the first holds the slot would be refused.
+        assert PCM["two"] in await speak(model)
+        assert relay.refused == 0
+        assert relay.connections == 2
+        assert relay.closed[0]
 
 
 async def test_the_stream_rotates_before_exceeding_its_character_limit() -> None:

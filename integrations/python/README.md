@@ -202,16 +202,20 @@ stream's lease itself.
   skips the open and a later one opens a new stream as before.
 - Before a reply would pass `max_input_characters` on one stream, the stream
   closes between utterances and the reply continues on a new one.
-- When the caller interrupts a reply, only that utterance is cancelled
-  (`input.cancel`) and the stream stays open. The relay does not acknowledge
-  a cancel, so audio of the cancelled utterance is dropped until the next
-  `utterance.started`. A cancel before the utterance's first audio is sent
-  and then the stream is closed with `session.close` (so its usage is
-  reported), because that utterance's start could not be told from the next
-  one's. The next reply opens a new stream.
+- When the caller interrupts a reply, the stream closes: the utterance is
+  cancelled (`input.cancel`), then `session.close` ends the stream so its
+  usage is reported. The next reply opens a new stream. The relay does not
+  say when a provider has finished cancelling, so only uninterrupted replies
+  share a stream.
+- A stream holds the organization's TTS slot until it has closed, so the
+  stream that replaces it opens only after that: after an interruption, an
+  idle close, an option change and at the character limit.
+- Whitespace alone is sent only with the text that follows it. A reply's
+  trailing whitespace is not sent.
 - A closing stream waits up to 2 seconds in all for the relay's terminal
   frame, so a slow close ends before an agent worker's own 5-second
-  teardown bound.
+  teardown bound. A close that times out drops the connection, loses the
+  stream's usage receipt and logs a warning.
 - Replies share the stream one at a time. A reply waits for the previous one
   to let go.
 - `aclose()` ends the stream with `session.close`. Until then the stream is
