@@ -3,6 +3,8 @@ package protocol
 import (
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // TtsOptions carries per-provider synthesis settings: the vendor's OWN knobs,
@@ -22,6 +24,72 @@ const (
 	maxTtsOptionProviders = 8
 	maxTtsOptionKeys      = 16
 )
+
+// TtsInstructionsKey is a provider's voice direction (OpenAI's instructions,
+// Gemini's style). Unlike any other setting it is free text: up to
+// MaxTtsInstructions characters, line breaks and tabs allowed. Twin of
+// relayapi's.
+const (
+	TtsInstructionsKey = "instructions"
+	MaxTtsInstructions = 4096
+)
+
+// ValidTtsInstructions reports whether text may be sent as instructions.
+func ValidTtsInstructions(text string) bool {
+	return utf8.RuneCountInString(text) <= MaxTtsInstructions && !strings.ContainsFunc(text, func(r rune) bool {
+		return unicode.IsControl(r) && r != '\n' && r != '\t'
+	})
+}
+
+// TtsNeutral is how a provider takes the provider-neutral speed and
+// instructions an SDK offers: which of its settings each becomes, the range
+// it accepts, and on which models. A nil field: the provider takes no such
+// setting. The SDKs mirror these (providers/ttsoptions Neutral).
+type TtsNeutral struct {
+	Speed        *TtsNeutralSpeed        `json:"speed,omitempty"`
+	Instructions *TtsNeutralInstructions `json:"instructions,omitempty"`
+}
+
+// TtsNeutralModels names models by prefix: Models empty means every model,
+// and a model matching ExceptModels never takes the setting.
+type TtsNeutralModels struct {
+	Models       []string `json:"models,omitempty"`
+	ExceptModels []string `json:"except_models,omitempty"`
+}
+
+// TtsNeutralSpeed is a speaking rate as a multiple of normal (1.1 is 10%
+// faster), sent as Key and clamped to Min..Max.
+type TtsNeutralSpeed struct {
+	Key string  `json:"key"`
+	Min float64 `json:"min"`
+	Max float64 `json:"max"`
+	TtsNeutralModels
+}
+
+// TtsNeutralInstructions is a voice direction, sent as Key.
+type TtsNeutralInstructions struct {
+	Key string `json:"key"`
+	TtsNeutralModels
+}
+
+// Serves reports whether model takes the setting.
+func (m TtsNeutralModels) Serves(model string) bool {
+	model = strings.TrimSpace(model)
+	for _, prefix := range m.ExceptModels {
+		if strings.HasPrefix(model, prefix) {
+			return false
+		}
+	}
+	if len(m.Models) == 0 {
+		return true
+	}
+	for _, prefix := range m.Models {
+		if strings.HasPrefix(model, prefix) {
+			return true
+		}
+	}
+	return false
+}
 
 // reservedTtsOptionKeys are settings the gateway itself owns: the model, the
 // voice, the language and the output format are routing and media decisions,
@@ -85,7 +153,11 @@ func (o *TtsOptions) Normalize() error {
 			if _, reserved := reservedTtsOptionKeys[folded]; reserved {
 				return fmt.Errorf("tts options: provider_options.%s.%s is owned by the gateway and cannot be forwarded", name, folded)
 			}
-			if err := validateOptionScalar("tts options", name, folded, value); err != nil {
+			if folded == TtsInstructionsKey {
+				if text, ok := value.(string); !ok || !ValidTtsInstructions(text) {
+					return fmt.Errorf("tts options: provider_options.%s.%s must be a string of at most %d characters with no control characters but line breaks and tabs", name, folded, MaxTtsInstructions)
+				}
+			} else if err := validateOptionScalar("tts options", name, folded, value); err != nil {
 				return err
 			}
 			kept[folded] = value

@@ -65,6 +65,7 @@ from ._livekit_native_tts import NativeTTS, NativeTTSReply
 from ._livekit_native_turns import NativeTurnPolicy
 from ._livekit_tts_text import NativeTextBuffer
 from ._speech_client import SpeechClient
+from ._tts_neutral import neutral_provider_options
 from ._voice import CredentialSource, stt_options_payload, tts_options_payload
 from .client import CanonicalEvent, GatewayClient, GatewayError
 from .probe import report_leg as _report_probe_leg
@@ -1319,6 +1320,11 @@ class TTS(tts.TTS):
     With ``standby_sessions=0``, each reply opens its session at its first text.
     The default is one standby for GatewayClient and zero for RelaySpeechClient;
     native speech preopens provider admissions only with explicit opt-in.
+
+    ``speed`` (a multiple of the normal rate) and ``instructions`` (how to
+    speak) are provider-neutral: they become the routed provider's own setting,
+    clamped to its range, and a provider that takes neither keeps its normal
+    voice. They need a concrete ``provider`` and ``model``.
     """
 
     def __init__(
@@ -1334,6 +1340,8 @@ class TTS(tts.TTS):
         credential_source: CredentialSource = "auto",
         provider_options: Mapping[str, Mapping[str, Any]] | None = None,
         standby_sessions: int | None = None,
+        speed: float | None = None,
+        instructions: str = "",
     ) -> None:
         if standby_sessions is not None and standby_sessions < 0:
             raise ValueError("standby_sessions must not be negative")
@@ -1360,7 +1368,12 @@ class TTS(tts.TTS):
         self._provider_name = provider
         self._max_input_characters = max_input_characters
         self._credential_source = credential_source
-        self._tts_options = tts_options_payload(provider_options=provider_options)
+        # Provider-neutral settings, sent as the routed provider's own
+        # (_tts_neutral.py); explicit provider_options win key by key.
+        self._neutral = neutral_provider_options(
+            provider, model, speed=speed, instructions=instructions
+        )
+        self._tts_options = self._options_payload(provider_options)
         self._streams: weakref.WeakSet[SynthesisStream] = weakref.WeakSet()
         self._standby_sessions = standby_sessions
         self._standbys: dict[_TTSSession, asyncio.TimerHandle] = {}
@@ -1402,7 +1415,7 @@ class TTS(tts.TTS):
         if is_given(voice):
             self._voice = voice
         if is_given(provider_options):
-            self._tts_options = tts_options_payload(provider_options=provider_options)
+            self._tts_options = self._options_payload(provider_options)
         options = self._session_options()
         if any(session.options != options for session in self._standbys):
             self._fill_standbys()
@@ -1443,6 +1456,14 @@ class TTS(tts.TTS):
         await self._release_standbys()
         if self._owns_client:
             await self._client.aclose()
+
+    def _options_payload(
+        self, provider_options: Mapping[str, Mapping[str, Any]] | None
+    ) -> dict[str, Any] | None:
+        merged = {name: dict(settings) for name, settings in self._neutral.items()}
+        for name, settings in (provider_options or {}).items():
+            merged.setdefault(name, {}).update(settings)
+        return tts_options_payload(provider_options=merged)
 
     def _session_options(self) -> dict[str, Any]:
         return {

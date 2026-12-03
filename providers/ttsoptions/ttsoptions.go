@@ -11,11 +11,30 @@ import (
 	"github.com/SpekoAI/gateway/protocol"
 	"github.com/SpekoAI/gateway/providers/cartesia"
 	"github.com/SpekoAI/gateway/providers/elevenlabs"
+	"github.com/SpekoAI/gateway/providers/gemini"
+	"github.com/SpekoAI/gateway/providers/openai"
 )
 
 var validators = map[string]func(model string, settings map[string]any) error{
 	"cartesia":   cartesia.ValidateTTSOptions,
 	"elevenlabs": elevenlabs.ValidateTTSOptions,
+	"gemini":     gemini.ValidateTTSOptions,
+	"openai":     openai.ValidateTTSOptions,
+}
+
+// Neutral is how each provider takes a provider-neutral speed and
+// instructions: the SDKs turn those into this provider's own setting for the
+// routed provider, clamped to its range, and leave them off a provider or model
+// that takes none. The Python SDK mirrors this table in
+// integrations/python/speko_gateway/tts_neutral.json; a test fails when the
+// two differ.
+func Neutral() map[string]protocol.TtsNeutral {
+	return map[string]protocol.TtsNeutral{
+		"cartesia":   cartesia.TTSNeutral,
+		"elevenlabs": elevenlabs.TTSNeutral,
+		"gemini":     gemini.TTSNeutral,
+		"openai":     openai.TTSNeutral,
+	}
 }
 
 // Accepts reports whether any route of this provider takes settings. A

@@ -22,6 +22,11 @@ func TestTTSOptionsValidation(t *testing.T) {
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid options refused: %v", err)
 	}
+	// Instructions are free text: longer than any other setting, with line breaks and tabs.
+	directed := relayapi.TTSOptions{ProviderOptions: map[string]map[string]any{"openai": {"instructions": strings.Repeat("Speak warmly.\n\t", 200)}}}
+	if err := directed.Validate(); err != nil {
+		t.Fatalf("instructions refused: %v", err)
+	}
 	for _, test := range []struct {
 		name    string
 		options relayapi.TTSOptions
@@ -35,6 +40,8 @@ func TestTTSOptionsValidation(t *testing.T) {
 		{"padded reserved setting", relayapi.TTSOptions{ProviderOptions: map[string]map[string]any{"elevenlabs": {" text ": "x"}}}, "no surrounding spaces"},
 		{"reserved setting", relayapi.TTSOptions{ProviderOptions: map[string]map[string]any{"elevenlabs": {"model_id": "eleven_v3"}}}, "owned by the relay"},
 		{"nested value", relayapi.TTSOptions{ProviderOptions: map[string]map[string]any{"elevenlabs": {"voice_settings": map[string]any{"stability": 0.4}}}}, "provider_options.elevenlabs.voice_settings"},
+		{"long instructions", relayapi.TTSOptions{ProviderOptions: map[string]map[string]any{"openai": {"instructions": strings.Repeat("x", relayapi.MaxTTSInstructions+1)}}}, "at most 4096"},
+		{"instructions as a number", relayapi.TTSOptions{ProviderOptions: map[string]map[string]any{"gemini": {"instructions": 4.0}}}, "provider_options.gemini.instructions"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()

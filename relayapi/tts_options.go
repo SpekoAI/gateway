@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // TTSOptions carries caller synthesis options for both TTS surfaces: the
@@ -52,6 +54,21 @@ const (
 	MaxTTSOptionProviders = 8
 	MaxTTSOptionKeys      = 16
 )
+
+// TTSInstructionsKey is a provider's voice direction (OpenAI's instructions,
+// Gemini's style): free text up to MaxTTSInstructions characters, line breaks
+// and tabs allowed. Twin of protocol.TtsInstructionsKey.
+const (
+	TTSInstructionsKey = "instructions"
+	MaxTTSInstructions = 4096
+)
+
+// ValidTTSInstructions reports whether text may be sent as instructions.
+func ValidTTSInstructions(text string) bool {
+	return utf8.RuneCountInString(text) <= MaxTTSInstructions && !strings.ContainsFunc(text, func(r rune) bool {
+		return unicode.IsControl(r) && r != '\n' && r != '\t'
+	})
+}
 
 // reservedTTSOptionKeys are settings the relay itself owns. Each would let a
 // vendor setting override what routing, billing, or the audio contract
@@ -114,7 +131,11 @@ func (o *TTSOptions) Validate() error {
 			if _, reserved := reservedTTSOptionKeys[key]; reserved {
 				return fmt.Errorf("provider_options.%s.%s: is owned by the relay and cannot be forwarded", provider, key)
 			}
-			if err := validateSTTOptionValue(provider, key, value); err != nil {
+			if key == TTSInstructionsKey {
+				if text, ok := value.(string); !ok || !ValidTTSInstructions(text) {
+					return fmt.Errorf("provider_options.%s.%s: must be a string of at most %d characters with no control characters but line breaks and tabs", provider, key, MaxTTSInstructions)
+				}
+			} else if err := validateSTTOptionValue(provider, key, value); err != nil {
 				return err
 			}
 		}

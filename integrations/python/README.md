@@ -163,6 +163,22 @@ await session.start(
 for the next reply. A setting the routed model cannot honor is refused before
 the session opens.
 
+`TTS(speed=..., instructions=...)` are provider-neutral and need a concrete
+`provider` and `model`. `speed` is a multiple of the normal rate (1.1 is 10%
+faster); `instructions` say how to speak. Each becomes the routed provider's
+own setting, from the Gateway's table (`providers/ttsoptions` `Neutral`):
+
+| Provider | `speed` | `instructions` |
+| --- | --- | --- |
+| Cartesia | `speed`, 0.6 to 1.5, sonic-3 and newer | none |
+| ElevenLabs | `speed`, 0.7 to 1.2, not on eleven_v3 or eleven_v4 | none |
+| OpenAI | none | `instructions`, not on tts-1 or tts-1-hd |
+| Gemini | none | `instructions`: the 3.8 models take them as the speech style, the preview as a prefix |
+
+A speed outside the range becomes the nearest the provider takes. A provider
+or model that takes neither keeps its normal voice; the session is never
+refused for them. Explicit `provider_options` win key by key.
+
 With the local Gateway, `TTS` keeps one Gateway session open in standby so a
 reply's first text does not wait for a session to open.
 
