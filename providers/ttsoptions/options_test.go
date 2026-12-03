@@ -45,6 +45,11 @@ func TestTheOptionTableAgreesWithEachValidator(t *testing.T) {
 			return Validate(provider, model, &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{provider: {key: value}}})
 		}
 		assertNamesExactly(t, provider, options, ask)
+		for key := range options {
+			if !slices.Contains(probeKeys, key) {
+				t.Fatalf("%s.%s is missing from probeKeys", provider, key)
+			}
+		}
 		for _, key := range probeKeys {
 			option, listed := options[key]
 			for _, model := range probeModels {
