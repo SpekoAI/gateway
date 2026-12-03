@@ -263,6 +263,21 @@ async def test_the_idle_close_comes_before_the_relay_would_end_the_stream(
         assert relay.connections == 2
 
 
+async def test_a_reply_that_sent_nothing_leaves_one_idle_timer_running() -> None:
+    async with model_on(Relay()) as model:
+        await speak(model)
+        await until(lambda: model._native._conn.idle_timer is not None)
+        conn, armed = model._native._conn, model._native._conn.idle_timer
+        # A reply takes the stream at its first token and is interrupted before a full piece.
+        stream = model.stream(conn_options=APIConnectOptions(max_retry=0))
+        stream.push_text("hello")
+        await until(model._native._lock.locked)
+        await stream.aclose()
+        await until(lambda: not model._native._lock.locked())
+        assert model._native._conn is conn and conn.idle_timer is armed
+        assert not armed.cancelled()
+
+
 async def test_the_real_idle_timer_is_armed_under_the_relays_inactivity_timeout() -> (
     None
 ):

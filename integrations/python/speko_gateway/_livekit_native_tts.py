@@ -150,6 +150,7 @@ class NativeTTSReply:
         conn = self._conn
         if conn.idle_timer is not None:
             conn.idle_timer.cancel()
+            conn.idle_timer = None
         limit = int(conn.options.get("max_input_characters") or 0)
         # The idle bound closed it while this reply had sent nothing, or it is full.
         if conn is not self._shared._conn or (
@@ -234,9 +235,11 @@ class NativeTTS:
                 # Interrupted: nothing says when the provider has cancelled.
                 self._retire(conn, cancel=True)
                 return
-            conn.idle_timer = asyncio.get_running_loop().call_later(
-                _IDLE_CLOSE, self._retire_idle, conn
-            )
+            # A reply that sent nothing leaves the bound of the last one running.
+            if conn.idle_timer is None:
+                conn.idle_timer = asyncio.get_running_loop().call_later(
+                    _IDLE_CLOSE, self._retire_idle, conn
+                )
         finally:
             conn.sink = None
             self._lock.release()
