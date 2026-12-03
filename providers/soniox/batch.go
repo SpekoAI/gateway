@@ -200,6 +200,7 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 
 	// Step 3: poll.
 	var final batchJob
+	var finalBody []byte
 	err = batchhttp.Poll(ctx, a.pollInterval, func(ctx context.Context) (bool, error) {
 		poll, err := http.NewRequestWithContext(ctx, http.MethodGet, statusURL.String(), nil)
 		if err != nil {
@@ -215,7 +216,7 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 		}
 		switch current.Status {
 		case "completed":
-			final = current
+			final, finalBody = current, polled.Body
 			return true, nil
 		case "error":
 			failure := batchhttp.Failed(batchExtensionID, current.ErrorMessage)
@@ -231,16 +232,25 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 		return nil, err
 	}
 
+	// Soniox has finished the job, so it has metered the audio: from here on
+	// every return carries the job's billing report, a failed transcript
+	// fetch included. Earlier failures return none, because Soniox reported
+	// no processed duration for them.
+	billing := batchObservation(model, job.ID, finalBody)
+	failed := func(err error) (*runtimepkg.BatchTranscription, error) {
+		return &runtimepkg.BatchTranscription{Billing: billing, ProviderRequestID: job.ID}, err
+	}
+
 	// Step 4: fetch the transcript.
 	transcriptURL := statusURL
 	transcriptURL.Path += "/transcript"
 	fetch, err := http.NewRequestWithContext(ctx, http.MethodGet, transcriptURL.String(), nil)
 	if err != nil {
-		return nil, err
+		return failed(err)
 	}
 	fetched, err := exchange(fetch)
 	if err != nil {
-		return nil, err
+		return failed(err)
 	}
 	var transcript struct {
 		Text   string `json:"text"`
@@ -256,9 +266,10 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 		} `json:"tokens"`
 	}
 	if err := batchhttp.DecodeJSON(fetched.Body, &transcript); err != nil {
-		return nil, err
+		return failed(err)
 	}
 	result := &runtimepkg.BatchTranscription{
+		Billing:           billing,
 		Text:              strings.TrimSpace(transcript.Text),
 		DurationMS:        final.AudioDurationMS,
 		ProviderRequestID: job.ID,
