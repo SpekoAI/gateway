@@ -14,7 +14,8 @@ lends it to one reply at a time.
 - An idle stream closes after ``_IDLE_CLOSE`` seconds and the next reply
   reopens it. The relay's own progress timer (30 s) is armed by the first
   commit and nothing disarms it, so it ends a stream that is idle that long
-  with ``request_timeout``; the close has to come first.
+  with ``request_timeout``; the close has to come first. A reply that holds
+  the stream stops the bound only when it sends text.
 - Past ``max_input_characters`` the stream rotates between utterances.
 - A reply that is interrupted closes the stream: ``input.cancel`` for its
   utterance, then a graceful ``session.close`` (the edge reports the stream's
@@ -147,8 +148,11 @@ class NativeTTSReply:
             return
         text, self._space = self._space + text, ""
         conn = self._conn
+        if conn.idle_timer is not None:
+            conn.idle_timer.cancel()
         limit = int(conn.options.get("max_input_characters") or 0)
-        if (
+        # The idle bound closed it while this reply had sent nothing, or it is full.
+        if conn is not self._shared._conn or (
             limit
             and conn.characters + len(text) > limit
             and conn.characters
@@ -201,8 +205,6 @@ class NativeTTS:
                 conn = None
             if conn is None:
                 conn = self._conn = await self._open(options)
-            if conn.idle_timer is not None:
-                conn.idle_timer.cancel()
             return NativeTTSReply(self, conn)
         except BaseException:
             self._lock.release()
@@ -216,14 +218,17 @@ class NativeTTS:
         return _Conn(stream, options)
 
     async def _rotate(self, old: _Conn, sink: asyncio.Queue[Any]) -> _Conn:
-        self._retire(old)
+        if self._closed:
+            raise GatewayError("Relay speech session is closed", retryable=False)
+        if self._conn is old:
+            self._retire(old)
         conn = self._conn = await self._open(old.options)
         conn.sink = sink
         return conn
 
     def _release(self, conn: _Conn) -> None:
         try:
-            if conn.dead or self._closed:
+            if conn.dead or self._closed or conn is not self._conn:
                 return
             if conn.busy:
                 # Interrupted: nothing says when the provider has cancelled.
@@ -237,7 +242,8 @@ class NativeTTS:
             self._lock.release()
 
     def _retire_idle(self, conn: _Conn) -> None:
-        if conn is self._conn and not self._lock.locked():
+        # Also under a reply that has sent nothing: the relay's timer still runs.
+        if conn is self._conn and not conn.busy:
             self._retire(conn)
 
     def _retire(self, conn: _Conn, *, cancel: bool = False) -> None:

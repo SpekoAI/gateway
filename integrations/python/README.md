@@ -169,7 +169,7 @@ reply's first text does not wait for a session to open.
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `standby_sessions` | `1` with `GatewayClient`, `0` with `RelaySpeechClient` | Sessions kept open ahead of the next reply. `0` opens each session at the reply's first text. With `RelaySpeechClient`, `0` keeps one stream for all replies (below); more than `0` opens a stream per reply |
-| `max_input_characters` | `10000` | Character limit of one reply, about ten minutes of speech. The Gateway refuses text past it and the reply fails |
+| `max_input_characters` | `10000` | Characters one session is admitted for, about ten minutes of speech. With a session per reply, the Gateway refuses text past it and the reply fails. With one stream for all replies, the stream closes between utterances before it would pass the limit and the reply goes on a new one, so a reply is not cut at it |
 
 - LiveKit calls `prewarm()` when the agent starts, which opens the standby.
   Each reply opens the next one.

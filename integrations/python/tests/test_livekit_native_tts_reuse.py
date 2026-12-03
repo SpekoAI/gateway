@@ -224,6 +224,30 @@ async def test_a_stream_idle_too_long_is_reopened_for_the_next_reply(
         assert relay.commits == 2
 
 
+async def test_a_reply_that_sends_nothing_within_the_idle_bound_speaks_on_a_new_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(native_tts, "_IDLE_CLOSE", 0.05)
+    relay = Relay()
+    async with model_on(relay) as model:
+        await speak(model)
+        stream = model.stream(conn_options=APIConnectOptions(max_retry=0))
+        try:
+            # The reply takes the stream at its first token, then its text stalls.
+            stream.push_text("hello")
+            await until(lambda: relay.closed == [True])
+            stream.push_text(" there")
+            stream.end_input()
+
+            async def audio() -> bytes:
+                return b"".join([bytes(e.frame.data) async for e in stream])
+
+            assert PCM["two"] in await asyncio.wait_for(audio(), 5)
+        finally:
+            await stream.aclose()
+        assert relay.connections == 2 and relay.commits == 2
+
+
 async def test_the_idle_close_comes_before_the_relay_would_end_the_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
