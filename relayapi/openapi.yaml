@@ -1,5 +1,5 @@
-# json-mirror: openapi.json sha256:6f3ee06566d9c5c9e5c8509c8089b0bec8f4ac5b603193c30b7414ef8e3b028f
-# yaml-body: sha256:ec83ad38cfd09b3b7a1c433c92c1644c81841293c76c8d84d6ed6dafb5a1c000
+# json-mirror: openapi.json sha256:98620a778b830cfa13fad4634c33970ceb7e10136610c3a7f05aa8868a164d1f
+# yaml-body: sha256:931cf71791a4519e0a02cc01dbed0c34975853de44d00945965df1be7f3386cd
 #
 # This YAML document is the hand-authored, human-readable source of the HTTP
 # contract. openapi.json is its checked-in JSON mirror: the same document,
@@ -1389,7 +1389,9 @@ components:
             openai.instructions (every model but tts-1 and tts-1-hd) and
             gemini.instructions direct how the voice speaks; unlike every
             other setting the value is free text of at most 4096 characters,
-            with line breaks and tabs allowed.
+            with line breaks and tabs allowed. The hosted relay does not
+            admit instructions yet: a request carrying them is refused until
+            admission supports them.
           additionalProperties:
             type: object
             additionalProperties:

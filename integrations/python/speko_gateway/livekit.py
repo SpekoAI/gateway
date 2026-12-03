@@ -1460,19 +1460,20 @@ class TTS(tts.TTS):
     def _options_payload(
         self, provider_options: Mapping[str, Mapping[str, Any]] | None
     ) -> dict[str, Any] | None:
-        # Explicit settings win over neutral ones by the names the Gateway
-        # folds them to, keeping the caller's own spelling on the wire.
-        merged = {name: dict(settings) for name, settings in self._neutral.items()}
-        for name, settings in (provider_options or {}).items():
-            folded = name.strip().lower()
-            if folded != name and folded in merged:
-                merged.setdefault(name, {}).update(merged.pop(folded))
+        # The caller's options go as given; a neutral setting is added only
+        # where no explicit one folds (case, surrounding spaces) to its name,
+        # so an explicit setting wins and the caller's own collisions still
+        # reach the Gateway's check.
+        merged = {
+            name: dict(settings) for name, settings in (provider_options or {}).items()
+        }
+        for provider, settings in self._neutral.items():
+            name = next((n for n in merged if n.strip().lower() == provider), provider)
             target = merged.setdefault(name, {})
+            folded = {key.strip().lower() for key in target}
             for key, value in settings.items():
-                fold = key.strip().lower()
-                for neutral in [k for k in target if k.strip().lower() == fold]:
-                    del target[neutral]
-                target[key] = value
+                if key not in folded:
+                    target[key] = value
         return tts_options_payload(provider_options=merged)
 
     def _session_options(self) -> dict[str, Any]:

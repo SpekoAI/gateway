@@ -179,7 +179,9 @@ A speed outside the range, zero or below included, becomes the nearest the
 provider takes; only a speed that is not a finite number is an error. A
 provider or model that takes neither keeps its normal voice; the session is
 never refused for them. Explicit `provider_options` win key by key, matched
-the way the Gateway folds names (case and surrounding spaces).
+the way the local Gateway folds names (case and surrounding spaces); the hosted
+relay takes only lower-case names with no surrounding spaces. Through the
+hosted relay, `instructions` is not admitted yet; `speed` is.
 `neutral_provider_options(provider, model, speed=..., instructions=...)`
 returns the same mapping for a request built by hand, such as a
 `RelayTTSClient.synthesize` request's `options.provider_options`.

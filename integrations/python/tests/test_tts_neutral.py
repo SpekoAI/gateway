@@ -107,3 +107,18 @@ def test_an_explicit_option_spelled_another_way_replaces_the_neutral_one() -> No
     assert plugin._session_options()["tts_options"] == {
         "provider_options": {"Cartesia": {" Speed": 0.8}}
     }
+
+
+def test_the_callers_own_collisions_reach_the_gateway_untouched() -> None:
+    explicit = {"cartesia": {"speed": 0.8, "Speed": 1.2}, "Cartesia": {"speed": 1.0}}
+    for speed in (None, 1.1):
+        plugin = TTS(  # type: ignore[arg-type]
+            FakeClient(),
+            provider="cartesia",
+            model="sonic-3.6",
+            speed=speed,
+            provider_options=explicit,
+        )
+        assert plugin._session_options()["tts_options"] == {
+            "provider_options": explicit
+        }

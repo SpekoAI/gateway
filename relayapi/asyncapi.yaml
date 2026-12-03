@@ -1,5 +1,5 @@
-# json-mirror: asyncapi.json sha256:47366bbcdfefc4874ff6f22135209dbf41bc9b5c52bcd475ef47e4b0cb2770e0
-# yaml-body: sha256:591242582c2b0f32ad137dafab983b0b845670c44f281fc10a0e3ebbb156950f
+# json-mirror: asyncapi.json sha256:e045d09d48741a8d31d256203861c22414161d09265928d0564714b819bdbca9
+# yaml-body: sha256:4a4eb17f62f3eba6ac3215c47de3e97241a28289f584790f36b654a5d7d6698e
 #
 # This YAML document is the hand-authored, human-readable source of the
 # WebSocket contract. asyncapi.json is its checked-in JSON mirror: the same
@@ -1444,7 +1444,9 @@ components:
             openai.instructions (every model but tts-1 and tts-1-hd) and
             gemini.instructions direct how the voice speaks; unlike every
             other setting the value is free text of at most 4096 characters,
-            with line breaks and tabs allowed.
+            with line breaks and tabs allowed. The hosted relay does not
+            admit instructions yet: a request carrying them is refused until
+            admission supports them.
           additionalProperties:
             type: object
             additionalProperties:
