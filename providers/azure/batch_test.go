@@ -376,9 +376,104 @@ func TestLocaleReducesTagsToListedCodes(t *testing.T) {
 		if want == "  " {
 			want = ""
 		}
-		if got := locale(input); got != want {
+		if got := locale(DefaultModel, input); got != want {
 			t.Errorf("locale(%q) = %q, want %q", input, got, want)
 		}
+	}
+}
+
+// TestLocaleFollowsTheModelsOwnTable pins the five codes MAI-Transcribe-2.5
+// added to that model alone: MAI-Transcribe-2 does not list them, so for it
+// they stay unsent and the model detects the language itself.
+func TestLocaleFollowsTheModelsOwnTable(t *testing.T) {
+	t.Parallel()
+	for _, code := range []string{"cy", "hr", "jv", "my", "sr"} {
+		if got := locale(Model25, code); got != code {
+			t.Errorf("locale(%s, %q) = %q, want %q", Model25, code, got, code)
+		}
+		if got := locale(DefaultModel, code); got != "" {
+			t.Errorf("locale(%s, %q) = %q, want it unsent", DefaultModel, code, got)
+		}
+	}
+	cases := map[string]string{"sr-Latn-RS": "sr", "hr_HR": "hr", "jw": "jv", "CY": "cy", "en-GB": "en", "yue": "yue", "haw": ""}
+	for input, want := range cases {
+		if got := locale(" mai-transcribe-2.5 ", input); got != want {
+			t.Errorf("locale(2.5, %q) = %q, want %q", input, got, want)
+		}
+	}
+	if len(locales) != 60 || len(locales25) != 65 {
+		t.Fatalf("tables hold %d and %d codes, want 60 and 65", len(locales), len(locales25))
+	}
+	for code := range locales {
+		if _, ok := locales25[code]; !ok {
+			t.Errorf("MAI-Transcribe-2.5 drops %q", code)
+		}
+	}
+}
+
+// TestBatchSendsMAITranscribe25WithItsOwnLocales is the 2.5 request end to
+// end: the route model rides enhancedMode.model unchanged and a language only
+// 2.5 lists reaches the definition.
+func TestBatchSendsMAITranscribe25WithItsOwnLocales(t *testing.T) {
+	t.Parallel()
+	server, captured := newFakeTranscribe(t, http.StatusOK, `{"durationMilliseconds":2000,"combinedPhrases":[{"channel":0,"text":"Dobar dan."}],
+		"phrases":[{"channel":0,"speaker":1,"offsetMilliseconds":0,"durationMilliseconds":900,"text":"Dobar dan.","locale":"sr"}]}`)
+	adapter := newBatchAdapter(t, server)
+	request := batchRequest(server.URL, []byte("RIFF"))
+	request.Plan.Route.Model = Model25
+	yes := true
+	request.Options = protocol.RequestOptions{Language: "sr-RS", STT: &protocol.SttOptions{Diarization: &yes, Keywords: []string{"Speko"}}}
+
+	result, err := adapter.Transcribe(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Transcribe: %v", err)
+	}
+	enhanced, _ := captured.definition["enhancedMode"].(map[string]any)
+	if enhanced["enabled"] != true || enhanced["model"] != Model25 {
+		t.Fatalf("enhancedMode = %v, want %s", enhanced, Model25)
+	}
+	if locales, _ := captured.definition["locales"].([]any); len(locales) != 1 || locales[0] != "sr" {
+		t.Fatalf("locales = %v, want [sr]", captured.definition["locales"])
+	}
+	if _, ok := captured.definition["diarization"]; !ok {
+		t.Fatalf("definition = %v, want diarization", captured.definition)
+	}
+	if result.Text != "Dobar dan." || len(result.Segments) != 1 || result.Segments[0].Speaker != "1" {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+// TestBatchLimitsFollowTheModel holds MAI-Transcribe-2.5 to the endpoint's
+// current 250 MB / two-hour reference and every other MAI id to
+// MAI-Transcribe-2's launch figures, and refuses an upload over the 2.5 cap
+// before it is sent.
+func TestBatchLimitsFollowTheModel(t *testing.T) {
+	t.Parallel()
+	if bytes, seconds := BatchLimits(Model25); bytes != 250_000_000-(16<<10) || seconds != 7_200 {
+		t.Fatalf("BatchLimits(%s) = %d, %d", Model25, bytes, seconds)
+	}
+	for _, model := range []string{DefaultModel, "MAI-Transcribe-1.5", ""} {
+		if bytes, seconds := BatchLimits(model); bytes != BatchMaxAudioBytes || seconds != BatchMaxDurationSeconds {
+			t.Fatalf("BatchLimits(%q) = %d, %d", model, bytes, seconds)
+		}
+	}
+	// At 16 kHz mono two hours is 230.4 MB, so the duration cap binds first.
+	if BatchMaxDurationSeconds25*16_000*2 >= BatchMaxAudioBytes25 {
+		t.Fatal("the 2.5 byte cap binds before its two-hour cap at 16 kHz")
+	}
+
+	server, captured := newFakeTranscribe(t, http.StatusOK, okResponse)
+	adapter := newBatchAdapter(t, server)
+	request := batchRequest(server.URL, []byte("RIFF"))
+	request.Plan.Route.Model = Model25
+	request.AudioBytes = BatchMaxAudioBytes25 + 1
+	_, err := adapter.Transcribe(context.Background(), request)
+	var providerErr *runtimepkg.ProviderError
+	if !errors.As(err, &providerErr) || providerErr.Code != batchhttp.CodeInputTooLarge {
+		t.Fatalf("err = %v, want input_too_large before any upload", err)
+	}
+	if captured.parts != nil {
+		t.Fatalf("the oversized declaration reached the server: %v", captured.parts)
 	}
 }
 

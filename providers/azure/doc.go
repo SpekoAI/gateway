@@ -1,9 +1,9 @@
 // Package azure is the relay's integration for Microsoft's in-house MAI
 // speech models on Azure. It carries three adapters:
 //
-//   - BatchAdapter: MAI-Transcribe-2 prerecorded speech-to-text through the
-//     Azure Speech fast-transcription REST endpoint in "enhanced mode"
-//     (batch.go; wire facts below).
+//   - BatchAdapter: MAI-Transcribe-2 and MAI-Transcribe-2.5 prerecorded
+//     speech-to-text through the Azure Speech fast-transcription REST endpoint
+//     in "enhanced mode" (batch.go; wire facts below).
 //   - RealtimeAdapter: MAI-Transcribe-2-Streaming realtime speech-to-text
 //     through the Microsoft Foundry Realtime API (realtime.go).
 //   - TTSAdapter: MAI-Voice-2.1 and MAI-Voice-2.1-Flash text-to-speech
@@ -88,6 +88,32 @@
 //   - Sixty languages. locales takes bare codes ("en", "yue"), so a caller's
 //     BCP-47 tag is reduced to its primary subtag and dropped when the model
 //     does not list it.
+//
+// # MAI-Transcribe-2.5 (batch)
+//
+// Public preview from 2026-12-03 (learn.microsoft.com/azure/ai-services/
+// speech-service/mai-transcribe, updated that day; techcommunity launch post
+// "MAI-Transcribe-2.5: #1 on multilingual accuracy and speed, at $0.10 per
+// hour of audio"). It is the same call as MAI-Transcribe-2 with
+// enhancedMode.model "MAI-Transcribe-2.5": same action, api-version, key and
+// definition fields. What differs:
+//
+//   - 65 languages: MAI-Transcribe-2's sixty plus cy, hr, jv, my and sr. The
+//     adapter sends those five only to 2.5 (language.go).
+//   - phraseList takes up to 10,000 terms.
+//   - The MAI page no longer states file limits; it defers to the
+//     Transcriptions - Transcribe reference, "shorter than 2 hours in audio
+//     duration and smaller than 250 MB in size". The adapter holds 2.5 to
+//     those (BatchLimits) and leaves MAI-Transcribe-2 on its launch figures.
+//   - The regions table's "Transcribe with MAI-Transcribe" column lists
+//     centralindia, centralus, eastus, northeurope, southeastasia,
+//     swedencentral, westeurope, westus and westus2; the catalog row names the
+//     eastus host, as for MAI-Transcribe-2.
+//   - Microsoft's model page says 2.5 diarizes and returns word timestamps;
+//     the MAI page's own examples still name MAI-Transcribe-2.
+//
+// There is no 2.5 streaming model. Realtime MAI transcription is still
+// MAI-Transcribe-2-Streaming.
 //
 // # Why MAI-Transcribe-2 is batch only
 //

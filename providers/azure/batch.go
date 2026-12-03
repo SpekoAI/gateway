@@ -27,10 +27,16 @@ const (
 	// BatchAdapterID identifies the prerecorded implementation.
 	BatchAdapterID = "azure.stt.batch.v1"
 	// DefaultModel is the MAI model the adapter asks for when the route
-	// names none; it is also the only model the catalog row publishes.
+	// names none.
 	DefaultModel = "MAI-Transcribe-2"
-	// BatchModel is the model id the catalog row's batch route names.
+	// BatchModel is the model id the MAI-Transcribe-2 catalog row's batch
+	// route names.
 	BatchModel = DefaultModel
+	// Model25 is MAI-Transcribe-2.5 (public preview, 2026-12-03): the same
+	// action, key, api-version and definition as MAI-Transcribe-2, selected by
+	// enhancedMode.model. It lists five more languages (language.go) and is
+	// held to the endpoint's current file limits (BatchMaxAudioBytes25).
+	Model25 = "MAI-Transcribe-2.5"
 	// BatchEndpoint is the fast-transcription action on the regional Speech
 	// host of a region that serves MAI-Transcribe. The api-version query is
 	// NOT part of the catalog endpoint: the upstream policy refuses a
@@ -52,6 +58,21 @@ const (
 	// fast-transcription endpoint. At 16 kHz mono the byte cap admits ~2.7
 	// hours, so the byte cap binds first at every rate the relay carries.
 	BatchMaxDurationSeconds int64 = 5 * 3600
+
+	// batchRequestCeilingBytes25 is the limit the MAI-Transcribe page defers
+	// to for MAI-Transcribe-2.5 (read 2026-12-03): the Transcriptions -
+	// Transcribe REST reference, api-version 2025-10-15, "smaller than 250 MB
+	// in size", taken as decimal megabytes so the cap errs low. The
+	// MAI-Transcribe-2 constants above keep the 300 MB / five-hour figures the
+	// page carried at its launch: lowering them would move the chunk
+	// boundaries of relay jobs already planned against them.
+	batchRequestCeilingBytes25 int64 = 250_000_000
+	// BatchMaxAudioBytes25 is MAI-Transcribe-2.5's whole-file ceiling, with
+	// the same 16 KiB reserve for the multipart envelope.
+	BatchMaxAudioBytes25 int64 = batchRequestCeilingBytes25 - (16 << 10)
+	// BatchMaxDurationSeconds25 is the same reference's "shorter than 2 hours
+	// in audio duration". At 16 kHz mono it binds before the byte cap.
+	BatchMaxDurationSeconds25 int64 = 2 * 3600
 
 	// officialHost is the regional Speech host family; resourceHost is the
 	// custom-subdomain family a Foundry resource answers on. Both are
@@ -77,6 +98,16 @@ type BatchConfig struct {
 	MaxResponseBytes      int64
 	AllowedEndpointHosts  []string
 	AllowInsecureEndpoint bool
+}
+
+// BatchLimits is the whole-file byte ceiling and the duration cap the adapter
+// holds model to: MAI-Transcribe-2.5's own, and MAI-Transcribe-2's for every
+// other MAI id.
+func BatchLimits(model string) (maxAudioBytes, maxDurationSeconds int64) {
+	if strings.EqualFold(strings.TrimSpace(model), Model25) {
+		return BatchMaxAudioBytes25, BatchMaxDurationSeconds25
+	}
+	return BatchMaxAudioBytes, BatchMaxDurationSeconds
 }
 
 // BatchAdapter implements runtime.BatchTranscriber over the fast-transcription
@@ -132,7 +163,8 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 	}
 	// Refuse before reading the file rather than after streaming a body the
 	// service will answer 413 to.
-	if request.AudioBytes > BatchMaxAudioBytes {
+	maxAudioBytes, _ := BatchLimits(model)
+	if request.AudioBytes > maxAudioBytes {
 		return nil, &runtimepkg.ProviderError{Code: batchhttp.CodeInputTooLarge, Message: "the upload exceeds the Azure fast-transcription file limit"}
 	}
 	credential, err := batchhttp.Credential(request.Plan)
@@ -154,7 +186,7 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 	body, contentType := batchhttp.Multipart(
 		[]batchhttp.MultipartField{{Name: definitionPartName, Value: string(definition)}},
 		audioPartName, "audio.wav", "audio/wav",
-		&boundedReader{reader: request.Audio, remaining: BatchMaxAudioBytes},
+		&boundedReader{reader: request.Audio, remaining: maxAudioBytes},
 	)
 	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), body)
 	if err != nil {
@@ -222,7 +254,7 @@ func batchDefinition(model string, options protocol.RequestOptions) map[string]a
 			"modelOptions": map[string]any{"timestamps": "word"},
 		},
 	}
-	if code := locale(options.Language); code != "" {
+	if code := locale(model, options.Language); code != "" {
 		definition["locales"] = []string{code}
 	}
 	if options.STT.Diarize() {
