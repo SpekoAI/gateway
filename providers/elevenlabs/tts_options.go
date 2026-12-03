@@ -38,6 +38,33 @@ var ttsVoiceSettingRanges = map[string]voiceSettingRange{
 
 const ttsSpeakerBoostKey = "use_speaker_boost"
 
+// TTSNeutral is how ElevenLabs takes the SDKs' neutral settings: speed on the
+// multi-context socket (the text-to-dialogue socket takes stability only), and
+// no instructions.
+var TTSNeutral = protocol.TtsNeutral{
+	Speed: &protocol.TtsNeutralSpeed{
+		Key: "speed", Min: ttsVoiceSettingRanges["speed"].min, Max: ttsVoiceSettingRanges["speed"].max,
+		TtsNeutralModels: protocol.TtsNeutralModels{ExceptModels: dialogueModelPrefixes},
+	},
+}
+
+// TTSOptions is every option ValidateTTSOptions takes (ttsoptions Options):
+// the dialogue models take stability only.
+var TTSOptions = func() map[string]protocol.TtsOption {
+	options := map[string]protocol.TtsOption{
+		ttsSpeakerBoostKey: {Type: protocol.TtsTypeBoolean, TtsNeutralModels: protocol.TtsNeutralModels{ExceptModels: dialogueModelPrefixes}},
+	}
+	for key, bounds := range ttsVoiceSettingRanges {
+		min, max := protocol.TtsRange(bounds.min, bounds.max)
+		option := protocol.TtsOption{Type: protocol.TtsTypeNumber, Min: min, Max: max}
+		if _, ok := dialogueVoiceSettings[key]; !ok {
+			option.ExceptModels = dialogueModelPrefixes
+		}
+		options[key] = option
+	}
+	return options
+}()
+
 // dialogueVoiceSettings are the voice_settings fields the text-to-dialogue
 // socket reads.
 var dialogueVoiceSettings = map[string]struct{}{"stability": {}}

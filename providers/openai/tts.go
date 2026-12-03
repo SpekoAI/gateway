@@ -217,6 +217,10 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 	if err != nil {
 		return nil, err
 	}
+	instructions, err := ttsInstructions(model, request.Options.TTS.Provider("openai"))
+	if err != nil {
+		return nil, err
+	}
 	credential := request.Plan.Route.Credential
 	if credential == nil || !acceptableCredentialKind(request.Plan.Execution.ProviderRoute, credential.Kind) || strings.TrimSpace(credential.Value) == "" {
 		return nil, errors.New("openai tts requires a bearer credential")
@@ -251,6 +255,7 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 		maxErrorBytes:    a.maxErrorBytes,
 		model:            model,
 		voice:            ttsVoice(request.Options.Voice, request.Plan.Route.Voice),
+		instructions:     instructions,
 	}, nil
 }
 
@@ -364,8 +369,9 @@ type ttsStream struct {
 	maxResponseBytes int64
 	maxErrorBytes    int64
 
-	model string
-	voice string
+	model        string
+	voice        string
+	instructions string
 
 	// readers tracks the response goroutine so the event channel is closed only
 	// after every possible sender has returned.
@@ -437,6 +443,7 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		Model:          s.model,
 		Input:          text,
 		Voice:          s.voice,
+		Instructions:   s.instructions,
 		ResponseFormat: ttsResponseFormat,
 		StreamFormat:   streamFormat,
 	})
@@ -910,6 +917,7 @@ type ttsSpeechRequest struct {
 	Model          string `json:"model"`
 	Input          string `json:"input"`
 	Voice          string `json:"voice"`
+	Instructions   string `json:"instructions,omitempty"`
 	ResponseFormat string `json:"response_format"`
 	StreamFormat   string `json:"stream_format"`
 }

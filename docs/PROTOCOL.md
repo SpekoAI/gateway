@@ -142,7 +142,9 @@ stay in the Gateway and are never sent to the control plane.
 Rules for options:
 
 - `provider_options` maps a provider name to that vendor's own settings.
-  Values are scalars. A setting outside the provider's allow-list for the
+  Values are scalars; a string is at most 256 characters with no control
+  characters, except TTS `instructions` (OpenAI, Gemini): at most 4096
+  characters, line breaks and tabs allowed. A setting outside the provider's allow-list for the
   routed model is refused by name. Settings for a provider the session does
   not reach are ignored.
 - The other STT options fail closed: a session routed to a provider that

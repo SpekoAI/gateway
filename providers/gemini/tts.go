@@ -166,6 +166,10 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 	if _, ok := ttsModels[model]; !ok {
 		return nil, fmt.Errorf("gemini tts does not support model %q", model)
 	}
+	instructions, err := ttsInstructions(request.Options.TTS.Provider(ProviderName))
+	if err != nil {
+		return nil, err
+	}
 	if request.Media == nil {
 		return nil, errors.New("gemini tts requires media configuration")
 	}
@@ -201,7 +205,7 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 		events: make(chan runtimepkg.ProviderEvent, a.eventBuffer), responseProgress: make(chan struct{}, 1),
 		httpClient: client, endpoint: endpoint, credential: credential.Value, credentialHeader: a.credentialHeader,
 		maxResponseBytes: a.maxResponseBytes, gracefulCloseIdleTimeout: a.gracefulCloseIdleTimeout,
-		model: model, voice: voice, languageCode: ttsLanguageCode(request.Options.Language),
+		model: model, voice: voice, languageCode: ttsLanguageCode(request.Options.Language), instructions: instructions,
 	}, nil
 }
 
@@ -255,6 +259,7 @@ type ttsStream struct {
 	model                    string
 	voice                    string
 	languageCode             string
+	instructions             string
 
 	readers       sync.WaitGroup
 	closeOnce     sync.Once
@@ -323,7 +328,7 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		speechConfig["languageCode"] = s.languageCode
 	}
 	body, err := json.Marshal(map[string]any{
-		"contents": []map[string]any{{"parts": []map[string]any{{"text": text}}}},
+		"contents": []map[string]any{{"parts": []map[string]any{ttsPart(s.model, s.instructions, text)}}},
 		"generationConfig": map[string]any{
 			"responseModalities": []string{responseModalityAudio},
 			"speechConfig":       speechConfig,

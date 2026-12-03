@@ -1,0 +1,38 @@
+{
+  "cartesia": {
+    "speed": {
+      "key": "speed",
+      "min": 0.6,
+      "max": 1.5,
+      "models": [
+        "sonic-3.6",
+        "sonic-3.5",
+        "sonic-3"
+      ]
+    }
+  },
+  "elevenlabs": {
+    "speed": {
+      "key": "speed",
+      "min": 0.7,
+      "max": 1.2,
+      "except_models": [
+        "eleven_v3",
+        "eleven_v4"
+      ]
+    }
+  },
+  "gemini": {
+    "instructions": {
+      "key": "instructions"
+    }
+  },
+  "openai": {
+    "instructions": {
+      "key": "instructions",
+      "except_models": [
+        "tts-1"
+      ]
+    }
+  }
+}
