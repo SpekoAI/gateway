@@ -175,9 +175,11 @@ own setting, from the Gateway's table (`providers/ttsoptions` `Neutral`):
 | OpenAI | none | `instructions`, not on tts-1 or tts-1-hd |
 | Gemini | none | `instructions`: the 3.8 models take them as the speech style, the preview as a prefix |
 
-A speed outside the range becomes the nearest the provider takes. A provider
-or model that takes neither keeps its normal voice; the session is never
-refused for them. Explicit `provider_options` win key by key.
+A speed outside the range, zero or below included, becomes the nearest the
+provider takes; only a speed that is not a finite number is an error. A
+provider or model that takes neither keeps its normal voice; the session is
+never refused for them. Explicit `provider_options` win key by key, matched
+the way the Gateway folds names (case and surrounding spaces).
 `neutral_provider_options(provider, model, speed=..., instructions=...)`
 returns the same mapping for a request built by hand, such as a
 `RelayTTSClient.synthesize` request's `options.provider_options`.

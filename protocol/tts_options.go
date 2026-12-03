@@ -72,6 +72,33 @@ type TtsNeutralInstructions struct {
 	TtsNeutralModels
 }
 
+// TtsOption is one provider option a route validates: the kind of value it
+// takes, its range (number and integer), and on which models. Every option a
+// provider's validator accepts has one; control planes that pre-check
+// options mirror this table (providers/ttsoptions Options).
+type TtsOption struct {
+	Type TtsOptionType `json:"type"`
+	Min  *float64      `json:"min,omitempty"`
+	Max  *float64      `json:"max,omitempty"`
+	TtsNeutralModels
+}
+
+// TtsOptionType is the kind of value an option takes.
+type TtsOptionType string
+
+const (
+	TtsTypeNumber  TtsOptionType = "number"
+	TtsTypeInteger TtsOptionType = "integer"
+	TtsTypeBoolean TtsOptionType = "boolean"
+	// "auto", "off", or a language or locale tag (ValidLanguageTag).
+	TtsTypeNormalization TtsOptionType = "normalization"
+	// Free text, ValidTtsInstructions.
+	TtsTypeInstructions TtsOptionType = "instructions"
+)
+
+// TtsRange is a TtsOption's Min and Max.
+func TtsRange(min, max float64) (*float64, *float64) { return &min, &max }
+
 // Serves reports whether model takes the setting.
 func (m TtsNeutralModels) Serves(model string) bool {
 	model = strings.TrimSpace(model)

@@ -87,6 +87,12 @@ What the provider receives:
   It receives no Speko API key.
 - On managed Deepgram STT routes, also the opaque Speko reservation ID in
   Deepgram's `extra` field, so provider usage can be matched to the bill.
+- On OpenAI and Gemini TTS routes, the caller's voice direction
+  (`provider_options.<provider>.instructions`), when set: OpenAI as the speech
+  request's `instructions`, Gemini 3.8 models as the part's
+  `speechMetadata.style`, and the Gemini preview model as a prefix of the
+  text in the same prompt (`<instructions>:\n"<text>"`). It is never sent
+  to Speko's control plane.
 
 ### Instance reports
 

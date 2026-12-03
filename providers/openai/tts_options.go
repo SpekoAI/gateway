@@ -21,6 +21,11 @@ var TTSNeutral = protocol.TtsNeutral{
 	},
 }
 
+// TTSOptions is every option ValidateTTSOptions takes (ttsoptions Options).
+var TTSOptions = map[string]protocol.TtsOption{
+	protocol.TtsInstructionsKey: {Type: protocol.TtsTypeInstructions, TtsNeutralModels: TTSNeutral.Instructions.TtsNeutralModels},
+}
+
 // ValidateTTSOptions reports whether every setting addressed to OpenAI can be
 // honored by this model. Shared by the local gateway's route check, the relay
 // edge's routing check, and the adapter itself.

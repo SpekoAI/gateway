@@ -50,14 +50,15 @@ def neutral_provider_options(
     """The routed provider's settings for ``speed`` (a multiple of the normal
     rate: 1.1 is 10% faster) and ``instructions`` (how to speak).
 
-    A speed outside the provider's range becomes the nearest it takes. A
-    provider or model that takes no speed keeps its normal rate, and one that
-    takes no instructions gets none: neither ever refuses the session. An
-    unresolved provider (``auto``) gets nothing.
+    A speed outside the provider's range, zero or below included, becomes the
+    nearest it takes. A provider or model that takes no speed keeps its normal
+    rate, and one that takes no instructions gets none: neither ever refuses
+    the session. An unresolved provider (``auto``) gets nothing. Only a speed
+    that is not a finite number is an error.
     """
 
-    if speed is not None and (not math.isfinite(speed) or speed <= 0):
-        raise ValueError("speed must be a positive number")
+    if speed is not None and not math.isfinite(speed):
+        raise ValueError("speed must be a finite number")
     name = provider.strip().lower()
     table = _NEUTRAL.get(name) or {}
     settings: dict[str, Any] = {}

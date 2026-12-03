@@ -1,5 +1,5 @@
-# json-mirror: asyncapi.json sha256:ca39436a303d95f7c8cdce17d78c360f47842e74e08e554ebdd022297f4eefb0
-# yaml-body: sha256:b32360308eaffc14889b2ae52c936f2729db18318eeeded4bc7f0683fd895055
+# json-mirror: asyncapi.json sha256:47366bbcdfefc4874ff6f22135209dbf41bc9b5c52bcd475ef47e4b0cb2770e0
+# yaml-body: sha256:591242582c2b0f32ad137dafab983b0b845670c44f281fc10a0e3ebbb156950f
 #
 # This YAML document is the hand-authored, human-readable source of the
 # WebSocket contract. asyncapi.json is its checked-in JSON mirror: the same
@@ -1419,7 +1419,7 @@ components:
           description: >-
             The vendor's OWN settings, namespaced by provider name. Values are
             scalars only (boolean, number, or string of at most 256
-            characters); at most 8 providers, each with at most 16 settings.
+            characters, but instructions below); at most 8 providers, each with at most 16 settings.
             Settings addressed to a provider the request does not reach are
             ignored by design. Settings addressed to the routed provider fail
             closed: a key or value its route cannot honor is refused with
@@ -1441,6 +1441,10 @@ components:
             elevenlabs.speed (0.7 to 1.2) and elevenlabs.use_speaker_boost
             (boolean). ElevenLabs v3 and v4 models stream on the
             text-to-dialogue socket, which accepts stability only.
+            openai.instructions (every model but tts-1 and tts-1-hd) and
+            gemini.instructions direct how the voice speaks; unlike every
+            other setting the value is free text of at most 4096 characters,
+            with line breaks and tabs allowed.
           additionalProperties:
             type: object
             additionalProperties:

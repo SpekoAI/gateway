@@ -19,6 +19,11 @@ var TTSNeutral = protocol.TtsNeutral{
 	Instructions: &protocol.TtsNeutralInstructions{Key: protocol.TtsInstructionsKey},
 }
 
+// TTSOptions is every option ValidateTTSOptions takes (ttsoptions Options).
+var TTSOptions = map[string]protocol.TtsOption{
+	protocol.TtsInstructionsKey: {Type: protocol.TtsTypeInstructions},
+}
+
 // ttsStyleModels take the direction in speechMetadata.style.
 var ttsStyleModels = map[string]struct{}{TTSModelFlash38: {}, TTSModelFlashLite38: {}}
 

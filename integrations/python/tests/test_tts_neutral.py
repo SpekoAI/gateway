@@ -49,7 +49,15 @@ def test_normal_speed_sends_nothing() -> None:
     assert neutral_provider_options("cartesia", "sonic-3.6", speed=1.0) == {}
     assert neutral_provider_options("cartesia", "sonic-3.6") == {}
     with pytest.raises(ValueError):
-        neutral_provider_options("cartesia", "sonic-3.6", speed=0)
+        neutral_provider_options("cartesia", "sonic-3.6", speed=float("nan"))
+
+
+def test_a_speed_of_zero_or_below_is_the_slowest_the_provider_takes() -> None:
+    for speed in (0, -1.0):
+        assert neutral_provider_options("cartesia", "sonic-3.6", speed=speed) == {
+            "cartesia": {"speed": 0.6}
+        }
+        assert neutral_provider_options("openai", "gpt-4o-mini-tts", speed=speed) == {}
 
 
 def test_instructions_reach_the_models_that_take_them() -> None:
@@ -86,3 +94,16 @@ def test_tts_sends_them_as_provider_options_and_explicit_ones_win() -> None:
     }
     plain = TTS(FakeClient(), provider="deepgram", model="aura-2", speed=1.2)  # type: ignore[arg-type]
     assert plain._session_options()["tts_options"] is None
+
+
+def test_an_explicit_option_spelled_another_way_replaces_the_neutral_one() -> None:
+    plugin = TTS(  # type: ignore[arg-type]
+        FakeClient(),
+        provider="cartesia",
+        model="sonic-3.6",
+        speed=1.1,
+        provider_options={"Cartesia": {" Speed": 0.8}},
+    )
+    assert plugin._session_options()["tts_options"] == {
+        "provider_options": {"Cartesia": {" Speed": 0.8}}
+    }

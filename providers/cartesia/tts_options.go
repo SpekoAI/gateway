@@ -66,6 +66,19 @@ var TTSNeutral = protocol.TtsNeutral{
 	Speed: &protocol.TtsNeutralSpeed{Key: speedKey, Min: minSpeed, Max: maxSpeed, TtsNeutralModels: protocol.TtsNeutralModels{Models: speedModels}},
 }
 
+// TTSOptions is every option ValidateTTSOptions takes (ttsoptions Options).
+var TTSOptions = map[string]protocol.TtsOption{
+	normalizationKey: {Type: protocol.TtsTypeNormalization, TtsNeutralModels: protocol.TtsNeutralModels{Models: normalizationModels}},
+	maxBufferDelayKey: func() protocol.TtsOption {
+		min, max := protocol.TtsRange(0, maxBufferDelayLimitMs)
+		return protocol.TtsOption{Type: protocol.TtsTypeInteger, Min: min, Max: max, TtsNeutralModels: protocol.TtsNeutralModels{Models: maxBufferDelayModels}}
+	}(),
+	speedKey: func() protocol.TtsOption {
+		min, max := protocol.TtsRange(minSpeed, maxSpeed)
+		return protocol.TtsOption{Type: protocol.TtsTypeNumber, Min: min, Max: max, TtsNeutralModels: protocol.TtsNeutralModels{Models: speedModels}}
+	}(),
+}
+
 // ttsSettings are the validated provider options to send. The zero value is
 // "the caller set none": every field is omitted from the wire.
 type ttsSettings struct {

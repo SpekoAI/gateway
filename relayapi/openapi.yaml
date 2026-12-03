@@ -1,5 +1,5 @@
-# json-mirror: openapi.json sha256:e7246a6a6edcca19e6739e7ed8809ef6d0034ab17ea0ddb9cca32c153ed8925a
-# yaml-body: sha256:779473f27cab839a0583545f580fc24722dab17985b2c3c21870e40279b14185
+# json-mirror: openapi.json sha256:6f3ee06566d9c5c9e5c8509c8089b0bec8f4ac5b603193c30b7414ef8e3b028f
+# yaml-body: sha256:ec83ad38cfd09b3b7a1c433c92c1644c81841293c76c8d84d6ed6dafb5a1c000
 #
 # This YAML document is the hand-authored, human-readable source of the HTTP
 # contract. openapi.json is its checked-in JSON mirror: the same document,
@@ -1364,7 +1364,7 @@ components:
           description: >-
             The vendor's OWN settings, namespaced by provider name. Values are
             scalars only (boolean, number, or string of at most 256
-            characters); at most 8 providers, each with at most 16 settings.
+            characters, but instructions below); at most 8 providers, each with at most 16 settings.
             Settings addressed to a provider the request does not reach are
             ignored by design. Settings addressed to the routed provider fail
             closed: a key or value its route cannot honor is refused with
@@ -1386,6 +1386,10 @@ components:
             elevenlabs.speed (0.7 to 1.2) and elevenlabs.use_speaker_boost
             (boolean). ElevenLabs v3 and v4 models stream on the
             text-to-dialogue socket, which accepts stability only.
+            openai.instructions (every model but tts-1 and tts-1-hd) and
+            gemini.instructions direct how the voice speaks; unlike every
+            other setting the value is free text of at most 4096 characters,
+            with line breaks and tabs allowed.
           additionalProperties:
             type: object
             additionalProperties:

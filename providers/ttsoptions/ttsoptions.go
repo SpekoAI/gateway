@@ -37,6 +37,18 @@ func Neutral() map[string]protocol.TtsNeutral {
 	}
 }
 
+// Options is every provider option each validator takes: its kind of value,
+// range and models. A control plane that pre-checks options (the cell's relay
+// admission) compares its own copy with this table, so the two cannot drift.
+func Options() map[string]map[string]protocol.TtsOption {
+	return map[string]map[string]protocol.TtsOption{
+		"cartesia":   cartesia.TTSOptions,
+		"elevenlabs": elevenlabs.TTSOptions,
+		"gemini":     gemini.TTSOptions,
+		"openai":     openai.TTSOptions,
+	}
+}
+
 // Accepts reports whether any route of this provider takes settings. A
 // provider_options entry naming a provider outside this set is a misspelling
 // or a vendor with no tunable synthesis settings; either way nothing would
