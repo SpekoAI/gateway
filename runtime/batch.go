@@ -24,6 +24,11 @@ import (
 // One call is one provider request (or one submit-poll-fetch sequence).
 // Chunking oversized audio is the caller's job, informed by the limits the
 // caller's catalog publishes; adapters refuse rather than split.
+//
+// Transcribe may return a non-nil result together with an error when the
+// provider metered the request before it failed (a job that completed but
+// whose transcript could not be fetched, say). Such a result carries only
+// Billing and ProviderRequestID; callers read nothing else from it.
 type BatchTranscriber interface {
 	ID() string
 	Transcribe(context.Context, BatchTranscribeRequest) (*BatchTranscription, error)

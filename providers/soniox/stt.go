@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/SpekoAI/gateway/internal/upstream"
+	"github.com/SpekoAI/gateway/metering"
 	"github.com/SpekoAI/gateway/protocol"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 	"github.com/coder/websocket"
@@ -235,6 +236,7 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		identifyLanguage: identifyLanguage,
 		translating:      start.Translation != nil,
 		agentText:        agentText,
+		billingModel:     model,
 	}
 	// covered_ms is proven only for one channel of fixed-rate PCM and
 	// without Soniox's own translation (see coveredPoint).
@@ -406,6 +408,16 @@ type sttStream struct {
 	previousProcMS   int64
 	coveredPublished *int64
 	coveredOff       bool
+
+	// billingModel is the model id dialed, the identity of the stream's
+	// billing operation. Read-loop owned: processedMS is the latest
+	// total_audio_proc_ms Soniox sent and processedSeen says one arrived;
+	// billingReported is set once the stream's one billing observation went
+	// out, so every end of the read loop reports exactly once.
+	billingModel    string
+	processedMS     int64
+	processedSeen   bool
+	billingReported bool
 }
 
 func (s *sttStream) Events() <-chan runtimepkg.ProviderEvent { return s.events }
@@ -714,8 +726,22 @@ func (s *sttStream) readLoop() {
 	defer func() {
 		if s.closeState.Load() == sttCloseTimedOut {
 			select {
-			case s.events <- runtimepkg.ProviderEvent{Err: s.TerminalError()}:
+			case s.events <- runtimepkg.ProviderEvent{Err: s.TerminalError(), Billing: s.unfinishedBilling()}:
 			default:
+				// Dropped: let the billing-only event below try again.
+				s.billingReported = false
+			}
+		}
+		if billing := s.unfinishedBilling(); billing != nil {
+			// The stream ended without finished and without an error event
+			// to carry its usage: a socket closed early, or an abort. Report
+			// what Soniox measured so the attempt is never left without an
+			// operation. After an abort nothing reads, so do not wait.
+			event := runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Billing: billing}
+			select {
+			case s.events <- event:
+			default:
+				_ = s.emit(event)
 			}
 		}
 		close(s.events)
@@ -732,7 +758,7 @@ func (s *sttStream) readLoop() {
 					message = "Soniox closed the streaming connection as idle"
 					hint = "Soniox closed the stream with WebSocket code 1001; retry the request, and if it recurs, route to another STT provider."
 				}
-				s.emit(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{
+				s.emitTerminal(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{
 					Code:      "provider_unavailable",
 					Message:   message,
 					Hint:      hint,
@@ -746,7 +772,7 @@ func (s *sttStream) readLoop() {
 			continue
 		}
 		if err := s.handleMessage(payload); err != nil {
-			s.emit(runtimepkg.ProviderEvent{Err: err})
+			s.emitTerminal(runtimepkg.ProviderEvent{Err: err})
 			return
 		}
 		if s.finishedSeen.Load() {
@@ -755,6 +781,28 @@ func (s *sttStream) readLoop() {
 			return
 		}
 	}
+}
+
+// emitTerminal emits the error that ends the read loop with the stream's
+// billing observation on it. If the event cannot be delivered (an abort
+// cancelled the stream), the observation stays pending so the read loop's
+// final billing event tries again.
+func (s *sttStream) emitTerminal(event runtimepkg.ProviderEvent) {
+	event.Billing = s.unfinishedBilling()
+	if s.emit(event) != nil && event.Billing != nil {
+		s.billingReported = false
+	}
+}
+
+// unfinishedBilling returns the stream's billing observation for an end other
+// than finished, once: nil after an observation already went out. Read-loop
+// owned.
+func (s *sttStream) unfinishedBilling() *protocol.BillingObservation {
+	if s.billingReported {
+		return nil
+	}
+	s.billingReported = true
+	return sttStreamObservation(s.billingModel, s.requestID, s.processedMS, s.processedSeen, false)
 }
 
 func (s *sttStream) handleMessage(payload []byte) error {
@@ -768,6 +816,9 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		}
 	}
 	raw := json.RawMessage(append([]byte(nil), payload...))
+	if processed, ok := metering.Quantity(raw, 1, "total_audio_proc_ms"); ok && processed >= s.processedMS {
+		s.processedMS, s.processedSeen = processed, true
+	}
 
 	if message.ErrorType != "" || message.ErrorCode != 0 {
 		// An error invalidates the turn: Soniox closes the socket immediately
@@ -815,9 +866,18 @@ func (s *sttStream) handleMessage(payload []byte) error {
 			return err
 		}
 		processed := message.TotalAudioProcMS
+		// The finished frame states the stream's total: that, and only that,
+		// is a complete operation. A frame without the field reports the
+		// latest running total as an incomplete one, never zero seconds of
+		// free audio.
+		billing := s.unfinishedBilling()
+		if total, stated := metering.Quantity(raw, 1, "total_audio_proc_ms"); stated {
+			billing = sttStreamObservation(s.billingModel, s.requestID, total, true, true)
+		}
 		if err := s.emit(runtimepkg.ProviderEvent{
 			Type:       protocol.EventUsageObserved,
 			Data:       sonioxUsageData(s.requestID, &processed),
+			Billing:    billing,
 			Extensions: sttExtension(raw),
 		}); err != nil {
 			return err
