@@ -134,3 +134,24 @@ async def test_a_synchronous_answer_past_the_deadline_keeps_the_final(
 
     decision = _judge_final(slow, (final("okay"),))
     assert not decision.drops_now() and not await decision.dropped()
+
+
+async def test_a_task_returned_past_the_deadline_is_cancelled(monkeypatch) -> None:
+    import time
+
+    monkeypatch.setattr(_livekit_native_stt, "DROP_FINAL_TIMEOUT_S", 0.02)
+    tasks: list[asyncio.Task[bool]] = []
+
+    async def answer() -> bool:
+        await asyncio.sleep(1)
+        return True
+
+    def slow(text: str, *, final: bool) -> asyncio.Task[bool]:
+        time.sleep(0.05)
+        tasks.append(asyncio.ensure_future(answer()))
+        return tasks[0]
+
+    decision = _judge_final(slow, (final("okay"),))
+    assert not await decision.dropped()
+    await asyncio.sleep(0)
+    assert tasks[0].cancelled()

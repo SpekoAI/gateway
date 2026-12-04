@@ -40,7 +40,9 @@ class _Decision:
     """`drop_final`'s answer on one provider final, started when the final arrived. Only an answer that came
     within DROP_FINAL_TIMEOUT_S of that moment counts; the app's work is cancelled at that deadline."""
 
-    def __init__(self, verdict: bool | asyncio.Future[Any] | None, started: float) -> None:
+    def __init__(
+        self, verdict: bool | asyncio.Future[Any] | None, started: float
+    ) -> None:
         self.verdict, self.started = verdict, started
         self.done_at: float | None = None
         self._expiry: asyncio.TimerHandle | None = None
@@ -48,7 +50,9 @@ class _Decision:
             loop = asyncio.get_running_loop()
             verdict.add_done_callback(self._done)
             # The same absolute deadline, however long the predicate's own synchronous part took.
-            self._expiry = loop.call_later(max(0.0, started + DROP_FINAL_TIMEOUT_S - loop.time()), verdict.cancel)
+            self._expiry = loop.call_later(
+                max(0.0, started + DROP_FINAL_TIMEOUT_S - loop.time()), verdict.cancel
+            )
 
     def _done(self, _future: asyncio.Future[Any]) -> None:
         self.done_at = asyncio.get_running_loop().time()
@@ -71,18 +75,27 @@ class _Decision:
         other answer keeps the final; a late answer is discarded."""
         verdict = self.verdict
         if isinstance(verdict, asyncio.Future) and not verdict.done():
-            remaining = self.started + DROP_FINAL_TIMEOUT_S - asyncio.get_running_loop().time()
+            remaining = (
+                self.started + DROP_FINAL_TIMEOUT_S - asyncio.get_running_loop().time()
+            )
             if remaining > 0:
                 await asyncio.wait({verdict}, timeout=remaining)
             if not verdict.done():
                 verdict.cancel()
         if isinstance(verdict, asyncio.Future):
-            if verdict.done() and not verdict.cancelled() and verdict.exception() is not None:
+            if (
+                verdict.done()
+                and not verdict.cancelled()
+                and verdict.exception() is not None
+            ):
                 _log.warning(
-                    "native stt drop_final kept a final", extra={"error": type(verdict.exception()).__name__}
+                    "native stt drop_final kept a final",
+                    extra={"error": type(verdict.exception()).__name__},
                 )
             elif not self.drops_now() and (self.done_at is None or verdict.cancelled()):
-                _log.warning("native stt drop_final kept a final", extra={"error": "timeout"})
+                _log.warning(
+                    "native stt drop_final kept a final", extra={"error": "timeout"}
+                )
         return self.drops_now()
 
     def cancel(self) -> None:
@@ -93,7 +106,8 @@ class _Decision:
 
 
 def _judge_final(
-    drop_final: Callable[..., bool | Awaitable[bool]], parts: tuple[LiveKitSpeechEvent, ...]
+    drop_final: Callable[..., bool | Awaitable[bool]],
+    parts: tuple[LiveKitSpeechEvent, ...],
 ) -> _Decision:
     """Starts `drop_final` on one provider final as it arrives, so the app reads its own state at that
     moment. A final with no words is never judged."""
@@ -107,17 +121,26 @@ def _judge_final(
             # Its synchronous part alone ran past the deadline: the final is kept, whatever the answer.
             if inspect.iscoroutine(verdict):
                 verdict.close()
-            _log.warning("native stt drop_final kept a final", extra={"error": "timeout"})
+            elif asyncio.isfuture(verdict):
+                # A Task or Future it returned would otherwise run on unowned, past the stream's close.
+                verdict.cancel()
+            _log.warning(
+                "native stt drop_final kept a final", extra={"error": "timeout"}
+            )
             return _Decision(None, started)
         if not inspect.isawaitable(verdict):
             return _Decision(verdict is True, started)
         return _Decision(asyncio.ensure_future(verdict), started)
     except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 -- a failing guard keeps the final
-        _log.warning("native stt drop_final kept a final", extra={"error": type(error).__name__})
+        _log.warning(
+            "native stt drop_final kept a final", extra={"error": type(error).__name__}
+        )
         return _Decision(None, started)
 
 
-def _interim_dropped(drop_final: Callable[..., bool | Awaitable[bool]], text: str) -> bool:
+def _interim_dropped(
+    drop_final: Callable[..., bool | Awaitable[bool]], text: str
+) -> bool:
     """Whether `drop_final` drops an interim. It must answer at once: an awaitable answer, or an exception,
     keeps the interim."""
     if not text.strip():
@@ -125,7 +148,10 @@ def _interim_dropped(drop_final: Callable[..., bool | Awaitable[bool]], text: st
     try:
         verdict = drop_final(text, final=False)
     except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 -- a failing guard keeps the interim
-        _log.warning("native stt drop_final kept an interim", extra={"error": type(error).__name__})
+        _log.warning(
+            "native stt drop_final kept an interim",
+            extra={"error": type(error).__name__},
+        )
         return False
     if inspect.isawaitable(verdict):
         if inspect.iscoroutine(verdict):
@@ -171,7 +197,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         check_admission: Callable[[], None],
         wait_for_turn_commit: bool = False,
         input_timeline: NativeInputTimeline | None = None,
-        continuation_delay: Callable[[str, float], Awaitable[float | None]] | None = None,
+        continuation_delay: Callable[[str, float], Awaitable[float | None]]
+        | None = None,
         reconsider_turn: Callable[[], None] = lambda: None,
         drop_final: Callable[..., bool | Awaitable[bool]] | None = None,
     ) -> None:
@@ -271,28 +298,42 @@ class NativeSpeechStream(stt.RecognizeStream):
             try:
                 occurrence = self._input_timeline.occurrence_of(frame)
                 start, synthetic = occurrence.start, occurrence.synthetic
-                if not synthetic and self._input_end is not None and start < self._input_end:
-                    raise GatewayError("Native STT input moved backwards", retryable=False)
+                if (
+                    not synthetic
+                    and self._input_end is not None
+                    and start < self._input_end
+                ):
+                    raise GatewayError(
+                        "Native STT input moved backwards", retryable=False
+                    )
             except GatewayError as error:
                 if not self._fatal.done():
                     self._fatal.set_exception(error)
                 self._input_ch.close()
                 return
             previous = (
-                self._input_sources[-1] + (
-                    Fraction(0) if self._input_synthetic[-1]
+                self._input_sources[-1]
+                + (
+                    Fraction(0)
+                    if self._input_synthetic[-1]
                     else self._received_duration - self._input_positions[-1]
-                ) if self._input_sources else None
+                )
+                if self._input_sources
+                else None
             )
             if previous != start or self._input_synthetic[-1] != synthetic:
                 self._input_positions.append(self._received_duration)
                 self._input_sources.append(start)
                 self._input_synthetic.append(synthetic)
             if not synthetic:
-                self._input_end = start + Fraction(frame.samples_per_channel, frame.sample_rate)
+                self._input_end = start + Fraction(
+                    frame.samples_per_channel, frame.sample_rate
+                )
         super().push_frame(frame)
         self._queued_samples = queued
-        self._received_duration += Fraction(frame.samples_per_channel, frame.sample_rate)
+        self._received_duration += Fraction(
+            frame.samples_per_channel, frame.sample_rate
+        )
 
     def _source_time(self, local: Fraction, *, end: bool = False) -> float:
         if self._input_timeline is None or not self._input_positions:
@@ -301,10 +342,14 @@ class NativeSpeechStream(stt.RecognizeStream):
         # start to the following one. Do not fabricate PCM for omitted input.
         search = bisect_left if end else bisect_right
         index = max(0, search(self._input_positions, local) - 1)
-        return float(self._input_sources[index] + (
-            Fraction(0) if self._input_synthetic[index]
-            else local - self._input_positions[index]
-        ))
+        return float(
+            self._input_sources[index]
+            + (
+                Fraction(0)
+                if self._input_synthetic[index]
+                else local - self._input_positions[index]
+            )
+        )
 
     def _frame(self, raw: bytes) -> rtc.AudioFrame:
         assert self._channels is not None
@@ -336,7 +381,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         # onset. Read the owned stream's actual, updateable threshold.
         options = getattr(self._vad_stream, "_opts", None)
         threshold = getattr(
-            self._vad_stream, "activation_threshold",
+            self._vad_stream,
+            "activation_threshold",
             getattr(options, "activation_threshold", None),
         )
         if threshold is None:
@@ -348,8 +394,14 @@ class NativeSpeechStream(stt.RecognizeStream):
                     retryable=False,
                 )
             return event.raw_accumulated_speech > 0
-        if not isinstance(threshold, (float, int)) or not math.isfinite(threshold) or not 0 <= threshold <= 1:
-            raise GatewayError("Invalid local speech activation threshold", retryable=False)
+        if (
+            not isinstance(threshold, (float, int))
+            or not math.isfinite(threshold)
+            or not 0 <= threshold <= 1
+        ):
+            raise GatewayError(
+                "Invalid local speech activation threshold", retryable=False
+            )
         if not math.isfinite(event.probability) or not 0 <= event.probability <= 1:
             raise GatewayError("Invalid local speech probability", retryable=False)
         return event.probability >= threshold
@@ -360,7 +412,9 @@ class NativeSpeechStream(stt.RecognizeStream):
         try:
             if self._turn_vad is not None:
                 self._vad_stream = self._turn_vad.stream()
-                self._probability_vad = ProbabilityVAD.for_stream(self._vad_stream, self._sample_rate)
+                self._probability_vad = ProbabilityVAD.for_stream(
+                    self._vad_stream, self._sample_rate
+                )
             feed = asyncio.create_task(self._feed(), name="speko.native.stt.input")
             tasks.append(feed)
             if self._vad_stream is not None:
@@ -497,14 +551,20 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._drain_vad_tail()
 
         loop = asyncio.get_running_loop()
-        self._vad_tail_timer = loop.call_later(max(0, self._vad_idle_deadline - loop.time()), drain)
+        self._vad_tail_timer = loop.call_later(
+            max(0, self._vad_idle_deadline - loop.time()), drain
+        )
 
     def _drain_vad_tail(self) -> None:
         try:
             self._pad_vad_tail()
         except Exception:  # noqa: BLE001 -- detector errors can contain content
             if not self._fatal.done():
-                self._fatal.set_exception(GatewayError("Local speech inference could not drain input", retryable=False))
+                self._fatal.set_exception(
+                    GatewayError(
+                        "Local speech inference could not drain input", retryable=False
+                    )
+                )
 
     def _bound_vad_onset(self, *, progress: bool) -> None:
         if progress and self._vad_onset_timer is not None:
@@ -521,10 +581,12 @@ class NativeSpeechStream(stt.RecognizeStream):
         def unresolved() -> None:
             self._vad_onset_timer = None
             if self._vad_onset_pending and not self._fatal.done():
-                self._fatal.set_exception(GatewayError(
-                    "Local speech onset requires a control-plane recovery decision",
-                    retryable=False,
-                ))
+                self._fatal.set_exception(
+                    GatewayError(
+                        "Local speech onset requires a control-plane recovery decision",
+                        retryable=False,
+                    )
+                )
 
         self._vad_onset_timer = asyncio.get_running_loop().call_later(1.0, unresolved)
 
@@ -536,7 +598,9 @@ class NativeSpeechStream(stt.RecognizeStream):
         # One bounded inference window completes a partial input window,
         # including the detector resampler's filter tail. Never add repeated
         # empty windows, and bound outstanding padding independently of PCM.
-        if not final and (audio.last_padded == audio.real_fed or audio.padding_pending >= size):
+        if not final and (
+            audio.last_padded == audio.real_fed or audio.padding_pending >= size
+        ):
             return
         audio.last_padded = audio.real_fed
         self._push_vad_audio(self._frame(bytes(size)), padding=True)
@@ -570,12 +634,20 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._processed_samples += samples
                 boundary = None
                 if self._probability_vad is not None:
-                    boundary = self._probability_vad.observe(event, samples=samples, end=self._processed_samples, history=bytes(self._history), channels=self._channels)
+                    boundary = self._probability_vad.observe(
+                        event,
+                        samples=samples,
+                        end=self._processed_samples,
+                        history=bytes(self._history),
+                        channels=self._channels,
+                    )
                     self._vad_speaking = self._probability_vad.speaking
                     self._vad_onset_pending = self._probability_vad.onset_pending
                 else:
                     self._vad_speaking = event.speaking
-                    self._vad_onset_pending = not event.speaking and self._possible_onset(event)
+                    self._vad_onset_pending = (
+                        not event.speaking and self._possible_onset(event)
+                    )
                 self._bound_vad_onset(progress=samples > 0)
                 if self._gateway_stream is not None and real:
                     await self._send_audio(real)
@@ -610,7 +682,9 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._assigned_until = self._processed_samples
                 self._unprocessed.clear()
             await self._finish_turn()
-        self._vad_finished = self._probability_vad is not None and not self._vad_audio.real_pending
+        self._vad_finished = (
+            self._probability_vad is not None and not self._vad_audio.real_pending
+        )
         self._reconsider_turn()
         if self._turn_commit is not None:
             await asyncio.wait_for(
@@ -638,10 +712,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                 "Local speech boundary reused completed audio", retryable=False
             )
         self._request_start_sample = request_start
-        if (
-            not math.isfinite(event.speech_duration)
-            or event.speech_duration < 0
-        ):
+        if not math.isfinite(event.speech_duration) or event.speech_duration < 0:
             raise GatewayError(
                 "Local speech detector changed its timeline", retryable=False
             )
@@ -697,10 +768,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                 retryable=False,
             )
         if self._gateway_stream is not None:
-            if (
-                not math.isfinite(event.silence_duration)
-                or event.silence_duration < 0
-            ):
+            if not math.isfinite(event.silence_duration) or event.silence_duration < 0:
                 raise GatewayError(
                     "Local speech detector changed its timeline",
                     retryable=False,
@@ -776,7 +844,12 @@ class NativeSpeechStream(stt.RecognizeStream):
                 elif event.type == "session.closed":
                     self._terminal.set_result(None)
                 elif event.type == "transcript.delta":
-                    if self._drop_final is not None and _interim_dropped(self._drop_final, event.text):
+                    # Not while the stream tears down: no guard starts once its session is closing.
+                    if (
+                        self._drop_final is not None
+                        and not self._tearing_down
+                        and _interim_dropped(self._drop_final, event.text)
+                    ):
                         # Never seen by the framework, so it cannot be promoted to a turn; an empty interim
                         # clears what an earlier one showed.
                         event = replace(event, text="")
@@ -794,28 +867,48 @@ class NativeSpeechStream(stt.RecognizeStream):
         except Exception:
             # After a finishing turn's terminal frame this is a failed socket
             # close, which _close logs: the turn is complete.
-            if not (self._finishing and self._terminal.done()) and not self._fatal.done():
+            if (
+                not (self._finishing and self._terminal.done())
+                and not self._fatal.done()
+            ):
                 self._fatal.set_exception(
                     GatewayError("Native speech execution failed", retryable=False)
                 )
             raise
 
-    def _emit(self, event: LiveKitSpeechEvent, kind: stt.SpeechEventType, batch: NativeFinalBatch | None = None, index: int = 0, capture_end: int | None = None) -> None:
+    def _emit(
+        self,
+        event: LiveKitSpeechEvent,
+        kind: stt.SpeechEventType,
+        batch: NativeFinalBatch | None = None,
+        index: int = 0,
+        capture_end: int | None = None,
+    ) -> None:
         offset = Fraction(self._request_start_sample, self._sample_rate)
         whole = (
             event.speaker_id is not None
-            and event.start_time is None and event.end_time is None
+            and event.start_time is None
+            and event.end_time is None
             and event.canonical_text in (None, event.text)
         )
         start, end = event.start_time, event.end_time
-        if whole and capture_end is not None and capture_end > self._request_start_sample:
+        if (
+            whole
+            and capture_end is not None
+            and capture_end > self._request_start_sample
+        ):
             # A single whole-final label covers this physical request. These
             # are captured request bounds, never invented provider word times.
-            start, end = 0.0, (capture_end - self._request_start_sample) / self._sample_rate
+            start, end = (
+                0.0,
+                (capture_end - self._request_start_sample) / self._sample_rate,
+            )
         data = NativeSpeechData(
             language=event.language or self._language,
             text=event.text,
-            speaker_id=f"{self._speaker_scope}:{event.speaker_id}" if event.speaker_id is not None else None,
+            speaker_id=f"{self._speaker_scope}:{event.speaker_id}"
+            if event.speaker_id is not None
+            else None,
             start_time=self._source_time(offset + Fraction(str(start)))
             if start is not None
             else 0.0,
@@ -826,7 +919,13 @@ class NativeSpeechStream(stt.RecognizeStream):
         data.canonical_text = event.canonical_text
         data.provider_speaker_id = event.speaker_id
         data._native_speaker_scope = self._speaker_scope
-        data.timing_source = "captured_request" if whole and start is not None else "provider" if start is not None and end is not None else None
+        data.timing_source = (
+            "captured_request"
+            if whole and start is not None
+            else "provider"
+            if start is not None and end is not None
+            else None
+        )
         data._native_timing_unavailable = whole and start is None
         if start is not None and end is not None:
             data._native_input_times = (
@@ -860,20 +959,27 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._log_gate("stream", self._gate_open(self._turn_text))
 
     def _gate_open(self, transcript: str) -> bool:
-        text_match = not self._turn_text or " ".join(transcript.split()) == self._turn_text
+        text_match = (
+            not self._turn_text or " ".join(transcript.split()) == self._turn_text
+        )
         # Live frames never let the input go idle, so the count of audio the detector has not analysed is
         # exactly zero only when frame and window boundaries line up (about every 6 s on a room track). The
         # commit needs the audio that existed when the framework tried to commit to be analysed, not audio
         # that arrived after, so resumed speech in it is still classified first.
         analysed = self._available_samples == 0 or (
-            self._commit_mark is not None and self._processed_samples >= self._commit_mark
+            self._commit_mark is not None
+            and self._processed_samples >= self._commit_mark
         )
         idle = not self._vad_speaking and not self._vad_onset_pending and analysed
-        return not self._wait_for_turn_commit or self._task.done() or (
-            not self._pending_transcript
-            and not self._classifying_boundary
-            and (self._awaiting_new_turn or self._vad_finished or idle)
-            and text_match
+        return (
+            not self._wait_for_turn_commit
+            or self._task.done()
+            or (
+                not self._pending_transcript
+                and not self._classifying_boundary
+                and (self._awaiting_new_turn or self._vad_finished or idle)
+                and text_match
+            )
         )
 
     def _log_gate(self, source: str, permitted: bool) -> None:
@@ -885,11 +991,20 @@ class NativeSpeechStream(stt.RecognizeStream):
         _log.info(
             "native stt commit gate source=%s permitted=%s available=%d pending=%s classifying=%s "
             "awaiting_new=%s vad_finished=%s speaking=%s onset=%s",
-            source, permitted, self._available_samples, self._pending_transcript, self._classifying_boundary,
-            self._awaiting_new_turn, self._vad_finished, self._vad_speaking, self._vad_onset_pending,
+            source,
+            permitted,
+            self._available_samples,
+            self._pending_transcript,
+            self._classifying_boundary,
+            self._awaiting_new_turn,
+            self._vad_finished,
+            self._vad_speaking,
+            self._vad_onset_pending,
         )
 
-    def permits_framework_commit(self, transcript: str, *, attempt: bool = False) -> bool:
+    def permits_framework_commit(
+        self, transcript: str, *, attempt: bool = False
+    ) -> bool:
         if attempt and self._commit_mark is None:
             # The framework's endpointing delay is over and it is committing: the audio received so far must be
             # analysed first; later audio does not hold this commit. The mark stays for the framework's retries
@@ -953,23 +1068,52 @@ class NativeSpeechStream(stt.RecognizeStream):
             # Bind the actual current activity again before publishing finals,
             # including a handoff while the physical request was in flight.
             self._check_admission()
-        previous = self._canonical_turn if self._turn_commit is not None and not self._turn_commit.done() else None
-        canonical = [event.text if event.canonical_text is None else event.canonical_text for event in self._finals]
+        previous = (
+            self._canonical_turn
+            if self._turn_commit is not None and not self._turn_commit.done()
+            else None
+        )
+        canonical = [
+            event.text if event.canonical_text is None else event.canonical_text
+            for event in self._finals
+        ]
         text = " ".join(text for text in canonical if text)
-        self._canonical_turn = previous if previous is not None and not text else NativeTranscript(previous, text)
+        self._canonical_turn = (
+            previous
+            if previous is not None and not text
+            else NativeTranscript(previous, text)
+        )
         canonical_text = self._canonical_turn.render()
         if len(canonical_text) > 1 << 20:
-            raise GatewayError("Native speech transcript exceeded its bound", retryable=False)
+            raise GatewayError(
+                "Native speech transcript exceeded its bound", retryable=False
+            )
         self._turn_text = " ".join(canonical_text.split())
         if self._dropped_all and self._wait_for_turn_commit:
             self._project_kept_turn()
-        if self._wait_for_turn_commit and self._turn_text and (self._turn_commit is None or self._turn_commit.done()):
+        if (
+            self._wait_for_turn_commit
+            and self._turn_text
+            and (self._turn_commit is None or self._turn_commit.done())
+        ):
             self._turn_commit = asyncio.get_running_loop().create_future()
         self._pending_transcript = False
-        batch = NativeFinalBatch(self, self._canonical_turn, tuple(event.text for event in self._finals)) if self._wait_for_turn_commit and self._finals else None
+        batch = (
+            NativeFinalBatch(
+                self, self._canonical_turn, tuple(event.text for event in self._finals)
+            )
+            if self._wait_for_turn_commit and self._finals
+            else None
+        )
         for index, event in enumerate(self._finals):
-            capture_end = (self._processed_samples if speech_end is None else speech_end) if single and len(self._finals) == 1 else None
-            self._emit(event, stt.SpeechEventType.FINAL_TRANSCRIPT, batch, index, capture_end)
+            capture_end = (
+                (self._processed_samples if speech_end is None else speech_end)
+                if single and len(self._finals) == 1
+                else None
+            )
+            self._emit(
+                event, stt.SpeechEventType.FINAL_TRANSCRIPT, batch, index, capture_end
+            )
         self._event_ch.send_nowait(
             stt.SpeechEvent(
                 type=stt.SpeechEventType.END_OF_SPEECH,
@@ -978,12 +1122,15 @@ class NativeSpeechStream(stt.RecognizeStream):
                     stt.SpeechData(
                         language=self._language,
                         text="",
-                        end_time=self._source_time(Fraction(
-                            self._processed_samples
-                            if speech_end is None
-                            else speech_end,
-                            self._sample_rate,
-                        ), end=True),
+                        end_time=self._source_time(
+                            Fraction(
+                                self._processed_samples
+                                if speech_end is None
+                                else speech_end,
+                                self._sample_rate,
+                            ),
+                            end=True,
+                        ),
                     )
                 ],
             )
@@ -993,7 +1140,13 @@ class NativeSpeechStream(stt.RecognizeStream):
         # The request has ended at the relay: a cancel while its socket closes
         # leaves nothing to fence.
         self._admission_started = False
-        keep = max(0, bisect_right(self._input_positions, Fraction(self._assigned_until, self._sample_rate)) - 1)
+        keep = max(
+            0,
+            bisect_right(
+                self._input_positions, Fraction(self._assigned_until, self._sample_rate)
+            )
+            - 1,
+        )
         if keep:
             del self._input_positions[:keep]
             del self._input_sources[:keep]
@@ -1017,9 +1170,11 @@ class NativeSpeechStream(stt.RecognizeStream):
         elif isinstance(decision.verdict, asyncio.Future):
             request = self._request_id
             decision.verdict.add_done_callback(
-                lambda _f: self._clear_interim(superseded)
-                if decision.drops_now() and self._request_id == request
-                else None
+                lambda _f: (
+                    self._clear_interim(superseded)
+                    if decision.drops_now() and self._request_id == request
+                    else None
+                )
             )
 
     def _clear_interim(self, superseded: LiveKitSpeechEvent | None) -> None:
@@ -1027,7 +1182,12 @@ class NativeSpeechStream(stt.RecognizeStream):
         explicit commit: cleared in event order, as soon as the final is known dropped, unless a newer
         interim has replaced it."""
         shown = self._last_interim
-        if shown is superseded and shown is not None and shown.text.strip() and self._gateway_stream is not None:
+        if (
+            shown is superseded
+            and shown is not None
+            and shown.text.strip()
+            and self._gateway_stream is not None
+        ):
             self._last_interim = replace(shown, text="")
             self._emit(self._last_interim, stt.SpeechEventType.INTERIM_TRANSCRIPT)
 
@@ -1046,7 +1206,9 @@ class NativeSpeechStream(stt.RecognizeStream):
             return
         if not self._stt._owns_native_recognition(activity.stt):
             return
-        recognition._audio_transcript = self._canonical_turn.render() if self._canonical_turn is not None else ""
+        recognition._audio_transcript = (
+            self._canonical_turn.render() if self._canonical_turn is not None else ""
+        )
         recognition._audio_interim_transcript = ""
 
     def _cancel_decisions(self) -> None:
@@ -1075,7 +1237,9 @@ class NativeSpeechStream(stt.RecognizeStream):
             # would hide the kept words from the transcript projection, which reads the last final. Whole
             # provider finals only: a kept final keeps the part that carries its canonical text.
             while len(groups) > 1 and all(part.text == "" for part in groups[-1]):
-                if not any(part.text.strip() for group in groups[:-1] for part in group):
+                if not any(
+                    part.text.strip() for group in groups[:-1] for part in group
+                ):
                     break
                 groups.pop()
             self._clear_interim(self._last_interim)
