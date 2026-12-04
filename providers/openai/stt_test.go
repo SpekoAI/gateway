@@ -684,6 +684,7 @@ func TestSTTCloseCountsAFinalOnlyOnceDelivered(t *testing.T) {
 	stream.model = "gpt-transcribe"
 	stream.sessionID = "sess_a"
 	stream.committed = []string{"item_1"}
+	stream.unanswered = []string{"item_1"}
 	stream.pendingCommits.Store(1)
 	stream.closing.Store(true)
 	done := make(chan error, 1)
