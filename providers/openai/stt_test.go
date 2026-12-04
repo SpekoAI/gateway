@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -521,11 +522,11 @@ func TestSTTEmptyBufferCommitErrorNeverKillsTheStream(t *testing.T) {
 
 	for _, frame := range []string{emptyCommit, tooSmall} {
 		stream, cancel := newHandlerOnlySTTStream()
-		stream.commitPending.Store(true)
+		stream.pendingCommits.Store(1)
 		if err := stream.handleMessage([]byte(frame)); err != nil {
 			t.Fatalf("an empty-commit rejection must not kill the stream: %v", err)
 		}
-		if stream.commitPending.Load() {
+		if stream.pendingCommits.Load() != 0 {
 			t.Fatal("the rejected commit is abandoned, not left pending")
 		}
 		// The turn is skipped observably, and the stream keeps processing:
@@ -592,6 +593,83 @@ func TestSTTCloseCommitsTrailingTurn(t *testing.T) {
 		t.Fatalf("write after close = %v, want ErrSessionClosed", err)
 	}
 	_ = stream.Abort(context.Background())
+}
+
+// TestSTTCloseWaitsForTheLastCommitsFinal: a turn's final, then more audio
+// and Close. The earlier final must not end the wait: the final answering
+// Close's commit arrives later, with usage, and is delivered and charged.
+func TestSTTCloseWaitsForTheLastCommitsFinal(t *testing.T) {
+	t.Parallel()
+
+	handshakes := make(chan *http.Request, 1)
+	frames := make(chan []byte, 8)
+	server := newRealtimeServer(t, handshakes, frames, func(ctx context.Context, conn *websocket.Conn) {
+		commits := 0
+		for {
+			_, payload, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var message struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(payload, &message) != nil || message.Type != "input_audio_buffer.commit" {
+				continue
+			}
+			commits++
+			item := fmt.Sprintf("item_%d", commits)
+			if commits == 2 {
+				time.Sleep(100 * time.Millisecond) // the last final comes late
+			}
+			writeServerJSON(t, ctx, conn, `{"type":"input_audio_buffer.committed","item_id":"`+item+`"}`)
+			writeServerJSON(t, ctx, conn, `{"type":"conversation.item.input_audio_transcription.completed","item_id":"`+item+`","transcript":"turn","usage":{"type":"duration","seconds":1}}`)
+		}
+	})
+	defer server.Close()
+
+	stream := openSTT(t, server.URL, nil)
+	defer stream.Abort(context.Background())
+	ctx := context.Background()
+	if err := stream.WriteAudio(ctx, make([]byte, 4800)); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CommitAudio(ctx); err != nil {
+		t.Fatal(err)
+	}
+	charged := map[string]bool{}
+	timeout := time.After(5 * time.Second)
+	for !charged["item/item_1"] {
+		select {
+		case event := <-stream.Events():
+			if event.Billing != nil && event.Billing.Complete {
+				charged[event.Billing.OperationID] = true
+			}
+		case <-timeout:
+			t.Fatal("no final for the first turn")
+		}
+	}
+	if err := stream.WriteAudio(ctx, make([]byte, 4800)); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case event, ok := <-stream.Events():
+			if !ok {
+				if !charged["item/item_2"] {
+					t.Fatal("the stream ended before the final that answers Close's commit")
+				}
+				return
+			}
+			if event.Billing != nil && event.Billing.Complete {
+				charged[event.Billing.OperationID] = true
+			}
+		case <-timeout:
+			t.Fatal("the stream did not end after the last final")
+		}
+	}
 }
 
 // TestSTTRejectsMismatchedPlans covers every way a plan can be wrong for this

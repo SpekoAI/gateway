@@ -399,9 +399,12 @@ type sttStream struct {
 	// after the runtime already committed the batch turn. OpenAI rejects an
 	// empty second commit, and—more importantly—never closes a transcription
 	// socket on its own after a completed item.
-	commitSent    atomic.Bool
-	commitPending atomic.Bool
-	finalSeen     atomic.Bool
+	commitSent atomic.Bool
+	// pendingCommits counts commits sent and not yet answered (by a completed
+	// item or an empty-buffer rejection). Close waits until it is zero, so the
+	// final that answers the last commit lands before the read stops; a final
+	// from an earlier turn does not end the wait.
+	pendingCommits atomic.Int64
 
 	// partial is the running text of the CURRENT turn, owned solely by readLoop.
 	partial   string
@@ -477,9 +480,9 @@ func (s *sttStream) WriteAudio(ctx context.Context, audio []byte) error {
 // ONLY thing that makes the model emit an utterance final, so the runtime's
 // end-of-speech signal has to reach the provider through this method.
 func (s *sttStream) CommitAudio(ctx context.Context) error {
-	s.commitPending.Store(true)
+	s.pendingCommits.Add(1)
 	if err := s.writeJSON(ctx, sttControlEvent{Type: "input_audio_buffer.commit"}); err != nil {
-		s.commitPending.Store(false)
+		s.answerCommit()
 		return err
 	}
 	s.commitSent.Store(true)
@@ -519,10 +522,11 @@ func (s *sttStream) Close(ctx context.Context) error {
 			}
 		}
 		s.closed.Store(true)
-		// A very fast completion may land between CommitAudio and Close. In that
-		// case there is no future provider frame to wake the read loop, so cancel
-		// it here after the already-emitted final has been preserved.
-		if s.finalSeen.Load() {
+		// Every commit may already be answered (a fast completion between
+		// CommitAudio and here, or no commit outstanding at all). Then no
+		// future provider frame wakes the read loop, so cancel it here; the
+		// finals already emitted are preserved.
+		if s.pendingCommits.Load() == 0 {
 			s.cancel()
 		}
 		if s.closeErr != nil {
@@ -530,6 +534,21 @@ func (s *sttStream) Close(ctx context.Context) error {
 		}
 	})
 	return s.closeErr
+}
+
+// answerCommit records that one outstanding commit was answered and returns
+// how many remain. It never goes below zero: OpenAI can answer a commit the
+// adapter did not send (a completion with no commit, a repeat).
+func (s *sttStream) answerCommit() int64 {
+	for {
+		pending := s.pendingCommits.Load()
+		if pending <= 0 {
+			return 0
+		}
+		if s.pendingCommits.CompareAndSwap(pending, pending-1) {
+			return pending - 1
+		}
+	}
 }
 
 func (s *sttStream) abort() error {
@@ -659,8 +678,7 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		// An empty transcript is still a completed turn. Silence legitimately
 		// produces one, and suppressing it leaves batch callers waiting forever
 		// for the final event that closes their response.
-		s.commitPending.Store(false)
-		s.finalSeen.Store(true)
+		pending := s.answerCommit()
 		err := s.emit(runtimepkg.ProviderEvent{
 			Type:       protocol.EventTranscriptFinal,
 			Data:       sttTranscriptData(text, true, message),
@@ -669,9 +687,10 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		})
 		// Realtime transcription has no end-session control and does not close
 		// after a committed item. Once Close has been requested, the completed
-		// item is the graceful terminal acknowledgement; canceling the read
-		// context closes Events so batch callers can return.
-		if err == nil && s.closing.Load() {
+		// item answering the last outstanding commit is the graceful terminal
+		// acknowledgement; canceling the read context closes Events so batch
+		// callers can return.
+		if err == nil && s.closing.Load() && pending == 0 {
 			s.cancel()
 		}
 		return err
@@ -691,13 +710,13 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		// already closing is released exactly as a completed final would
 		// release it — no final will ever arrive for a rejected commit.
 		if sttIsEmptyBufferError(message.Error) {
-			s.commitPending.Store(false)
+			pending := s.answerCommit()
 			err := s.emit(runtimepkg.ProviderEvent{
 				Type:       protocol.EventWarning,
 				Data:       marshalData(map[string]any{"message": "OpenAI rejected a commit with no buffered audio; turn skipped"}),
 				Extensions: sttExtension(raw),
 			})
-			if err == nil && s.closing.Load() {
+			if err == nil && s.closing.Load() && pending == 0 {
 				s.cancel()
 			}
 			return err
