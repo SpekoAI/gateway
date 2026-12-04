@@ -706,9 +706,19 @@ func (s *sttStream) handleMessage(payload []byte) error {
 	case "input_audio_buffer.committed":
 		// The acknowledgement names the item a commit created: that item's
 		// completion is a turn this socket still owes (see itemBilling).
-		if message.ItemID != "" {
-			s.committed = boundedAppend(s.committed, message.ItemID)
+		if message.ItemID == "" {
+			return nil
 		}
+		if len(s.committed) == sttBilledWindow {
+			// The owed list is full: its oldest turn leaves it now, recorded
+			// as an incomplete charge, so the report stays incomplete rather
+			// than complete without that turn. A later final with usage for
+			// it still completes the same operation.
+			evicted := s.committed[0]
+			s.committed = boundedAppend(s.committed, message.ItemID)
+			return s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Billing: s.owedBilling(evicted)})
+		}
+		s.committed = boundedAppend(s.committed, message.ItemID)
 		return nil
 	case "input_audio_buffer.cleared",
 		"conversation.item.created", "conversation.item.added", "conversation.item.done":
@@ -771,6 +781,16 @@ func (s *sttStream) itemBilling(message sttInboundMessage) *protocol.BillingObse
 		s.committed = slices.DeleteFunc(s.committed, func(owed string) bool { return owed == id })
 	} else if id != "" && !slices.Contains(s.committed, id) {
 		return nil
+	}
+	return observation
+}
+
+// owedBilling is the incomplete charge of an owed turn whose final has not
+// arrived: the item's operation with no quantities.
+func (s *sttStream) owedBilling(id string) *protocol.BillingObservation {
+	observation := transcriptionBilling("item/"+id, s.model, "streaming", nil)
+	if s.sessionID != "" {
+		observation.ProviderResponseID = s.sessionID + "/" + id
 	}
 	return observation
 }

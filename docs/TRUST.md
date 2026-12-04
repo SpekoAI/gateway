@@ -468,6 +468,7 @@ provider operation.
   `input_audio_buffer.committed` and not yet charged (at most 64 are kept).
   Any other such completion, such as a late repeat of an item charged earlier,
   is not reported, so it cannot invalidate turns already charged.
+- An owed turn pushed out of the full list of 64 is reported as incomplete at that moment, so the report stays incomplete rather than complete without it.
 
 ### Soniox usage attribution
 

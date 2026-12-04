@@ -349,6 +349,49 @@ func TestRealtimeTranscriptionLateRepeatWithoutUsageIsDropped(t *testing.T) {
 	}
 }
 
+// TestRealtimeTranscriptionOverflowingOwedTurnStaysIncomplete: 65 commits
+// acknowledged before any final. The 65th pushes the oldest owed turn out of
+// the list, and that turn is charged incomplete at once, so the report cannot
+// look complete without it. Its later final without usage adds nothing; a
+// final with usage completes the same operation.
+func TestRealtimeTranscriptionOverflowingOwedTurnStaysIncomplete(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.events = make(chan runtimepkg.ProviderEvent, 4)
+	stream.model = "gpt-transcribe"
+	stream.sessionID = "sess_a"
+	for i := range sttBilledWindow + 1 {
+		if err := stream.handleMessage([]byte(fmt.Sprintf(`{"type":"input_audio_buffer.committed","item_id":"item_%d"}`, i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(stream.committed) != sttBilledWindow {
+		t.Fatalf("%d owed ids remembered", len(stream.committed))
+	}
+	evicted := <-stream.events
+	if evicted.Type != protocol.EventUsageObserved || evicted.Billing == nil || evicted.Billing.Complete || evicted.Billing.OperationID != "item/item_0" || evicted.Billing.ProviderResponseID != "sess_a/item_0" || len(evicted.Data) != 0 {
+		t.Fatalf("evicted turn %+v", evicted)
+	}
+	if len(stream.events) != 0 {
+		t.Fatal("more than the one evicted turn was charged")
+	}
+	final := func(usage string) *protocol.BillingObservation {
+		t.Helper()
+		if err := stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_0","transcript":"x"` + usage + `}`)); err != nil {
+			t.Fatal(err)
+		}
+		return (<-stream.events).Billing
+	}
+	if billing := final(""); billing != nil {
+		t.Fatalf("the evicted turn's final without usage was charged again: %+v", billing)
+	}
+	if billing := final(`,"usage":{"type":"duration","seconds":1}`); billing == nil || !billing.Complete || billing.OperationID != "item/item_0" {
+		t.Fatalf("the evicted turn's final with usage: %+v", billing)
+	}
+}
+
 func billedOperationID(t *testing.T, event runtimepkg.ProviderEvent) string {
 	t.Helper()
 	if event.Billing == nil {
