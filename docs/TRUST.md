@@ -192,7 +192,7 @@ Content-free usage telemetry is on by default for every installation.
 | --- | --- |
 | `session.opened` | Provider connection latency in milliseconds |
 | `agent.event` | Canonical event type and sequence number |
-| `usage.observed` | Optional provider request ID or processed-audio milliseconds. Google may omit the payload |
+| `usage.observed` | Optional processed-audio milliseconds. Authenticated events may carry the provider request ID |
 | `usage.finalized` | Accepted characters or complete-PCM duration in thousandths of the declared unit, after an opened session ends |
 | `usage.reported` | Legacy observation. Never proof of terminal usage |
 | `session.closed` | No payload |

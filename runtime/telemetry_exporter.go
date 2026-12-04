@@ -23,6 +23,7 @@ const (
 	defaultTelemetryFlushInterval  = 5 * time.Second
 	telemetryFlushQueueSize        = 8
 	telemetryTickInterval          = 250 * time.Millisecond
+	anonymousObservationMaxBytes   = 4 * 1024
 )
 
 // TelemetryExporterConfig bounds every exporter resource explicitly. All
@@ -138,6 +139,9 @@ func (e *TelemetryExporter) TryRecord(event TelemetryEvent) bool {
 	if e.closed.Load() {
 		return false
 	}
+	if event.Destination.Token == "" && event.Name == string(protocol.EventUsageObserved) {
+		event.Data = anonymousObservation(event.Data)
+	}
 	if event.EventID == "" {
 		event.EventID = newTelemetryEventID()
 	}
@@ -149,6 +153,23 @@ func (e *TelemetryExporter) TryRecord(event TelemetryEvent) bool {
 		e.dropped.Add(1)
 		return false
 	}
+}
+
+// Anonymous observations carry the provider-neutral duration when it is
+// available. Keep provider correlation and adapter-specific fields out of
+// public telemetry, including when a BYOK adapter adds more data later.
+func anonymousObservation(data json.RawMessage) json.RawMessage {
+	if len(data) == 0 || len(data) > anonymousObservationMaxBytes {
+		return nil
+	}
+	var observation struct {
+		AudioProcessedMS *int64 `json:"audio_processed_ms"`
+	}
+	if err := json.Unmarshal(data, &observation); err != nil || observation.AudioProcessedMS == nil || *observation.AudioProcessedMS < 0 {
+		return nil
+	}
+	encoded, _ := json.Marshal(observation)
+	return encoded
 }
 
 // Close stops intake, flushes buffered events, and waits for delivery to

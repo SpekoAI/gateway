@@ -8,12 +8,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/SpekoAI/gateway/protocol"
+	"github.com/SpekoAI/gateway/providers/mock"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 )
 
@@ -291,6 +293,93 @@ func TestTelemetryExporterUsesAnonymousDefaultDestination(t *testing.T) {
 	requests := waitForRequests(t, capture, 1)
 	if requests[0].authorization != "" || len(requests[0].events) != 1 {
 		t.Fatalf("anonymous telemetry request = %+v", requests[0])
+	}
+}
+
+func TestAnonymousBYOKTelemetryKeepsOnlyBoundedDuration(t *testing.T) {
+	t.Parallel()
+	observations := []string{
+		`{"provider_request_id":"owned-xai-request","audio_duration_ms":420,"provider_state":"final"}`,
+		`{"provider_request_id":"owned-duration-request","audio_processed_ms":420}`,
+		`{"audio_processed_ms":-1}`,
+		`{"audio_processed_ms":420,"extra":"` + strings.Repeat("x", 4096) + `"}`,
+	}
+	for _, mode := range []struct {
+		name    string
+		disable bool
+	}{{"default", false}, {"suppressed", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			capture := &telemetryCapture{}
+			server := httptest.NewServer(capture.handler(t))
+			t.Cleanup(server.Close)
+			exporter, err := runtimepkg.NewTelemetryExporter(runtimepkg.TelemetryExporterConfig{
+				AnonymousEndpoint: server.URL + "/v1/anonymous-runtime-events", DisableOptionalTelemetry: mode.disable,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = exporter.Close(ctx)
+			})
+			adapter := mock.NewAdapter("mock.anonymous.stt", func(runtimepkg.AdapterRequest) *mock.Stream {
+				stream := mock.NewStream(8)
+				for _, observation := range observations {
+					if err := stream.Emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: json.RawMessage(observation)}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return stream
+			})
+			engine := newEngine(t, adapter, runtimepkg.DefaultLimits(), exporter)
+			plan := validPlan(protocol.SessionKindSTT, adapter.ID(), 60)
+			plan.Telemetry = protocol.Telemetry{}
+			session, err := engine.Open(ctx, runtimepkg.OpenRequest{Kind: protocol.SessionKindSTT, Plan: plan,
+				Media: &protocol.MediaFormat{Encoding: "pcm_s16le", SampleRateHz: 16000, Channels: 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			session.Close()
+			if err := session.Wait(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var clientData []string
+			for _, event := range collectEvents(t, session) {
+				if event.Type == protocol.EventUsageObserved {
+					clientData = append(clientData, string(event.Data))
+				}
+			}
+			if !slices.Equal(clientData, observations) {
+				t.Fatal("telemetry changed the usage payloads delivered to the BYOK caller")
+			}
+			if err := exporter.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			requests := capture.snapshot()
+			if mode.disable {
+				if len(requests) != 0 || exporter.Stats().Suppressed < uint64(len(observations)) {
+					t.Fatalf("optional telemetry was not suppressed: requests=%d stats=%+v", len(requests), exporter.Stats())
+				}
+				return
+			}
+			var exported []string
+			for _, request := range requests {
+				if request.authorization != "" || request.path != "/v1/anonymous-runtime-events" {
+					t.Fatalf("anonymous telemetry used the wrong destination or authorization: %q", request.path)
+				}
+				for _, event := range request.events {
+					if event.Type == protocol.EventUsageObserved {
+						exported = append(exported, string(event.Data))
+					}
+				}
+			}
+			if want := []string{"", `{"audio_processed_ms":420}`, "", ""}; !slices.Equal(exported, want) {
+				t.Fatalf("anonymous usage payloads = %q, want %q", exported, want)
+			}
+		})
 	}
 }
 
