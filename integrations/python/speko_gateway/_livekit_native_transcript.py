@@ -41,11 +41,19 @@ class NativeTranscript:
 
 class NativeFinalBatch:
     def __init__(
-        self, stream: Any, transcript: NativeTranscript, texts: tuple[str, ...]
+        self,
+        stream: Any,
+        transcript: NativeTranscript,
+        texts: tuple[str, ...],
+        canonical: tuple[str, ...],
     ) -> None:
         self.stream = weakref.ref(stream)
-        self.transcript = transcript
+        self.transcript: NativeTranscript | None = transcript
         self.texts = texts
+        self.canonical = canonical
+        self.discarded: set[int] = set()
+        # The (binding, recognition) that consumed this batch's last final.
+        self.delivered: tuple[Any, Any] | None = None
         self.next_index = 0
         self.token = uuid.uuid4().hex
         _batches[self.token] = self
@@ -96,7 +104,9 @@ class NativeFinalBatch:
             return
         # SDKs join every final with a space and some promote interims on a
         # manual-commit timeout. Terminal canonical text supersedes both.
-        recognition._audio_transcript = self.transcript.render()
+        recognition._audio_transcript = (
+            self.transcript.render() if self.transcript is not None else ""
+        )
         stream._reconsider_turn()
 
     def release(self) -> None:
@@ -104,6 +114,59 @@ class NativeFinalBatch:
         if stream is not None:
             stream._final_batches.pop(self.token, None)
         _batches.pop(self.token, None)
+
+
+def discard_native_final(event: Any) -> bool:
+    """Take a native final that an ``stt_node`` does not yield out of its turn.
+
+    Call it, in event order, for each final the node withholds. The turn then
+    commits without that final's words, and a turn left with no words settles
+    so the next one is not held. False means the final is not a native final
+    its turn can still drop; the node must yield it.
+    """
+    if event.type is not stt.SpeechEventType.FINAL_TRANSCRIPT:
+        return False
+    witness = _final_witness(event)
+    if witness is None:
+        return False
+    batch, index = witness
+    stream = batch.stream()
+    commit = stream._turn_commit if stream is not None else None
+    if (
+        stream is None
+        or index != batch.next_index
+        or event.alternatives[0].text != batch.texts[index]
+        or stream._canonical_turn is not batch.transcript
+        or commit is None
+        or commit.done()
+        or batch.commit is None
+        or batch.commit() is not commit
+    ):
+        return False
+    batch.next_index += 1
+    batch.discarded.add(index)
+    text = " ".join(
+        part
+        for i, part in enumerate(batch.canonical)
+        if part and i not in batch.discarded
+    )
+    previous = batch.transcript.previous if batch.transcript is not None else None
+    batch.transcript = NativeTranscript(previous, text) if text else previous
+    stream._canonical_turn = batch.transcript
+    stream._turn_text = (
+        " ".join(batch.transcript.render().split())
+        if batch.transcript is not None
+        else ""
+    )
+    if not stream._turn_text:
+        commit.set_result(None)
+        stream._commit_mark = None
+    if index + 1 == len(batch.texts):
+        if batch.delivered is not None and stream._turn_text:
+            batch.complete(*batch.delivered)
+        batch.release()
+    stream._reconsider_turn()
+    return True
 
 
 def validate_native_final(event: Any, binding: Any) -> None:
@@ -151,6 +214,8 @@ def bind_native_transcript(owner: Any, recognition: Any) -> None:
         if witness is not None:
             batch, index = witness
             stream = batch.stream()
+            if stream is not None and stream._stt is owner:
+                batch.delivered = owner._native_input_binding, recognition
             if (
                 stream is not None
                 and stream._stt is owner

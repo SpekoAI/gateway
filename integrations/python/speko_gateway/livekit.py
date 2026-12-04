@@ -59,6 +59,7 @@ from ._livekit_native_speaker import NativeSpeechData, bind_native_speaker_timin
 from ._livekit_native_stt import NativeSpeechStream
 from ._livekit_native_transcript import (
     bind_native_transcript,
+    discard_native_final,
     restore_native_transcript,
 )
 from ._livekit_native_tts import NativeTTS, NativeTTSReply
@@ -80,7 +81,7 @@ from .relay import (
 )
 from .relay_speech import RelaySpeechClient
 
-__all__ = ["LLM", "STT", "TTS", "DrainingVAD", "realtime_options"]
+__all__ = ["LLM", "STT", "TTS", "DrainingVAD", "discard_native_final", "realtime_options"]
 
 
 def realtime_options(client: RelaySpeechClient) -> dict[str, Any]:

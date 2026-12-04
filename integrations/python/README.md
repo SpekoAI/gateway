@@ -565,6 +565,10 @@ How LiveKit STT behaves:
   platform's decision, not the wrapper's.
 - Custom audio processing that replaces a frame must keep its userdata and
   duration.
+- An `Agent.stt_node` that withholds a final transcript must call
+  `discard_native_final(event)` (from `speko_gateway.livekit`) for it, in
+  event order. Without it the turn keeps waiting for the withheld words. When
+  it returns `False`, yield the event.
 - A speech onset that stays unresolved for one second without new VAD output
   fails the stream.
 
