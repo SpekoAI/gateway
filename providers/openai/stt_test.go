@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -521,11 +522,11 @@ func TestSTTEmptyBufferCommitErrorNeverKillsTheStream(t *testing.T) {
 
 	for _, frame := range []string{emptyCommit, tooSmall} {
 		stream, cancel := newHandlerOnlySTTStream()
-		stream.commitPending.Store(true)
+		stream.pendingCommits.Store(1)
 		if err := stream.handleMessage([]byte(frame)); err != nil {
 			t.Fatalf("an empty-commit rejection must not kill the stream: %v", err)
 		}
-		if stream.commitPending.Load() {
+		if stream.pendingCommits.Load() != 0 {
 			t.Fatal("the rejected commit is abandoned, not left pending")
 		}
 		// The turn is skipped observably, and the stream keeps processing:
@@ -592,6 +593,323 @@ func TestSTTCloseCommitsTrailingTurn(t *testing.T) {
 		t.Fatalf("write after close = %v, want ErrSessionClosed", err)
 	}
 	_ = stream.Abort(context.Background())
+}
+
+// TestSTTCloseWaitsForTheLastCommitsFinal: a turn's final, then more audio
+// and Close. The earlier final must not end the wait: the final answering
+// Close's commit arrives later, with usage, and is delivered and charged.
+func TestSTTCloseWaitsForTheLastCommitsFinal(t *testing.T) {
+	t.Parallel()
+
+	handshakes := make(chan *http.Request, 1)
+	frames := make(chan []byte, 8)
+	server := newRealtimeServer(t, handshakes, frames, func(ctx context.Context, conn *websocket.Conn) {
+		commits := 0
+		for {
+			_, payload, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var message struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(payload, &message) != nil || message.Type != "input_audio_buffer.commit" {
+				continue
+			}
+			commits++
+			item := fmt.Sprintf("item_%d", commits)
+			if commits == 2 {
+				time.Sleep(100 * time.Millisecond) // the last final comes late
+			}
+			writeServerJSON(t, ctx, conn, `{"type":"input_audio_buffer.committed","item_id":"`+item+`"}`)
+			writeServerJSON(t, ctx, conn, `{"type":"conversation.item.input_audio_transcription.completed","item_id":"`+item+`","transcript":"turn","usage":{"type":"duration","seconds":1}}`)
+		}
+	})
+	defer server.Close()
+
+	stream := openSTT(t, server.URL, nil)
+	defer stream.Abort(context.Background())
+	ctx := context.Background()
+	if err := stream.WriteAudio(ctx, make([]byte, 4800)); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CommitAudio(ctx); err != nil {
+		t.Fatal(err)
+	}
+	charged := map[string]bool{}
+	timeout := time.After(5 * time.Second)
+	for !charged["item/item_1"] {
+		select {
+		case event := <-stream.Events():
+			if event.Billing != nil && event.Billing.Complete {
+				charged[event.Billing.OperationID] = true
+			}
+		case <-timeout:
+			t.Fatal("no final for the first turn")
+		}
+	}
+	if err := stream.WriteAudio(ctx, make([]byte, 4800)); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case event, ok := <-stream.Events():
+			if !ok {
+				if !charged["item/item_2"] {
+					t.Fatal("the stream ended before the final that answers Close's commit")
+				}
+				return
+			}
+			if event.Billing != nil && event.Billing.Complete {
+				charged[event.Billing.OperationID] = true
+			}
+		case <-timeout:
+			t.Fatal("the stream did not end after the last final")
+		}
+	}
+}
+
+// TestSTTCloseCountsItsCommitBeforeAnEarlierFinal: turn 1's commit is still
+// open and turn 2's audio is sent when Close starts; turn 1's final lands
+// before Close counts its own commit. That final must not end the read: turn
+// 2's commit is counted before closing is on, so turn 2's final still arrives
+// and is charged before the events end.
+func TestSTTCloseCountsItsCommitBeforeAnEarlierFinal(t *testing.T) {
+	t.Parallel()
+
+	handshakes := make(chan *http.Request, 1)
+	frames := make(chan []byte, 8)
+	release := make(chan struct{})
+	server := newRealtimeServer(t, handshakes, frames, func(ctx context.Context, conn *websocket.Conn) {
+		commits := 0
+		for {
+			_, payload, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var message struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(payload, &message) != nil || message.Type != "input_audio_buffer.commit" {
+				continue
+			}
+			commits++
+			item := fmt.Sprintf("item_%d", commits)
+			writeServerJSON(t, ctx, conn, `{"type":"input_audio_buffer.committed","item_id":"`+item+`"}`)
+			if commits == 1 {
+				select { // turn 1's final waits until Close has started
+				case <-release:
+				case <-ctx.Done():
+					return
+				}
+			}
+			writeServerJSON(t, ctx, conn, `{"type":"conversation.item.input_audio_transcription.completed","item_id":"`+item+`","transcript":"turn","usage":{"type":"duration","seconds":1}}`)
+		}
+	})
+	defer server.Close()
+
+	opened := openSTT(t, server.URL, nil)
+	defer opened.Abort(context.Background())
+	stream, ok := opened.(*sttStream)
+	if !ok {
+		t.Fatalf("stream %T", opened)
+	}
+	ctx := context.Background()
+	if err := stream.WriteAudio(ctx, make([]byte, 4800)); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CommitAudio(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.WriteAudio(ctx, make([]byte, 4800)); err != nil {
+		t.Fatal(err)
+	}
+	stream.beforeCloseCommit = func() {
+		close(release)
+		for deadline := time.Now().Add(5 * time.Second); stream.pendingCommits.Load() != 0; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Error("turn 1's final did not answer its commit")
+				return
+			}
+		}
+		if stream.ctx.Err() != nil {
+			t.Error("turn 1's final ended the read before Close counted its commit")
+		}
+	}
+	if err := stream.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	charged := map[string]bool{}
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case event, ok := <-stream.Events():
+			if !ok {
+				if !charged["item/item_1"] || !charged["item/item_2"] {
+					t.Fatalf("charged %v before the events ended, want both turns", charged)
+				}
+				return
+			}
+			if event.Billing != nil && event.Billing.Complete {
+				charged[event.Billing.OperationID] = true
+			}
+		case <-timeout:
+			t.Fatal("the stream did not end after the last final")
+		}
+	}
+}
+
+// TestSTTCloseCountsAFinalOnlyOnceDelivered: the outstanding commit is
+// counted answered only after its final (with the charge) is delivered, so a
+// Close racing it cannot cancel the read with that final still on its way.
+func TestSTTCloseCountsAFinalOnlyOnceDelivered(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.events = make(chan runtimepkg.ProviderEvent) // unbuffered: emit waits for the reader
+	stream.model = "gpt-transcribe"
+	stream.sessionID = "sess_a"
+	stream.committed = []string{"item_1"}
+	stream.unanswered = []string{"item_1"}
+	stream.pendingCommits.Store(1)
+	stream.closing.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		done <- stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"x","usage":{"type":"duration","seconds":1}}`))
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if stream.pendingCommits.Load() != 1 || stream.ctx.Err() != nil {
+		t.Fatal("the commit was counted answered before its final was delivered")
+	}
+	if event := <-stream.events; event.Billing == nil || !event.Billing.Complete {
+		t.Fatalf("final %+v", event)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if stream.pendingCommits.Load() != 0 || stream.ctx.Err() == nil {
+		t.Fatal("the delivered final did not release the closing stream")
+	}
+}
+
+// TestSTTRepeatedFinalDoesNotEndClosesWait: with Close's commit outstanding,
+// a repeat of the earlier turn's final answers nothing; the read continues
+// until the last commit's own final, which is delivered and charged.
+func TestSTTRepeatedFinalDoesNotEndClosesWait(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.model = "gpt-transcribe"
+	stream.sessionID = "sess_a"
+	final := func(item string) runtimepkg.ProviderEvent {
+		t.Helper()
+		if err := stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"` + item + `","transcript":"x","usage":{"type":"duration","seconds":1}}`)); err != nil {
+			t.Fatal(err)
+		}
+		return <-stream.events
+	}
+	ack := func(item string) {
+		t.Helper()
+		if err := stream.handleMessage([]byte(`{"type":"input_audio_buffer.committed","item_id":"` + item + `"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stream.pendingCommits.Store(1)
+	ack("item_1")
+	if event := final("item_1"); event.Billing == nil || !event.Billing.Complete {
+		t.Fatalf("turn 1 %+v", event)
+	}
+	// Close's commit for the trailing turn.
+	stream.pendingCommits.Store(1)
+	stream.closing.Store(true)
+	ack("item_2")
+	if event := final("item_1"); event.Billing != nil {
+		t.Fatalf("the repeat was charged: %+v", event.Billing)
+	}
+	if stream.pendingCommits.Load() != 1 || stream.ctx.Err() != nil {
+		t.Fatal("a repeated final ended Close's wait")
+	}
+	if event := final("item_2"); event.Billing == nil || !event.Billing.Complete || event.Billing.OperationID != "item/item_2" {
+		t.Fatalf("trailing turn %+v", event)
+	}
+	if stream.ctx.Err() == nil {
+		t.Fatal("the trailing turn's final did not release the closing stream")
+	}
+}
+
+// TestSTTEarlyRepeatAfterManyTurnsDoesNotEndClosesWait replays review r6: turn
+// A is answered without usable usage, so billing keeps it owed; 64 later turns
+// pass; Close commits B; then OpenAI repeats A's final. A was answered long
+// ago, so neither repeat (with or without usage) answers B's commit, and only
+// B's own final ends Close's wait.
+func TestSTTEarlyRepeatAfterManyTurnsDoesNotEndClosesWait(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.model = "gpt-transcribe"
+	stream.sessionID = "sess_a"
+	handle := func(message string) {
+		t.Helper()
+		if err := stream.handleMessage([]byte(message)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ack := func(item string) {
+		t.Helper()
+		handle(`{"type":"input_audio_buffer.committed","item_id":"` + item + `"}`)
+	}
+	final := func(item string, usage bool) runtimepkg.ProviderEvent {
+		t.Helper()
+		message := `{"type":"conversation.item.input_audio_transcription.completed","item_id":"` + item + `","transcript":"x"`
+		if usage {
+			message += `,"usage":{"type":"duration","seconds":1}`
+		}
+		handle(message + "}")
+		return <-stream.events
+	}
+
+	stream.pendingCommits.Store(1)
+	ack("item_a")
+	if event := final("item_a", false); event.Billing == nil || event.Billing.Complete {
+		t.Fatalf("turn A without usage %+v", event)
+	}
+	if stream.pendingCommits.Load() != 0 {
+		t.Fatalf("turn A left %d commits open", stream.pendingCommits.Load())
+	}
+	for turn := range sttBilledWindow {
+		item := fmt.Sprintf("item_%d", turn)
+		stream.pendingCommits.Store(1)
+		ack(item)
+		if event := final(item, true); event.Billing == nil || !event.Billing.Complete {
+			t.Fatalf("turn %s %+v", item, event)
+		}
+	}
+	// Close's commit for the trailing turn.
+	stream.pendingCommits.Store(1)
+	stream.closing.Store(true)
+	ack("item_b")
+	final("item_a", false)
+	if stream.pendingCommits.Load() != 1 || stream.ctx.Err() != nil {
+		t.Fatal("A's repeat without usage ended Close's wait")
+	}
+	if event := final("item_a", true); event.Billing == nil || !event.Billing.Complete || event.Billing.OperationID != "item/item_a" {
+		t.Fatalf("A's repeat with usage %+v", event)
+	}
+	if stream.pendingCommits.Load() != 1 || stream.ctx.Err() != nil {
+		t.Fatal("A's repeat with usage ended Close's wait")
+	}
+	if event := final("item_b", true); event.Billing == nil || !event.Billing.Complete || event.Billing.OperationID != "item/item_b" {
+		t.Fatalf("trailing turn %+v", event)
+	}
+	if stream.ctx.Err() == nil {
+		t.Fatal("the trailing turn's final did not release the closing stream")
+	}
 }
 
 // TestSTTRejectsMismatchedPlans covers every way a plan can be wrong for this

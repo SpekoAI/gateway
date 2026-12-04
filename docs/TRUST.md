@@ -330,6 +330,8 @@ authentication is in the adapter source and tests under `providers/`.
   across every application component.
 - Process memory is not a hardware security boundary. Run the image with
   least privilege, a read-only filesystem and a dedicated workload identity.
+- OpenAI realtime transcription: when the caller leaves, the adapter commits the buffered audio and waits for that turn's final. If OpenAI never answers that last commit before teardown, that turn has no charge. When the earlier turns were all charged with usable usage, the report settles one turn short, an under-charge only. When an earlier turn is still charged incomplete (its final had no usable usage), the report stays incomplete and the stream stays pending audit. When there was no earlier turn at all, the report has no operations and the stream stays pending audit.
+- OpenAI realtime transcription remembers at most 64 owed turns. If 65 or more commits are acknowledged before a final and an evicted turn's final then has no usage, the whole stream's report stays pending for audit: the turns that were measured are not settled automatically, and the report is never silently short.
 
 ## Provider notes
 
@@ -448,6 +450,27 @@ provider operation.
 - Billing observations hold an opaque operation ID, the ElevenLabs session
   or transcription ID, the model, the mode and the audio duration. They hold
   no audio, transcript, keywords or speaker labels.
+
+### OpenAI realtime transcription billing
+
+- The Realtime transcription socket is one provider request. Its OpenAI
+  session ID is the stream's request attribution. The adapter sends it on
+  `usage.observed` as `provider_request_id` (for `session.created` and again
+  for `session.updated`); the hosted relay keeps one copy in its report.
+- Each completed item (turn) is one billing observation: an opaque operation
+  ID, the model, the mode and the usage OpenAI states for the item (audio
+  seconds or input and output tokens). It carries no request ID. Its response
+  ID is `<session ID>/<item ID>`, both as OpenAI sent them, or empty when the
+  item has no ID. It holds no audio, transcript, prompt or keywords.
+- An item that OpenAI delivers twice is charged once. The adapter remembers
+  the last 64 items charged with usable usage; an item whose first delivery
+  lacked usage can still be completed by a repeat.
+- A completion without usable usage is reported as incomplete only for a
+  turn the socket still owes: an item OpenAI announced on
+  `input_audio_buffer.committed` and not yet charged (at most 64 are kept).
+  Any other such completion, such as a late repeat of an item charged earlier,
+  is not reported, so it cannot invalidate turns already charged.
+- An owed turn pushed out of the full list of 64 is reported as incomplete at that moment, so the report stays incomplete rather than complete without it.
 
 ### Soniox usage attribution
 
