@@ -175,6 +175,9 @@ BYOK unchanged) and the public `relayapi` wire contract.
   last final arrived), so a final that arrives more than 5 s late can lose
   speech without a `session.gap`. Empty commit answers and out-of-order
   finals (OpenAI) can move the replay point or merge turns across a replay.
+- When the relay says it echoes commit ids, the Python relay STT client
+  sends a `commit_id` with each `input.commit`: `speko-c` and a counter that
+  starts at 1 in each session. It carries no content.
 
 ## Telemetry and billing
 
