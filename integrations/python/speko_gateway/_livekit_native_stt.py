@@ -652,8 +652,9 @@ class NativeSpeechStream(stt.RecognizeStream):
         except asyncio.CancelledError:
             raise
         except Exception:
-            # After its turn was emitted, a failed socket close is _close's to log.
-            if stream is self._gateway_stream and not self._fatal.done():
+            # After a finishing turn's terminal frame this is a failed socket
+            # close, which _close logs: the turn is complete.
+            if not (self._finishing and self._terminal.done()) and not self._fatal.done():
                 self._fatal.set_exception(
                     GatewayError("Native speech execution failed", retryable=False)
                 )
@@ -781,9 +782,10 @@ class NativeSpeechStream(stt.RecognizeStream):
                 timeout=self._conn_options.timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if terminal is not None and terminal.done():
+                return
             if receiver in done:
                 receiver.result()
-            if done:
                 return
             reconnects = counts["session.reconnecting"] if counts is not None else 0
             recovering = getattr(stream, "recovering", False) is True

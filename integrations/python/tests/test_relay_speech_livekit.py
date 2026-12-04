@@ -5192,10 +5192,13 @@ async def test_native_stream_reads_each_utterances_usage_once_before_its_turn(mo
 
 
 class ClaimedSpeechClient(RelaySpeechClient):
-    """Wraps each session as an agent worker does: its events raise after the terminal frame."""
+    """Wraps each session as an agent worker does: its events raise after the terminal frame, once the
+    socket has closed or, with `immediate`, before anything else can run."""
+
+    immediate = False
 
     async def open(self, config, **options):
-        session = await super().open(config, **options)
+        session, immediate = await super().open(config, **options), self.immediate
 
         class Claimed:
             metadata = session.metadata
@@ -5206,18 +5209,24 @@ class ClaimedSpeechClient(RelaySpeechClient):
             async def events(self):
                 async for event in session.events():
                     yield event
+                    if immediate and event.type == "session.closed":
+                        break
                 raise GatewayError("The claim is not current", code="permission_denied", retryable=False)
 
         return Claimed()
 
 
-@pytest.mark.parametrize("failure", ["timeout", "error"])
+class ImmediatelyClaimedSpeechClient(ClaimedSpeechClient):
+    immediate = True
+
+
+@pytest.mark.parametrize("failure", ["timeout", "error", "immediate_error"])
 async def test_native_socket_close_failure_after_the_turn_keeps_the_turn_and_the_stream(failure, caplog):
     caplog.set_level(logging.DEBUG, logger="speko_gateway")
     source, relay = ControlledVAD(), AnsweringRelay()
     client = RelaySpeechClient
-    if failure == "error":
-        client = ClaimedSpeechClient
+    if failure != "timeout":
+        client = ClaimedSpeechClient if failure == "error" else ImmediatelyClaimedSpeechClient
         relay.release.set()
     async with relay.stream(source, timeout=0.3, client=client) as (model, stream):
         first, second = frame(), second_frame()
