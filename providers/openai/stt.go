@@ -400,6 +400,10 @@ type sttStream struct {
 	// empty second commit, and—more importantly—never closes a transcription
 	// socket on its own after a completed item.
 	commitSent atomic.Bool
+	// beforeCloseCommit, nil outside tests, runs at the start of Close, before
+	// the closing commit is counted: a test delivers an earlier turn's final
+	// there.
+	beforeCloseCommit func()
 	// pendingCommits counts commits sent and not yet answered (by a completed
 	// item or an empty-buffer rejection). Close waits until it is zero, so the
 	// final that answers the last commit lands before the read stops; a final
@@ -486,6 +490,12 @@ func (s *sttStream) WriteAudio(ctx context.Context, audio []byte) error {
 // end-of-speech signal has to reach the provider through this method.
 func (s *sttStream) CommitAudio(ctx context.Context) error {
 	s.pendingCommits.Add(1)
+	return s.sendCommit(ctx)
+}
+
+// sendCommit writes a commit already counted in pendingCommits, and uncounts
+// it if the write fails.
+func (s *sttStream) sendCommit(ctx context.Context) error {
 	if err := s.writeJSON(ctx, sttControlEvent{Type: "input_audio_buffer.commit"}); err != nil {
 		s.answerCommit()
 		return err
@@ -520,17 +530,28 @@ func (s *sttStream) Abort(context.Context) error { return s.abort() }
 // socket stays open so that final can land; the runtime aborts afterwards.
 func (s *sttStream) Close(ctx context.Context) error {
 	s.gracefulOnce.Do(func() {
+		if s.beforeCloseCommit != nil {
+			s.beforeCloseCommit()
+		}
+		// The closing commit is counted before closing is set: a final for an
+		// earlier turn arriving in between then finds this commit still
+		// open, and cannot end the read before the last turn's final.
+		commit := !s.commitSent.Load()
+		if commit {
+			s.pendingCommits.Add(1)
+		}
 		s.closing.Store(true)
-		if !s.commitSent.Load() {
-			if err := s.CommitAudio(ctx); err != nil && !errors.Is(err, runtimepkg.ErrSessionClosed) {
+		if commit {
+			if err := s.sendCommit(ctx); err != nil && !errors.Is(err, runtimepkg.ErrSessionClosed) {
 				s.closeErr = err
 			}
 		}
 		s.closed.Store(true)
-		// Every commit may already be answered (a fast completion between
-		// CommitAudio and here, or no commit outstanding at all). Then no
-		// future provider frame wakes the read loop, so cancel it here; the
-		// finals already emitted are preserved.
+		// Every commit may already be answered (a fast completion between the
+		// commit and here, or no commit outstanding at all). Then no future
+		// provider frame wakes the read loop, so cancel it here; the finals
+		// already emitted are preserved. The count is read only now that
+		// closing is on, so a final answered before then is seen here.
 		if s.pendingCommits.Load() == 0 {
 			s.cancel()
 		}

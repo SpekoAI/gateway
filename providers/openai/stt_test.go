@@ -672,6 +672,96 @@ func TestSTTCloseWaitsForTheLastCommitsFinal(t *testing.T) {
 	}
 }
 
+// TestSTTCloseCountsItsCommitBeforeAnEarlierFinal: turn 1's commit is still
+// open and turn 2's audio is sent when Close starts; turn 1's final lands
+// before Close counts its own commit. That final must not end the read: turn
+// 2's commit is counted before closing is on, so turn 2's final still arrives
+// and is charged before the events end.
+func TestSTTCloseCountsItsCommitBeforeAnEarlierFinal(t *testing.T) {
+	t.Parallel()
+
+	handshakes := make(chan *http.Request, 1)
+	frames := make(chan []byte, 8)
+	release := make(chan struct{})
+	server := newRealtimeServer(t, handshakes, frames, func(ctx context.Context, conn *websocket.Conn) {
+		commits := 0
+		for {
+			_, payload, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var message struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(payload, &message) != nil || message.Type != "input_audio_buffer.commit" {
+				continue
+			}
+			commits++
+			item := fmt.Sprintf("item_%d", commits)
+			writeServerJSON(t, ctx, conn, `{"type":"input_audio_buffer.committed","item_id":"`+item+`"}`)
+			if commits == 1 {
+				select { // turn 1's final waits until Close has started
+				case <-release:
+				case <-ctx.Done():
+					return
+				}
+			}
+			writeServerJSON(t, ctx, conn, `{"type":"conversation.item.input_audio_transcription.completed","item_id":"`+item+`","transcript":"turn","usage":{"type":"duration","seconds":1}}`)
+		}
+	})
+	defer server.Close()
+
+	opened := openSTT(t, server.URL, nil)
+	defer opened.Abort(context.Background())
+	stream, ok := opened.(*sttStream)
+	if !ok {
+		t.Fatalf("stream %T", opened)
+	}
+	ctx := context.Background()
+	if err := stream.WriteAudio(ctx, make([]byte, 4800)); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CommitAudio(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.WriteAudio(ctx, make([]byte, 4800)); err != nil {
+		t.Fatal(err)
+	}
+	stream.beforeCloseCommit = func() {
+		close(release)
+		for deadline := time.Now().Add(5 * time.Second); stream.pendingCommits.Load() != 0; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Error("turn 1's final did not answer its commit")
+				return
+			}
+		}
+		if stream.ctx.Err() != nil {
+			t.Error("turn 1's final ended the read before Close counted its commit")
+		}
+	}
+	if err := stream.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	charged := map[string]bool{}
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case event, ok := <-stream.Events():
+			if !ok {
+				if !charged["item/item_1"] || !charged["item/item_2"] {
+					t.Fatalf("charged %v before the events ended, want both turns", charged)
+				}
+				return
+			}
+			if event.Billing != nil && event.Billing.Complete {
+				charged[event.Billing.OperationID] = true
+			}
+		case <-timeout:
+			t.Fatal("the stream did not end after the last final")
+		}
+	}
+}
+
 // TestSTTCloseCountsAFinalOnlyOnceDelivered: the outstanding commit is
 // counted answered only after its final (with the charge) is delivered, so a
 // Close racing it cannot cancel the read with that final still on its way.
