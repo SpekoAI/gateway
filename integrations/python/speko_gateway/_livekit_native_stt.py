@@ -533,10 +533,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._classifying_boundary = True
             try:
                 delay = (
-                    await asyncio.wait_for(
-                        self._continuation_delay(self._turn_text, gap),
-                        self._conn_options.timeout,
-                    )
+                    await self._classify_continuation(gap)
                     if self._continuation_delay is not None
                     else None
                 )
@@ -563,6 +560,28 @@ class NativeSpeechStream(stt.RecognizeStream):
         )
         await self._send_audio(raw)
         self._assigned_until = self._processed_samples
+
+    async def _classify_continuation(self, gap: float) -> float | None:
+        """The continuation delay for the pending turn, within conn_options.timeout.
+        None when the turn settles meanwhile (committed, or its only text taken
+        out by `discard_native_final`): there is nothing left to continue."""
+        commit = self._turn_commit
+        assert commit is not None
+        classify = asyncio.ensure_future(self._continuation_delay(self._turn_text, gap))
+        try:
+            done, _ = await asyncio.wait(
+                {classify, commit},
+                timeout=self._conn_options.timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if classify in done:
+                return classify.result()
+            if commit.done():
+                return None
+            raise asyncio.TimeoutError
+        finally:
+            if not classify.done():
+                classify.cancel()
 
     async def _vad_end(self, event: vad.VADEvent) -> None:
         self._vad_speaking = False
