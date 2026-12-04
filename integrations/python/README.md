@@ -574,8 +574,12 @@ How LiveKit STT behaves:
   of the final's arrival, or any other answer keeps the final. Called as
   `drop_final(text, final=False)` for each interim, it must answer at once
   (an awaitable answer keeps the interim); a dropped interim reaches the
-  framework empty, so it cannot be promoted to a turn. It runs on the event
-  loop. A node that withholds a final instead leaves the turn waiting for
+  framework empty, so it cannot be promoted to a turn; once a final is
+  known dropped, an interim still showing its words is cleared too. It runs
+  on the event loop. A guard that reads its state at once and then waits
+  (an echo guard's VAD grace, say) is a plain function that takes its
+  snapshot and returns an awaitable for finals only: an `async def` starts
+  later and answers interims with an awaitable, which keeps them. A node that withholds a final instead leaves the turn waiting for
   words that never come.
 - A speech onset that stays unresolved for one second without new VAD output
   fails the stream.
