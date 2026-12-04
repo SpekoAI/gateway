@@ -575,7 +575,10 @@ How LiveKit STT behaves:
   `drop_final(text, final=False)` for each interim, it must answer at once
   (an awaitable answer keeps the interim); a dropped interim reaches the
   framework empty, so it cannot be promoted to a turn; once a final is
-  known dropped, an interim still showing its words is cleared too. It runs
+  known dropped, an interim still showing its words is cleared too, and if
+  every final of a request is dropped after the framework promoted one of
+  its interims, the framework's transcript is set back to the turn's text.
+  The 0.5 seconds count the predicate's synchronous part as well. It runs
   on the event loop. A guard that reads its state at once and then waits
   (an echo guard's VAD grace, say) is a plain function that takes its
   snapshot and returns an awaitable for finals only: an `async def` starts

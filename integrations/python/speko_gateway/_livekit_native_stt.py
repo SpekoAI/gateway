@@ -47,7 +47,8 @@ class _Decision:
         if isinstance(verdict, asyncio.Future):
             loop = asyncio.get_running_loop()
             verdict.add_done_callback(self._done)
-            self._expiry = loop.call_later(DROP_FINAL_TIMEOUT_S, verdict.cancel)
+            # The same absolute deadline, however long the predicate's own synchronous part took.
+            self._expiry = loop.call_later(max(0.0, started + DROP_FINAL_TIMEOUT_S - loop.time()), verdict.cancel)
 
     def _done(self, _future: asyncio.Future[Any]) -> None:
         self.done_at = asyncio.get_running_loop().time()
@@ -102,6 +103,12 @@ def _judge_final(
         return _Decision(None, started)
     try:
         verdict = drop_final(text, final=True)
+        if asyncio.get_running_loop().time() > started + DROP_FINAL_TIMEOUT_S:
+            # Its synchronous part alone ran past the deadline: the final is kept, whatever the answer.
+            if inspect.iscoroutine(verdict):
+                verdict.close()
+            _log.warning("native stt drop_final kept a final", extra={"error": "timeout"})
+            return _Decision(None, started)
         if not inspect.isawaitable(verdict):
             return _Decision(verdict is True, started)
         return _Decision(asyncio.ensure_future(verdict), started)
@@ -194,6 +201,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._last_interim: LiveKitSpeechEvent | None = None
         # The predicate dropped every final of the request that just ended.
         self._dropped_all = False
+        self._tearing_down = False
         self._queued_samples = Fraction(0)
         self._available_samples = 0
         # The SDK resampler retains a filter tail across input pushes. Only
@@ -381,6 +389,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                 retryable=False,
             ) from None
         finally:
+            # No guard starts from here on, and those running are cancelled.
+            self._tearing_down = True
             self._cancel_decisions()
             self._cancel_vad_tail()
             if self._vad_onset_timer is not None:
@@ -951,6 +961,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         if len(canonical_text) > 1 << 20:
             raise GatewayError("Native speech transcript exceeded its bound", retryable=False)
         self._turn_text = " ".join(canonical_text.split())
+        if self._dropped_all and self._wait_for_turn_commit:
+            self._project_kept_turn()
         if self._wait_for_turn_commit and self._turn_text and (self._turn_commit is None or self._turn_commit.done()):
             self._turn_commit = asyncio.get_running_loop().create_future()
         self._pending_transcript = False
@@ -993,23 +1005,49 @@ class NativeSpeechStream(stt.RecognizeStream):
 
     def _judge(self, parts: tuple[LiveKitSpeechEvent, ...]) -> None:
         assert self._drop_final is not None
-        decision = _judge_final(self._drop_final, parts)
+        if self._tearing_down:
+            decision = _Decision(None, asyncio.get_running_loop().time())
+        else:
+            decision = _judge_final(self._drop_final, parts)
         self._judged.append((parts, decision))
+        # The interim this final supersedes: a later one belongs to newer words.
+        superseded = self._last_interim
         if decision.drops_now():
-            self._clear_interim()
+            self._clear_interim(superseded)
         elif isinstance(decision.verdict, asyncio.Future):
             request = self._request_id
             decision.verdict.add_done_callback(
-                lambda _f: self._clear_interim() if decision.drops_now() and self._request_id == request else None
+                lambda _f: self._clear_interim(superseded)
+                if decision.drops_now() and self._request_id == request
+                else None
             )
 
-    def _clear_interim(self) -> None:
+    def _clear_interim(self, superseded: LiveKitSpeechEvent | None) -> None:
         """A dropped final's words may still be the framework's interim, which it can promote to a turn on an
-        explicit commit: cleared in event order, as soon as the final is known dropped."""
+        explicit commit: cleared in event order, as soon as the final is known dropped, unless a newer
+        interim has replaced it."""
         shown = self._last_interim
-        if shown is not None and shown.text.strip() and self._gateway_stream is not None:
+        if shown is superseded and shown is not None and shown.text.strip() and self._gateway_stream is not None:
             self._last_interim = replace(shown, text="")
             self._emit(self._last_interim, stt.SpeechEventType.INTERIM_TRANSCRIPT)
+
+    def _project_kept_turn(self) -> None:
+        """Every final of the request was dropped, yet the framework may have promoted one of its interims to
+        its transcript (an explicit commit's transcript timeout): its transcript is set back to the turn's
+        canonical text, as a completed batch sets it (`NativeFinalBatch.complete`).
+        shortcut: _audio_recognition, _audio_transcript and _audio_interim_transcript are private in
+        livekit-agents==1.8.10; recheck on upgrade."""
+        binding = getattr(self._stt, "_native_input_binding", None)
+        if binding is None or self._stt not in binding.owners:
+            return
+        activity = getattr(binding._session, "_activity", None)
+        recognition = getattr(activity, "_audio_recognition", None)
+        if recognition is None or recognition._closing.is_set():
+            return
+        if not self._stt._owns_native_recognition(activity.stt):
+            return
+        recognition._audio_transcript = self._canonical_turn.render() if self._canonical_turn is not None else ""
+        recognition._audio_interim_transcript = ""
 
     def _cancel_decisions(self) -> None:
         for _, decision in self._judged:
@@ -1021,24 +1059,27 @@ class NativeSpeechStream(stt.RecognizeStream):
         if self._open_parts:
             self._judge(tuple(self._open_parts))
             self._open_parts = []
-        kept: list[LiveKitSpeechEvent] = []
+        groups: list[tuple[LiveKitSpeechEvent, ...]] = []
         dropped = False
         try:
             for parts, decision in self._judged:
                 if await decision.dropped():
                     dropped = True
                 else:
-                    kept.extend(parts)
+                    groups.append(parts)
         finally:
             self._cancel_decisions()
             self._judged = []
         if dropped:
-            # A blank final only signals that a final came; after a dropped final, one left last would hide
-            # the kept words from the transcript projection, which reads the last final.
-            last = max((index for index, event in enumerate(kept) if event.text.strip()), default=None)
-            if last is not None:
-                kept = kept[: last + 1]
-            self._clear_interim()
+            # A standalone empty final only signals that a final came; after a dropped final, one left last
+            # would hide the kept words from the transcript projection, which reads the last final. Whole
+            # provider finals only: a kept final keeps the part that carries its canonical text.
+            while len(groups) > 1 and all(part.text == "" for part in groups[-1]):
+                if not any(part.text.strip() for group in groups[:-1] for part in group):
+                    break
+                groups.pop()
+            self._clear_interim(self._last_interim)
+        kept = [part for group in groups for part in group]
         # Nothing with words was kept: the turn and its endpoint stay as they were.
         self._dropped_all = dropped and not any(event.text.strip() for event in kept)
         return kept

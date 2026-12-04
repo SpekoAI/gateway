@@ -119,3 +119,18 @@ def test_an_interim_needs_an_immediate_answer() -> None:
     assert _interim_dropped(lambda text, final: not final, "okay")
     assert not _interim_dropped(later, "okay")
     assert not _interim_dropped(lambda text, final: True, "  ")
+
+
+async def test_a_synchronous_answer_past_the_deadline_keeps_the_final(
+    monkeypatch,
+) -> None:
+    import time
+
+    monkeypatch.setattr(_livekit_native_stt, "DROP_FINAL_TIMEOUT_S", 0.02)
+
+    def slow(text: str, *, final: bool) -> bool:
+        time.sleep(0.05)  # blocks the loop past the deadline
+        return True
+
+    decision = _judge_final(slow, (final("okay"),))
+    assert not decision.drops_now() and not await decision.dropped()
