@@ -330,6 +330,7 @@ authentication is in the adapter source and tests under `providers/`.
   across every application component.
 - Process memory is not a hardware security boundary. Run the image with
   least privilege, a read-only filesystem and a dedicated workload identity.
+- OpenAI realtime transcription remembers at most 64 owed turns. If 65 or more commits are acknowledged before a final and an evicted turn's final then has no usage, the whole stream's report stays pending for audit: the turns that were measured are not settled automatically, and the report is never silently short.
 
 ## Provider notes
 
