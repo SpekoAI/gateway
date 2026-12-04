@@ -249,6 +249,11 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._commit_mark: int | None = None
         self._turn_commit: asyncio.Future[None] | None = None
         self._turn_text = ""
+        # Interims of fully dropped requests that an explicit commit may have promoted into the pending turn's
+        # text in the framework (README Limit): that text, with one of them in it, is still this turn.
+        self._promotable: set[str] = set()
+        # This request's interims as the framework saw them, with words.
+        self._request_interims: set[str] = set()
         self._canonical_turn: NativeTranscript | None = None
         self._final_batches: dict[str, NativeFinalBatch] = {}
         self._fatal: asyncio.Future[None] = asyncio.get_running_loop().create_future()
@@ -679,6 +684,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         if self._turn_commit is not None and self._turn_commit.done():
             self._turn_commit = None
             self._turn_text = ""
+            self._promotable = set()
             self._canonical_turn = None
         self._awaiting_new_turn = False
         self._pending_transcript = True
@@ -747,6 +753,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._cancel_decisions()
         self._judged, self._open_parts, self._dropped_all = [], [], False
         self._last_interim = None
+        self._request_interims = set()
         self._final_chars = 0
         # Cancellation after configure may already have spent admission even
         # when ready has not returned a stream object to this caller.
@@ -789,6 +796,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                         # clears what an earlier one showed.
                         event = replace(event, text="")
                     self._last_interim = event
+                    if event.text.strip():
+                        self._request_interims.add(" ".join(event.text.split()))
                     self._emit(event, stt.SpeechEventType.INTERIM_TRANSCRIPT)
                 elif event.type == "session.reconnecting":
                     # The dropped session's interim text is void: clear it.
@@ -856,10 +865,25 @@ class NativeSpeechStream(stt.RecognizeStream):
         if (
             self._turn_commit is not None
             and not self._turn_commit.done()
-            and " ".join(transcript.split()) == self._turn_text
+            and self._is_turn(transcript)
         ):
             self._turn_commit.set_result(None)
             self._commit_mark = None
+            self._promotable = set()
+
+    def _is_turn(self, transcript: str) -> bool:
+        """`transcript` is the pending turn: its text, or its text with one promoted interim of a dropped
+        request where the framework put it."""
+        said = " ".join(transcript.split())
+        if said == self._turn_text:
+            return True
+        for interim in self._promotable:
+            at = said.find(interim)
+            while at >= 0:
+                if " ".join((said[:at] + " " + said[at + len(interim):]).split()) == self._turn_text:
+                    return True
+                at = said.find(interim, at + 1)
+        return False
 
     def _observe_commit_gate(self) -> None:
         # The stream's own state changes (inference done, turn finished, new speech) reach here before any
@@ -868,7 +892,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._log_gate("stream", self._gate_open(self._turn_text))
 
     def _gate_open(self, transcript: str) -> bool:
-        text_match = not self._turn_text or " ".join(transcript.split()) == self._turn_text
+        text_match = not self._turn_text or self._is_turn(transcript)
         # Live frames never let the input go idle, so the count of audio the detector has not analysed is
         # exactly zero only when frame and window boundaries line up (about every 6 s on a room track). The
         # commit needs the audio that existed when the framework tried to commit to be analysed, not audio
@@ -971,6 +995,10 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._turn_text = " ".join(canonical_text.split())
         if self._wait_for_turn_commit and self._turn_text and (self._turn_commit is None or self._turn_commit.done()):
             self._turn_commit = asyncio.get_running_loop().create_future()
+            self._promotable = set()
+        if self._dropped_all and self._turn_commit is not None and not self._turn_commit.done():
+            # An explicit commit may have promoted one of its interims into the pending turn.
+            self._promotable |= self._request_interims
         self._pending_transcript = False
         batch = NativeFinalBatch(self, self._canonical_turn, tuple(event.text for event in self._finals)) if self._wait_for_turn_commit and self._finals else None
         for index, event in enumerate(self._finals):

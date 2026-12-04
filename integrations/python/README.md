@@ -578,9 +578,11 @@ How LiveKit STT behaves:
   known dropped, an interim still showing its words is cleared too.
   The 0.5 seconds count the predicate's synchronous part as well.
   Limit: an explicit `commit_user_turn()` whose transcript wait times out
-  before a request's finals are decided takes that request's last interim
-  as the turn, as LiveKit does without `drop_final`: the caller's words
-  reach the turn and get a reply even if their final is then dropped.
+  before a request's finals are decided adds the interim LiveKit still
+  holds to the turn's text, as LiveKit does without `drop_final`: those
+  words reach the turn even if their final is then dropped (after a caller
+  turn still waiting to commit, they join that turn). Whether a reply
+  follows is LiveKit's usual rule (none with `skip_reply=True`).
   Limit: a request whose finals are all dropped still ends its speech for
   the framework (LiveKit's STT end of speech carries no time of its own).
   When a caller turn is still waiting to end, LiveKit measures that turn's

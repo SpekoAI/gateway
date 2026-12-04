@@ -155,3 +155,19 @@ async def test_a_task_returned_past_the_deadline_is_cancelled(monkeypatch) -> No
     assert not await decision.dropped()
     await asyncio.sleep(0)
     assert tasks[0].cancelled()
+
+
+def test_a_pending_turn_with_a_dropped_requests_promoted_interim_is_still_that_turn() -> (
+    None
+):
+    from speko_gateway._livekit_native_stt import NativeSpeechStream
+
+    stream = SimpleNamespace(
+        _turn_text="I need a refill", _promotable={"you", "thank you"}
+    )
+    is_turn = NativeSpeechStream._is_turn.__get__(stream)
+    assert is_turn("I need a refill")
+    assert is_turn("I need a refill thank you")
+    assert is_turn("I need a  refill you")
+    assert not is_turn("I need a refill please")
+    assert not is_turn("I need a refill thank you you")
