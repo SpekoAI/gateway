@@ -565,12 +565,18 @@ How LiveKit STT behaves:
   platform's decision, not the wrapper's.
 - Custom audio processing that replaces a frame must keep its userdata and
   duration.
-- `STT(drop_final=...)` decides on each provider final when its request
-  ends, before the turn is formed: `True` drops it, so it never reaches the
-  turn, the framework or its commit (an echo guard, for example). The
-  predicate may be async. An exception, no answer within 0.5 seconds, or any
-  other answer keeps the final. A node that withholds a final instead leaves
-  the turn waiting for words that never come.
+- `STT(drop_final=...)` (native relay STT, streaming) drops provider
+  transcripts before the turn is formed (an echo guard, for example). It is
+  called as `drop_final(text, final=True)` when each provider final arrives,
+  so it reads its own state at that moment, and applied when the request
+  ends: `True` drops the final, so it never reaches the turn, the framework
+  or its commit. It may be async; an exception, no answer within 0.5 seconds
+  of the final's arrival, or any other answer keeps the final. Called as
+  `drop_final(text, final=False)` for each interim, it must answer at once
+  (an awaitable answer keeps the interim); a dropped interim reaches the
+  framework empty, so it cannot be promoted to a turn. It runs on the event
+  loop. A node that withholds a final instead leaves the turn waiting for
+  words that never come.
 - A speech onset that stays unresolved for one second without new VAD output
   fails the stream.
 

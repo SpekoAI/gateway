@@ -9,6 +9,7 @@ import math
 import uuid
 from bisect import bisect_left, bisect_right
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from fractions import Fraction
 from typing import Any
 
@@ -24,39 +25,69 @@ from .client import GatewayError
 
 _log = logging.getLogger(__name__)
 
-# How long `drop_final` may take to answer; past it the final is kept.
+# How long `drop_final` may take to answer a final, from when the final arrived; past it the final is kept.
 DROP_FINAL_TIMEOUT_S = 0.5
 
 
-async def kept_finals(
-    finals: list[LiveKitSpeechEvent],
-    drop_final: Callable[[str], bool | Awaitable[bool]],
-) -> list[LiveKitSpeechEvent]:
-    """The request's finals without those `drop_final` drops, a whole provider
-    final at a time: its attributed segments carry an empty `canonical_text`
-    and its last segment the whole text. A predicate that raises, stalls past
-    DROP_FINAL_TIMEOUT_S or answers anything but True keeps the final."""
-    kept: list[LiveKitSpeechEvent] = []
-    group: list[LiveKitSpeechEvent] = []
-    for index, event in enumerate(finals):
-        group.append(event)
-        if event.canonical_text == "" and index + 1 < len(finals):
-            continue
-        last = group[-1]
-        text = last.canonical_text or " ".join(part.text for part in group)
-        if not await _drops(drop_final, text):
-            kept.extend(group)
-        group = []
-    return kept
+def _final_closes(event: LiveKitSpeechEvent) -> bool:
+    """Whether `event` ends its provider final. The bridge splits an attributed final into parts that carry
+    their own text and an empty `canonical_text`; the last part carries the whole text. A standalone empty
+    final is a final of its own."""
+    return event.canonical_text != "" or not event.text.strip()
 
 
-async def _drops(drop_final: Callable[[str], bool | Awaitable[bool]], text: str) -> bool:
+def _judge_final(
+    drop_final: Callable[..., bool | Awaitable[bool]], parts: tuple[LiveKitSpeechEvent, ...]
+) -> bool | asyncio.Future[Any] | None:
+    """Starts `drop_final` on one provider final as it arrives, so the app reads its own state at that
+    moment. A final with no words is never judged."""
+    text = parts[-1].canonical_text or " ".join(part.text for part in parts)
+    if not text.strip():
+        return None
     try:
-        verdict = drop_final(text)
-        if inspect.isawaitable(verdict):
-            verdict = await asyncio.wait_for(verdict, DROP_FINAL_TIMEOUT_S)
+        verdict = drop_final(text, final=True)
+        if not inspect.isawaitable(verdict):
+            return verdict is True
+        return asyncio.ensure_future(verdict)
     except Exception as error:  # noqa: BLE001 -- a failing guard keeps the final
         _log.warning("native stt drop_final kept a final", extra={"error": type(error).__name__})
+        return None
+
+
+async def _dropped(decision: bool | asyncio.Future[Any] | None, started: float) -> bool:
+    """The decision on one final: only True drops it. Raising, being cancelled, or no answer within
+    DROP_FINAL_TIMEOUT_S of the final's arrival keeps it; a late answer is discarded."""
+    if not isinstance(decision, asyncio.Future):
+        return decision is True
+    remaining = started + DROP_FINAL_TIMEOUT_S - asyncio.get_running_loop().time()
+    if not decision.done() and remaining > 0:
+        await asyncio.wait({decision}, timeout=remaining)
+    if not decision.done():
+        decision.cancel()
+        _log.warning("native stt drop_final kept a final", extra={"error": "timeout"})
+        return False
+    if decision.cancelled():
+        return False
+    error = decision.exception()
+    if error is not None:
+        _log.warning("native stt drop_final kept a final", extra={"error": type(error).__name__})
+        return False
+    return decision.result() is True
+
+
+def _interim_dropped(drop_final: Callable[..., bool | Awaitable[bool]], text: str) -> bool:
+    """Whether `drop_final` drops an interim. It must answer at once: an awaitable answer, or an exception,
+    keeps the interim."""
+    if not text.strip():
+        return False
+    try:
+        verdict = drop_final(text, final=False)
+    except Exception as error:  # noqa: BLE001 -- a failing guard keeps the interim
+        _log.warning("native stt drop_final kept an interim", extra={"error": type(error).__name__})
+        return False
+    if inspect.isawaitable(verdict):
+        if inspect.iscoroutine(verdict):
+            verdict.close()
         return False
     return verdict is True
 
@@ -100,7 +131,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         input_timeline: NativeInputTimeline | None = None,
         continuation_delay: Callable[[str, float], Awaitable[float | None]] | None = None,
         reconsider_turn: Callable[[], None] = lambda: None,
-        drop_final: Callable[[str], bool | Awaitable[bool]] | None = None,
+        drop_final: Callable[..., bool | Awaitable[bool]] | None = None,
     ) -> None:
         super().__init__(
             stt=stt_instance, conn_options=conn_options, sample_rate=sample_rate
@@ -120,6 +151,12 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._report_open = report_open
         self._check_admission = check_admission
         self._drop_final = drop_final
+        # This request's provider finals with the drop decisions started when each arrived, and the parts of
+        # one still arriving.
+        self._judged: list[tuple[tuple[LiveKitSpeechEvent, ...], bool | asyncio.Future[Any] | None, float]] = []
+        self._open_parts: list[LiveKitSpeechEvent] = []
+        # The predicate dropped every final of the request that just ended.
+        self._dropped_all = False
         self._queued_samples = Fraction(0)
         self._available_samples = 0
         # The SDK resampler retains a filter tail across input pushes. Only
@@ -628,8 +665,11 @@ class NativeSpeechStream(stt.RecognizeStream):
                     "Local speech detector changed its timeline",
                     retryable=False,
                 )
-            self._last_speech_end = speech_end
+            previous_end, self._last_speech_end = self._last_speech_end, speech_end
             await self._finish_turn(speech_end)
+            if self._dropped_all:
+                # Nothing of this request joined the turn: the turn still ends where its own words did.
+                self._last_speech_end = previous_end
 
     async def _send_audio(self, raw: bytes) -> None:
         assert self._channels is not None
@@ -653,6 +693,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._speaker_scope = uuid.uuid4().hex
         self._finishing = False
         self._finals = []
+        self._judged, self._open_parts, self._dropped_all = [], [], False
         self._final_chars = 0
         # Cancellation after configure may already have spent admission even
         # when ready has not returned a stream object to this caller.
@@ -677,9 +718,20 @@ class NativeSpeechStream(stt.RecognizeStream):
                             retryable=False,
                         )
                     self._finals.append(event)
+                    if self._drop_final is not None:
+                        self._open_parts.append(event)
+                        if _final_closes(event):
+                            parts, self._open_parts = tuple(self._open_parts), []
+                            self._judged.append(
+                                (parts, _judge_final(self._drop_final, parts), asyncio.get_running_loop().time())
+                            )
                 elif event.type == "session.closed":
                     self._terminal.set_result(None)
                 elif event.type == "transcript.delta":
+                    if self._drop_final is not None and _interim_dropped(self._drop_final, event.text):
+                        # Never seen by the framework, so it cannot be promoted to a turn; an empty interim
+                        # clears what an earlier one showed.
+                        event = replace(event, text="")
                     self._emit(event, stt.SpeechEventType.INTERIM_TRANSCRIPT)
                 elif event.type == "session.reconnecting":
                     # The dropped session's interim text is void: clear it.
@@ -839,9 +891,14 @@ class NativeSpeechStream(stt.RecognizeStream):
         await stream.flush()
         await stream.finish()
         await self._wait_for_receiver(stream, receiver, self._terminal)
+        # Whether one final covers the request, from all its finals: a dropped sibling's audio is not the
+        # survivor's.
+        single = len(self._finals) == 1
         if self._drop_final is not None and self._finals:
-            # Before the turn exists: a dropped final never enters it.
-            self._finals = await kept_finals(self._finals, self._drop_final)
+            # Before the turn exists: a dropped final never enters it. The relay request is settled here, so
+            # a cancel while the app's decisions are awaited has nothing to fence.
+            self._admission_started = False
+            self._finals = await self._kept_finals()
         if self._wait_for_turn_commit:
             # Some SDK versions retain this stream across Agent handoffs.
             # Bind the actual current activity again before publishing finals,
@@ -860,7 +917,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._pending_transcript = False
         batch = NativeFinalBatch(self, self._canonical_turn, tuple(event.text for event in self._finals)) if self._wait_for_turn_commit and self._finals else None
         for index, event in enumerate(self._finals):
-            capture_end = (self._processed_samples if speech_end is None else speech_end) if len(self._finals) == 1 else None
+            capture_end = (self._processed_samples if speech_end is None else speech_end) if single and len(self._finals) == 1 else None
             self._emit(event, stt.SpeechEventType.FINAL_TRANSCRIPT, batch, index, capture_end)
         self._event_ch.send_nowait(
             stt.SpeechEvent(
@@ -894,6 +951,28 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._close(stream, receiver), name="speko.native.stt.close_request"
         )
         self._reconsider_turn()
+
+    async def _kept_finals(self) -> list[LiveKitSpeechEvent]:
+        """The request's finals the app's predicate did not drop, a whole provider final at a time."""
+        assert self._drop_final is not None
+        if self._open_parts:
+            parts, self._open_parts = tuple(self._open_parts), []
+            self._judged.append((parts, _judge_final(self._drop_final, parts), asyncio.get_running_loop().time()))
+        judged, self._judged = self._judged, []
+        kept: list[LiveKitSpeechEvent] = []
+        dropped = False
+        try:
+            for parts, decision, started in judged:
+                if await _dropped(decision, started):
+                    dropped = True
+                else:
+                    kept.extend(parts)
+        finally:
+            for _, decision, _ in judged:
+                if isinstance(decision, asyncio.Future) and not decision.done():
+                    decision.cancel()
+        self._dropped_all = dropped and not kept
+        return kept
 
     async def _close(
         self, stream: LiveKitSTTStream, receiver: asyncio.Task[None]

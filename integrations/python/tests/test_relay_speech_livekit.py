@@ -5063,11 +5063,11 @@ class AnsweringRelay:
         return ws
 
     @asynccontextmanager
-    async def stream(self, source, *, auto_reconnect=False, timeout=5.0, client=RelaySpeechClient):
+    async def stream(self, source, *, auto_reconnect=False, timeout=5.0, client=RelaySpeechClient, **options):
         """A manual-turn stream on this relay. Agent workers open plain sessions (auto_reconnect=False)."""
         async with peer(self.handle) as origin:
             client = client(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
-            model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=source, auto_reconnect=auto_reconnect)
+            model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=source, auto_reconnect=auto_reconnect, **options)
             stream = model.stream(manual_turns=True, conn_options=APIConnectOptions(max_retry=0, timeout=timeout))
             try:
                 yield model, stream
@@ -5323,3 +5323,39 @@ async def test_framework_commit_is_refused_until_the_terminal_frame_and_permitte
             await session.aclose()
             await model.aclose()
             await client.aclose()
+
+
+async def test_a_dropped_final_never_reaches_the_framework() -> None:
+    seen = []
+
+    def drop(text: str, *, final: bool) -> bool:
+        seen.append((text, final))
+        return text == "uh huh"
+
+    source, relay = ControlledVAD(), AnsweringRelay(late="uh huh")
+    async with relay.stream(source, drop_final=drop) as (_, stream):
+        audio = frame()
+        stream.push_frame(audio)
+        await asyncio.wait_for(source.frames.get(), 2)
+        source.processed(audio)
+        source.emit(vad.VADEventType.START_OF_SPEECH, frames=[audio])
+        assert (await asyncio.wait_for(anext(stream), 2)).type is stt.SpeechEventType.START_OF_SPEECH
+        source.emit(vad.VADEventType.END_OF_SPEECH, frames=[audio])
+        first = await asyncio.wait_for(anext(stream), 2)
+        assert (first.type, first.alternatives[0].text) == (stt.SpeechEventType.FINAL_TRANSCRIPT, "turn 1")
+        assert (await asyncio.wait_for(anext(stream), 2)).type is stt.SpeechEventType.END_OF_SPEECH
+    assert seen == [("turn 1", True), ("uh huh", True)]
+
+
+async def test_an_all_dropped_request_ends_its_speech_with_no_final() -> None:
+    source, relay = ControlledVAD(), AnsweringRelay()
+    async with relay.stream(source, drop_final=lambda text, final: True) as (model, stream):
+        audio = frame()
+        stream.push_frame(audio)
+        await asyncio.wait_for(source.frames.get(), 2)
+        source.processed(audio)
+        source.emit(vad.VADEventType.START_OF_SPEECH, frames=[audio])
+        assert (await asyncio.wait_for(anext(stream), 2)).type is stt.SpeechEventType.START_OF_SPEECH
+        source.emit(vad.VADEventType.END_OF_SPEECH, frames=[audio])
+        assert (await asyncio.wait_for(anext(stream), 2)).type is stt.SpeechEventType.END_OF_SPEECH
+        assert not model._native_failed

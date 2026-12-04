@@ -227,12 +227,17 @@ class STT(stt.STT):
         auto_reconnect: bool | None = None,
         on_continuation: Callable[[CanonicalEvent], None] | None = None,
         agent_text: bool | None = None,
-        drop_final: Callable[[str], bool | Awaitable[bool]] | None = None,
+        drop_final: Callable[..., bool | Awaitable[bool]] | None = None,
     ) -> None:
-        # drop_final (native relay STT): called with each provider final's text
-        # when its request ends, before the turn is formed. True drops it: it
-        # never reaches the turn, the framework or its commit. Any other answer,
-        # an exception, or no answer within DROP_FINAL_TIMEOUT_S keeps it.
+        # drop_final (native relay STT, streaming only): called as
+        # drop_final(text, final=True) when each provider final arrives, and
+        # applied when its request ends, before the turn is formed. True drops
+        # it: it never reaches the turn, the framework or its commit. Any other
+        # answer, an exception, or no answer within DROP_FINAL_TIMEOUT_S of the
+        # final's arrival keeps it. Called as drop_final(text, final=False) for
+        # each interim, it must answer at once (an awaitable keeps it); a
+        # dropped interim reaches the framework empty. It runs on the event
+        # loop: a synchronous answer must be quick.
         # agent_text also sends the provider what the agent says, so it can
         # read the caller's reply in context (Soniox stt-rt-v6 on a direct
         # provider connection; the Gateway refuses other routes at create).
@@ -730,7 +735,7 @@ class STT(stt.STT):
                 wait_for_turn_commit=not recognize and not manual_turns,
                 continuation_delay=self._native_continuation_delay,
                 reconsider_turn=self._schedule_native_reconsider,
-                drop_final=self._drop_final,
+                drop_final=None if recognize else self._drop_final,
                 input_timeline=native_input_timeline(self._native_input_binding) if not recognize and not manual_turns else None,
             )
         else:
