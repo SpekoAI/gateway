@@ -412,6 +412,10 @@ type sttStream struct {
 	// billedItems counts completed transcription items, so an item that
 	// arrives without an id still gets a distinct billing OperationID.
 	billedItems int64
+	// billedIDs holds the item ids already charged on this socket. Nothing
+	// downstream de-duplicates on the per-turn response id, so a completed
+	// item delivered twice must not become a second charge here.
+	billedIDs map[string]struct{}
 }
 
 func (s *sttStream) Events() <-chan runtimepkg.ProviderEvent { return s.events }
@@ -690,14 +694,37 @@ func (s *sttStream) handleMessage(payload []byte) error {
 // an item whose frame carries no usage — or usage in the other arm of the
 // vendor's union — stays incomplete, which withholds the charge instead of
 // inventing a quantity. Called only from readLoop, which owns this state.
+//
+// The socket is one provider request: the session id is the stream's request
+// id (usage.observed), and the router and the cell both require every
+// operation's request id to be that one id. An item is a turn, not a request,
+// so its operation carries no request id. Its own id, "<session>/<item>" as
+// OpenAI reports both, goes in ProviderResponseID; a reconnect opens a new
+// session, so it cannot repeat one. Without an item id (or a session id) the
+// response id stays empty rather than being made up from a counter.
+//
+// A completed item whose id was already charged returns nil: the same item
+// delivered twice is one charge.
 func (s *sttStream) itemBilling(message sttInboundMessage) *protocol.BillingObservation {
-	s.billedItems++
 	id := message.ItemID
-	if id == "" {
-		id = fmt.Sprintf("item-%d", s.billedItems)
+	if id != "" {
+		if _, seen := s.billedIDs[id]; seen {
+			return nil
+		}
+		if s.billedIDs == nil {
+			s.billedIDs = map[string]struct{}{}
+		}
+		s.billedIDs[id] = struct{}{}
 	}
-	observation := transcriptionBilling("item/"+id, s.model, "streaming", message.Usage)
-	observation.ProviderRequestID = s.sessionID
+	s.billedItems++
+	operationID := "item/" + id
+	if id == "" {
+		operationID = fmt.Sprintf("item/item-%d", s.billedItems)
+	}
+	observation := transcriptionBilling(operationID, s.model, "streaming", message.Usage)
+	if id != "" && s.sessionID != "" {
+		observation.ProviderResponseID = s.sessionID + "/" + id
+	}
 	return observation
 }
 

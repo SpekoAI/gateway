@@ -91,8 +91,8 @@ func TestRealtimeTranscriptionBillsThePerItemUsage(t *testing.T) {
 			if observation.Model != testCase.model || observation.Mode != "streaming" {
 				t.Errorf("identity = %q/%q", observation.Model, observation.Mode)
 			}
-			if observation.ProviderRequestID != "sess_openai_1" {
-				t.Errorf("provider request id = %q", observation.ProviderRequestID)
+			if observation.ProviderRequestID != "" || observation.ProviderResponseID != "sess_openai_1/item_003" {
+				t.Errorf("request id %q, response id %q; want none and sess_openai_1/item_003", observation.ProviderRequestID, observation.ProviderResponseID)
 			}
 			if observation.Complete != testCase.complete {
 				t.Errorf("complete = %v, want %v", observation.Complete, testCase.complete)
@@ -138,6 +138,100 @@ func TestRealtimeTranscriptionGivesEveryItemItsOwnOperation(t *testing.T) {
 	}
 	if third, fourth := billedOperationID(t, <-stream.events), billedOperationID(t, <-stream.events); third == fourth {
 		t.Fatalf("both anonymous items billed as %q", third)
+	}
+}
+
+// TestRealtimeTranscriptionTurnsHaveTheirOwnResponseIDs: two turns on one
+// socket carry no request id (the session is the stream's one request) and
+// distinct response ids, "<session>/<item>" as OpenAI reports them.
+func TestRealtimeTranscriptionTurnsHaveTheirOwnResponseIDs(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.model = "gpt-transcribe"
+	if err := stream.handleMessage([]byte(`{"type":"session.created","session":{"id":"sess_a"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	<-stream.events
+	var got []string
+	for _, item := range []string{"item_1", "item_2"} {
+		if err := stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"` + item + `","transcript":"x","usage":{"type":"duration","seconds":1}}`)); err != nil {
+			t.Fatal(err)
+		}
+		billing := (<-stream.events).Billing
+		if billing == nil || billing.ProviderRequestID != "" || !billing.Complete {
+			t.Fatalf("turn %s billing %+v", item, billing)
+		}
+		got = append(got, billing.ProviderResponseID)
+	}
+	if !reflect.DeepEqual(got, []string{"sess_a/item_1", "sess_a/item_2"}) {
+		t.Fatalf("response ids %v", got)
+	}
+
+	// Without an item id the response id stays empty: no counter stands in.
+	if err := stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","transcript":"x","usage":{"type":"duration","seconds":1}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if billing := (<-stream.events).Billing; billing == nil || billing.ProviderResponseID != "" || billing.ProviderRequestID != "" {
+		t.Fatalf("anonymous item billing %+v", billing)
+	}
+}
+
+// TestRealtimeTranscriptionReconnectCannotRepeatAnID: a reconnect is a new
+// socket and a new OpenAI session. Even when the new session numbers its items
+// the same way, no turn of it repeats a response id of the first.
+func TestRealtimeTranscriptionReconnectCannotRepeatAnID(t *testing.T) {
+	t.Parallel()
+
+	seen := map[string]bool{}
+	for _, session := range []string{"sess_first", "sess_after_reconnect"} {
+		stream, cancel := newHandlerOnlySTTStream()
+		stream.model = "gpt-live-transcribe"
+		if err := stream.handleMessage([]byte(`{"type":"session.created","session":{"id":"` + session + `"}}`)); err != nil {
+			t.Fatal(err)
+		}
+		<-stream.events
+		for _, item := range []string{"item_1", "item_2"} {
+			if err := stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"` + item + `","transcript":"x","usage":{"type":"duration","seconds":1}}`)); err != nil {
+				t.Fatal(err)
+			}
+			billing := (<-stream.events).Billing
+			if billing == nil || billing.ProviderResponseID == "" || seen[billing.ProviderResponseID] {
+				t.Fatalf("%s %s: billing %+v repeats an earlier id", session, item, billing)
+			}
+			seen[billing.ProviderResponseID] = true
+		}
+		cancel()
+	}
+}
+
+// TestRealtimeTranscriptionChargesARepeatedItemOnce: nothing downstream
+// de-duplicates on the response id, so the same completed item delivered twice
+// is one charge. The transcript is still forwarded.
+func TestRealtimeTranscriptionChargesARepeatedItemOnce(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.model = "gpt-4o-mini-transcribe"
+	stream.sessionID = "sess_a"
+	frame := `{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"x","usage":{"type":"tokens","input_tokens":14,"output_tokens":5,"total_tokens":19}}`
+	charges := 0
+	for range 2 {
+		if err := stream.handleMessage([]byte(frame)); err != nil {
+			t.Fatal(err)
+		}
+		event := <-stream.events
+		if event.Type != protocol.EventTranscriptFinal {
+			t.Fatalf("event type %q", event.Type)
+		}
+		if event.Billing != nil {
+			charges++
+		}
+	}
+	if charges != 1 {
+		t.Fatalf("one item charged %d times", charges)
 	}
 }
 
