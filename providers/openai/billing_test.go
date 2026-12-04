@@ -74,6 +74,9 @@ func TestRealtimeTranscriptionBillsThePerItemUsage(t *testing.T) {
 			stream.model = testCase.model
 			stream.sessionID = "sess_openai_1"
 
+			if err := stream.handleMessage([]byte(`{"type":"input_audio_buffer.committed","item_id":"item_003"}`)); err != nil {
+				t.Fatalf("handle commit acknowledgement: %v", err)
+			}
 			frame := `{"type":"conversation.item.input_audio_transcription.completed","event_id":"e1","item_id":"item_003","transcript":"Hello"` + testCase.usage + `}`
 			if err := stream.handleMessage([]byte(frame)); err != nil {
 				t.Fatalf("handle completed item: %v", err)
@@ -246,6 +249,9 @@ func TestRealtimeTranscriptionRepeatCompletesAnIncompleteItem(t *testing.T) {
 	defer cancel()
 	stream.model = "gpt-transcribe"
 	stream.sessionID = "sess_a"
+	if err := stream.handleMessage([]byte(`{"type":"input_audio_buffer.committed","item_id":"item_1"}`)); err != nil {
+		t.Fatal(err)
+	}
 	for _, usage := range []string{"", `,"usage":{"type":"duration","seconds":1}`, `,"usage":{"type":"duration","seconds":1}`} {
 		if err := stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"x"` + usage + `}`)); err != nil {
 			t.Fatal(err)
@@ -288,6 +294,58 @@ func TestRealtimeTranscriptionChargedIDsStayBounded(t *testing.T) {
 	}
 	if billing := (<-stream.events).Billing; billing != nil {
 		t.Fatalf("a repeat was charged again: %+v", billing)
+	}
+}
+
+// TestRealtimeTranscriptionLateRepeatWithoutUsageIsDropped: an item charged
+// and then evicted from the window, delivered again without usable usage,
+// yields no observation, so it cannot turn the charged operation incomplete
+// and spoil the report. A turn the socket still owes is charged incomplete.
+func TestRealtimeTranscriptionLateRepeatWithoutUsageIsDropped(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.model = "gpt-transcribe"
+	stream.sessionID = "sess_a"
+	turn := func(item, usage string) *protocol.BillingObservation {
+		t.Helper()
+		if err := stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"` + item + `","transcript":"x"` + usage + `}`)); err != nil {
+			t.Fatal(err)
+		}
+		return (<-stream.events).Billing
+	}
+	commit := func(item string) {
+		t.Helper()
+		if err := stream.handleMessage([]byte(`{"type":"input_audio_buffer.committed","item_id":"` + item + `"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const usage = `,"usage":{"type":"duration","seconds":1}`
+	commit("item_a")
+	if billing := turn("item_a", usage); billing == nil || !billing.Complete {
+		t.Fatalf("item_a billing %+v", billing)
+	}
+	for i := range sttBilledWindow {
+		item := fmt.Sprintf("item_%d", i)
+		commit(item)
+		if billing := turn(item, usage); billing == nil || !billing.Complete {
+			t.Fatalf("%s billing %+v", item, billing)
+		}
+	}
+	if stream.wasBilled("item_a") {
+		t.Fatal("item_a is still in the window; the case tests nothing")
+	}
+	if billing := turn("item_a", ""); billing != nil {
+		t.Fatalf("a late repeat without usage was charged: %+v", billing)
+	}
+	// A turn still owed whose completion lacks usage stays visible as incomplete.
+	commit("item_owed")
+	if billing := turn("item_owed", ""); billing == nil || billing.Complete {
+		t.Fatalf("an owed turn without usage: %+v", billing)
+	}
+	if len(stream.committed) > sttBilledWindow || len(stream.billed) > sttBilledWindow {
+		t.Fatalf("%d owed, %d charged ids remembered", len(stream.committed), len(stream.billed))
 	}
 }
 

@@ -418,9 +418,14 @@ type sttStream struct {
 	// the per-turn response id, so a completed item delivered twice must not
 	// become a second charge here (see sttBilledWindow).
 	billed []string
+	// committed holds the ids OpenAI announced on input_audio_buffer.committed
+	// whose completion has not yet been charged, at most sttBilledWindow of
+	// them: the turns this socket still owes.
+	committed []string
 }
 
-// sttBilledWindow bounds the item ids a socket remembers as charged. A
+// sttBilledWindow bounds the item ids a socket remembers as charged, and as
+// owed (committed, not yet charged). A
 // completed item answers one commit; a repeat of it is a redelivery of that
 // same event, which arrives next to the original, not after dozens of later
 // turns have completed (with turn detection off, turns complete one commit at
@@ -433,13 +438,13 @@ func (s *sttStream) wasBilled(id string) bool {
 	return slices.Contains(s.billed, id)
 }
 
-// markBilled records id as charged, dropping the oldest id past the window.
-func (s *sttStream) markBilled(id string) {
-	if len(s.billed) == sttBilledWindow {
-		copy(s.billed, s.billed[1:])
-		s.billed = s.billed[:sttBilledWindow-1]
+// boundedAppend appends id, dropping the oldest past sttBilledWindow.
+func boundedAppend(ids []string, id string) []string {
+	if len(ids) == sttBilledWindow {
+		copy(ids, ids[1:])
+		ids = ids[:sttBilledWindow-1]
 	}
-	s.billed = append(s.billed, id)
+	return append(ids, id)
 }
 
 func (s *sttStream) Events() <-chan runtimepkg.ProviderEvent { return s.events }
@@ -698,7 +703,14 @@ func (s *sttStream) handleMessage(payload []byte) error {
 			return err
 		}
 		return sttEventError(message.Error, raw)
-	case "input_audio_buffer.committed", "input_audio_buffer.cleared",
+	case "input_audio_buffer.committed":
+		// The acknowledgement names the item a commit created: that item's
+		// completion is a turn this socket still owes (see itemBilling).
+		if message.ItemID != "" {
+			s.committed = boundedAppend(s.committed, message.ItemID)
+		}
+		return nil
+	case "input_audio_buffer.cleared",
 		"conversation.item.created", "conversation.item.added", "conversation.item.done":
 		// Documented acknowledgements with no canonical counterpart. They are
 		// listed explicitly so they do not produce a warning per turn.
@@ -732,6 +744,14 @@ func (s *sttStream) handleMessage(payload []byte) error {
 // once its observation is complete, so a repeat that brings the usage the
 // first delivery lacked still completes the same operation (the collector
 // merges an incomplete observation into a complete one for one operation id).
+//
+// A delivery without usable usage is charged as incomplete only for an item
+// the socket still owes (announced committed, not yet charged). Any other
+// such delivery returns nil: it can be a late repeat of an item charged and
+// since evicted from the window, and an incomplete observation for an
+// operation already complete would make the collector discard the whole
+// report, the turns already charged included. A late repeat WITH usage is the
+// same snapshot again, which the collector merges into the one operation.
 func (s *sttStream) itemBilling(message sttInboundMessage) *protocol.BillingObservation {
 	id := message.ItemID
 	if id != "" && s.wasBilled(id) {
@@ -747,7 +767,10 @@ func (s *sttStream) itemBilling(message sttInboundMessage) *protocol.BillingObse
 		observation.ProviderResponseID = s.sessionID + "/" + id
 	}
 	if id != "" && observation.Complete {
-		s.markBilled(id)
+		s.billed = boundedAppend(s.billed, id)
+		s.committed = slices.DeleteFunc(s.committed, func(owed string) bool { return owed == id })
+	} else if id != "" && !slices.Contains(s.committed, id) {
+		return nil
 	}
 	return observation
 }

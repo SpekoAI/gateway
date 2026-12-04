@@ -452,8 +452,9 @@ provider operation.
 ### OpenAI realtime transcription billing
 
 - The Realtime transcription socket is one provider request. Its OpenAI
-  session ID is sent once, on `usage.observed` as `provider_request_id`, and
-  is the stream's request attribution.
+  session ID is the stream's request attribution. The adapter sends it on
+  `usage.observed` as `provider_request_id` (for `session.created` and again
+  for `session.updated`); the hosted relay keeps one copy in its report.
 - Each completed item (turn) is one billing observation: an opaque operation
   ID, the model, the mode and the usage OpenAI states for the item (audio
   seconds or input and output tokens). It carries no request ID. Its response
@@ -462,6 +463,11 @@ provider operation.
 - An item that OpenAI delivers twice is charged once. The adapter remembers
   the last 64 items charged with usable usage; an item whose first delivery
   lacked usage can still be completed by a repeat.
+- A completion without usable usage is reported as incomplete only for a
+  turn the socket still owes: an item OpenAI announced on
+  `input_audio_buffer.committed` and not yet charged (at most 64 are kept).
+  Any other such completion, such as a late repeat of an item charged earlier,
+  is not reported, so it cannot invalidate turns already charged.
 
 ### Soniox usage attribution
 
