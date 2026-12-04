@@ -425,9 +425,11 @@ type sttStream struct {
 	// whose completion has not yet been charged, at most sttBilledWindow of
 	// them: the turns this socket still owes.
 	committed []string
-	// answered holds the owed items whose first final has already answered a
-	// commit, at most sttBilledWindow of them (see answersOwedCommit).
-	answered []string
+	// unanswered holds the ids announced on input_audio_buffer.committed whose
+	// final has not arrived yet, at most sttBilledWindow of them: the commits
+	// Close still waits for (see answersOwedCommit). It is apart from
+	// committed, which keeps an item until it is charged with usable usage.
+	unanswered []string
 }
 
 // sttBilledWindow bounds the item ids a socket remembers as charged, and as
@@ -540,21 +542,23 @@ func (s *sttStream) Close(ctx context.Context) error {
 }
 
 // answersOwedCommit reports whether a final for id answers an outstanding
-// commit: the first final for an item OpenAI announced on
-// input_audio_buffer.committed and still owes. A repeat of a final (charged
-// or not, recent or long evicted) answers nothing, so it cannot end Close's
-// wait before the last commit's own final. A final without an item id cannot
-// be correlated and counts, as before. A turn evicted from a full owed list
-// (more than 64 outstanding commits) no longer counts: Close then waits for
-// the runtime's teardown instead of ending early.
+// commit: id is in the unanswered list right now (announced on
+// input_audio_buffer.committed, no final yet), and it leaves that list in the
+// same step. A final whose id is not there (already answered, pushed out of
+// the full list, or never announced) answers nothing, so a repeat can never
+// end Close's wait before the last commit's own final. A final without an
+// item id cannot be correlated and counts, as before. A turn pushed out of a
+// full list (more than 64 outstanding commits) no longer counts: Close then
+// waits for the runtime's teardown instead of ending early.
 func (s *sttStream) answersOwedCommit(id string) bool {
 	if id == "" {
 		return true
 	}
-	if !slices.Contains(s.committed, id) || slices.Contains(s.answered, id) {
+	index := slices.Index(s.unanswered, id)
+	if index < 0 {
 		return false
 	}
-	s.answered = boundedAppend(s.answered, id)
+	s.unanswered = slices.Delete(s.unanswered, index, index+1)
 	return true
 }
 
@@ -761,9 +765,11 @@ func (s *sttStream) handleMessage(payload []byte) error {
 			// it still completes the same operation.
 			evicted := s.committed[0]
 			s.committed = boundedAppend(s.committed, message.ItemID)
+			s.unanswered = boundedAppend(s.unanswered, message.ItemID)
 			return s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Billing: s.owedBilling(evicted)})
 		}
 		s.committed = boundedAppend(s.committed, message.ItemID)
+		s.unanswered = boundedAppend(s.unanswered, message.ItemID)
 		return nil
 	case "input_audio_buffer.cleared",
 		"conversation.item.created", "conversation.item.added", "conversation.item.done":

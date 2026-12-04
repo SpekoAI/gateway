@@ -751,6 +751,76 @@ func TestSTTRepeatedFinalDoesNotEndClosesWait(t *testing.T) {
 	}
 }
 
+// TestSTTEarlyRepeatAfterManyTurnsDoesNotEndClosesWait replays review r6: turn
+// A is answered without usable usage, so billing keeps it owed; 64 later turns
+// pass; Close commits B; then OpenAI repeats A's final. A was answered long
+// ago, so neither repeat (with or without usage) answers B's commit, and only
+// B's own final ends Close's wait.
+func TestSTTEarlyRepeatAfterManyTurnsDoesNotEndClosesWait(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.model = "gpt-transcribe"
+	stream.sessionID = "sess_a"
+	handle := func(message string) {
+		t.Helper()
+		if err := stream.handleMessage([]byte(message)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ack := func(item string) {
+		t.Helper()
+		handle(`{"type":"input_audio_buffer.committed","item_id":"` + item + `"}`)
+	}
+	final := func(item string, usage bool) runtimepkg.ProviderEvent {
+		t.Helper()
+		message := `{"type":"conversation.item.input_audio_transcription.completed","item_id":"` + item + `","transcript":"x"`
+		if usage {
+			message += `,"usage":{"type":"duration","seconds":1}`
+		}
+		handle(message + "}")
+		return <-stream.events
+	}
+
+	stream.pendingCommits.Store(1)
+	ack("item_a")
+	if event := final("item_a", false); event.Billing == nil || event.Billing.Complete {
+		t.Fatalf("turn A without usage %+v", event)
+	}
+	if stream.pendingCommits.Load() != 0 {
+		t.Fatalf("turn A left %d commits open", stream.pendingCommits.Load())
+	}
+	for turn := range sttBilledWindow {
+		item := fmt.Sprintf("item_%d", turn)
+		stream.pendingCommits.Store(1)
+		ack(item)
+		if event := final(item, true); event.Billing == nil || !event.Billing.Complete {
+			t.Fatalf("turn %s %+v", item, event)
+		}
+	}
+	// Close's commit for the trailing turn.
+	stream.pendingCommits.Store(1)
+	stream.closing.Store(true)
+	ack("item_b")
+	final("item_a", false)
+	if stream.pendingCommits.Load() != 1 || stream.ctx.Err() != nil {
+		t.Fatal("A's repeat without usage ended Close's wait")
+	}
+	if event := final("item_a", true); event.Billing == nil || !event.Billing.Complete || event.Billing.OperationID != "item/item_a" {
+		t.Fatalf("A's repeat with usage %+v", event)
+	}
+	if stream.pendingCommits.Load() != 1 || stream.ctx.Err() != nil {
+		t.Fatal("A's repeat with usage ended Close's wait")
+	}
+	if event := final("item_b", true); event.Billing == nil || !event.Billing.Complete || event.Billing.OperationID != "item/item_b" {
+		t.Fatalf("trailing turn %+v", event)
+	}
+	if stream.ctx.Err() == nil {
+		t.Fatal("the trailing turn's final did not release the closing stream")
+	}
+}
+
 // TestSTTRejectsMismatchedPlans covers every way a plan can be wrong for this
 // adapter. Each rejection exists so a misrouted session fails at Open, where the
 // runtime can fail over, rather than as an upstream error mid-call.
