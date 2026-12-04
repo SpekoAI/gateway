@@ -352,6 +352,7 @@ class RelaySpeechClient:
                     "route": dict(route),
                 },
                 text_limit=text_limit,
+                commit_ids=ready.get("commit_ids") is True,
             )
 
         try:
@@ -530,11 +531,16 @@ class RelaySpeechSession:
         metadata: dict[str, Any],
         *,
         text_limit: int | None = None,
+        commit_ids: bool = False,
     ) -> None:
         self._websocket, self._kind, self.metadata = websocket, kind, metadata
         self._lock = asyncio.Lock()
         self._finishing = self._closed = self._reading = self._terminal = False
         self._commit_sent_at: float | None = None
+        # The relay echoes commit ids: each audio commit sends one, and the
+        # final that carries it back is that commit's answer.
+        self._commit_ids, self._commit_seq = commit_ids, 0
+        self._commits: dict[str, float] = {}
         self._text_limit, self._text_characters = text_limit, 0
 
     async def _send(self, value: dict[str, Any] | bytes) -> None:
@@ -570,7 +576,12 @@ class RelaySpeechSession:
         if self._kind != "stt":
             raise ValueError("Audio commit requires STT")
         self._commit_sent_at = time.monotonic()
-        await self._send({"type": "input.commit"})
+        commit = {"type": "input.commit"}
+        if self._commit_ids:
+            self._commit_seq += 1
+            commit["commit_id"] = f"speko-c{self._commit_seq}"
+            self._commits[commit["commit_id"]] = self._commit_sent_at
+        await self._send(commit)
 
     async def append_text(self, text: str) -> None:
         if self._kind != "tts" or not text:
@@ -639,6 +650,18 @@ class RelaySpeechSession:
                             "Relay speech protocol failed", retryable=False
                         )
                     data = payload["usage"]
+                if event == "transcript.final" and "commit_id" in data:
+                    commit_id = data["commit_id"]
+                    sent = (
+                        self._commits.pop(commit_id, None)
+                        if isinstance(commit_id, str)
+                        else None
+                    )
+                    if sent is None:
+                        # Only an id this session sent marks a commit's answer.
+                        del data["commit_id"]
+                    else:
+                        _log.info("relay speech final %.0f ms after commit", (time.monotonic() - sent) * 1000)
                 segments = data.get("segments")
                 if (
                     event == "transcript.final"

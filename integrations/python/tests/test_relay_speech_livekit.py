@@ -5,10 +5,11 @@ import copy
 import dataclasses
 import inspect
 import json
+import logging
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from functools import wraps
 from types import SimpleNamespace
 
@@ -30,6 +31,7 @@ from livekit.agents.voice import io
 
 from speko_gateway import GatewayError, RelaySpeechClient
 from speko_gateway.livekit import STT, TTS, DrainingVAD
+from speko_gateway.relay_speech import RelaySpeechSession
 
 
 @asynccontextmanager
@@ -5006,5 +5008,268 @@ async def test_native_turn_waits_for_a_continuation_beyond_the_connect_timeout()
             assert connections[1]["continuation"]["of"] == "owned-livekit-0"
         finally:
             await stream.aclose()
+            await model.aclose()
+            await client.aclose()
+
+
+class AnsweringRelay:
+    """Echoes commit ids as the Router does. Each commit is answered with `text` (None: never) once `answer`
+    is set; the first stream's terminal frame waits for `release`."""
+
+    def __init__(self, *, ending="closed", late=None, text="turn {}"):
+        self.ending, self.late, self.text = ending, late, text
+        self.answer, self.release = asyncio.Event(), asyncio.Event()
+        self.committed, self.close_requested, self.gone = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        self.answer.set()
+        self.order, self.audio = [], []
+
+    async def handle(self, request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        index = len(self.audio)
+        self.audio.append([])
+        self.order.append(f"open {index}")
+        await ws.send_json({
+            "type": "session.ready", "request_id": f"owned-livekit-{index}", "commit_ids": True,
+            "route": {"provider": "fixture", "model": "fixture-model", "region": "owned"},
+        })
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                self.audio[index].append(message.data)
+                continue
+            control = json.loads(message.data)
+            if control["type"] == "input.commit":
+                self.committed.set()
+                await self.answer.wait()
+                if self.text is not None:
+                    await ws.send_json({"type": "transcript.final", "text": self.text.format(index + 1), "commit_id": control["commit_id"]})
+            elif control["type"] == "session.close":
+                if index == 0:
+                    self.close_requested.set()
+                    if self.ending == "never":
+                        continue
+                    await self.release.wait()
+                # A test that ends while the stream closes has already dropped the socket.
+                with suppress(ConnectionError):
+                    if index == 0 and self.late:
+                        await ws.send_json({"type": "transcript.final", "text": self.late})
+                    if index == 0 and self.ending == "error":
+                        await ws.send_json({"type": "error", "error": {"code": "provider_error", "retryable": False}})
+                    if index == 0 and self.ending != "closed":
+                        await ws.close()
+                        continue
+                    self.order.append(f"closed {index}")
+                    await ws.send_json({"type": "session.closed", "usage": {"audio_ms": 20 * (index + 1)}})
+                    await ws.close()
+        if index == 0:
+            self.gone.set()
+        return ws
+
+    @asynccontextmanager
+    async def stream(self, source, *, auto_reconnect=False, timeout=5.0):
+        """A manual-turn stream on this relay. Agent workers open plain sessions (auto_reconnect=False)."""
+        async with peer(self.handle) as origin:
+            client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+            model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=source, auto_reconnect=auto_reconnect)
+            stream = model.stream(manual_turns=True, conn_options=APIConnectOptions(max_retry=0, timeout=timeout))
+            try:
+                yield model, stream
+            finally:
+                self.answer.set()
+                self.release.set()
+                await stream.aclose()
+                await model.aclose()
+                await client.aclose()
+
+
+def second_frame():
+    return rtc.AudioFrame(data=b"\x22\x11" * 320, sample_rate=16000, num_channels=1, samples_per_channel=320)
+
+
+async def native_turn(source, stream, audio):
+    """One whole VAD utterance of `audio`; returns its final text once END_OF_SPEECH has followed it."""
+    source.processed(audio)
+    source.emit(vad.VADEventType.START_OF_SPEECH, frames=[audio])
+    assert (await asyncio.wait_for(anext(stream), 2)).type is stt.SpeechEventType.START_OF_SPEECH
+    source.emit(vad.VADEventType.END_OF_SPEECH, frames=[audio])
+    final = await asyncio.wait_for(anext(stream), 2)
+    assert final.type is stt.SpeechEventType.FINAL_TRANSCRIPT
+    assert (await asyncio.wait_for(anext(stream), 2)).type is stt.SpeechEventType.END_OF_SPEECH
+    return final.alternatives[0].text
+
+
+@pytest.mark.parametrize("auto_reconnect", [False, None])
+@pytest.mark.parametrize("text", ["turn {}", ""])
+async def test_native_final_is_emitted_at_the_commits_answer_while_the_stream_still_closes(auto_reconnect, text):
+    source, relay = ControlledVAD(), AnsweringRelay(text=text)
+    async with relay.stream(source, auto_reconnect=auto_reconnect) as (model, stream):
+        audio = frame()
+        stream.push_frame(audio)
+        await asyncio.wait_for(source.frames.get(), 2)
+        assert await native_turn(source, stream, audio) == text.format(1)
+        await asyncio.wait_for(relay.close_requested.wait(), 2)
+        assert relay.order == ["open 0"], "the turn ended while the relay still held the stream's terminal frame"
+        relay.release.set()
+        stream.end_input()
+        assert [event async for event in stream] == []
+        assert relay.order == ["open 0", "closed 0"]
+        assert not model._native_failed
+
+
+async def test_native_utterance_during_a_closing_stream_opens_after_the_close_with_its_own_transcript(caplog):
+    caplog.set_level(logging.DEBUG, logger="speko_gateway")
+    source, relay = ControlledVAD(), AnsweringRelay(late="late words")
+    async with relay.stream(source) as (model, stream):
+        first, second = frame(), second_frame()
+        stream.push_frame(first)
+        stream.push_frame(second)
+        await asyncio.wait_for(source.frames.get(), 2)
+        await asyncio.wait_for(source.frames.get(), 2)
+        assert await native_turn(source, stream, first) == "turn 1"
+        source.processed(second)
+        source.emit(vad.VADEventType.START_OF_SPEECH, frames=[second])
+        assert (await asyncio.wait_for(anext(stream), 2)).type is stt.SpeechEventType.START_OF_SPEECH
+        await asyncio.sleep(0.05)
+        assert relay.order == ["open 0"], "a closing stream holds the STT slot: the next one opens after it"
+        # The old stream sends a final behind its commit's answer, then its terminal frame.
+        relay.release.set()
+        source.emit(vad.VADEventType.END_OF_SPEECH, frames=[second])
+        final = await asyncio.wait_for(anext(stream), 2)
+        assert (final.type, final.alternatives[0].text) == (stt.SpeechEventType.FINAL_TRANSCRIPT, "turn 2")
+        assert (await asyncio.wait_for(anext(stream), 2)).type is stt.SpeechEventType.END_OF_SPEECH
+        stream.end_input()
+        assert [event async for event in stream] == []
+        assert relay.order == ["open 0", "closed 0", "open 1", "closed 1"]
+        assert relay.audio == [[bytes(first.data)], [bytes(second.data)]]
+        assert not model._native_failed
+    assert "final arrived after its turn" in caplog.text
+    assert "late words" not in caplog.text and "turn 1" not in caplog.text
+
+
+async def test_native_stream_reads_each_utterances_usage_once_after_its_final(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="speko_gateway.relay_speech")
+    reported, read = [], RelaySpeechSession.events
+
+    async def events(session):
+        async for event in read(session):
+            if event.type == "usage.reported":
+                reported.append(event.data)
+            yield event
+
+    monkeypatch.setattr(RelaySpeechSession, "events", events)
+    source, relay = ControlledVAD(), AnsweringRelay()
+    async with relay.stream(source) as (_, stream):
+        first, second = frame(), second_frame()
+        stream.push_frame(first)
+        stream.push_frame(second)
+        await asyncio.wait_for(source.frames.get(), 2)
+        await asyncio.wait_for(source.frames.get(), 2)
+        assert await native_turn(source, stream, first) == "turn 1"
+        assert reported == [], "the first utterance's usage arrives after its final"
+        relay.release.set()
+        assert await native_turn(source, stream, second) == "turn 2"
+        stream.end_input()
+        assert [event async for event in stream] == []
+    assert reported == [{"audio_ms": 20}, {"audio_ms": 40}]
+    timings = [record.getMessage().split(" ms")[0].rstrip("0123456789") for record in caplog.records]
+    assert timings == ["relay speech final ", "relay speech closed "] * 2
+    assert "turn 1" not in caplog.text and "turn 2" not in caplog.text
+
+
+@pytest.mark.parametrize("ending", ["error", "drop", "never"])
+async def test_native_close_failure_after_the_final_keeps_the_turn_and_the_stream(ending, caplog):
+    caplog.set_level(logging.DEBUG, logger="speko_gateway")
+    source, relay = ControlledVAD(), AnsweringRelay(ending=ending)
+    async with relay.stream(source, timeout=0.3) as (model, stream):
+        first, second = frame(), second_frame()
+        stream.push_frame(first)
+        stream.push_frame(second)
+        await asyncio.wait_for(source.frames.get(), 2)
+        await asyncio.wait_for(source.frames.get(), 2)
+        assert await native_turn(source, stream, first) == "turn 1"
+        relay.release.set()
+        # The failed close is over (a silent relay is dropped at the timeout) before the next stream opens.
+        assert await native_turn(source, stream, second) == "turn 2"
+        await asyncio.wait_for(relay.gone.wait(), 2)
+        stream.end_input()
+        assert [event async for event in stream] == []
+        assert relay.order == ["open 0", "open 1", "closed 1"]
+        assert not model._native_failed
+    failure = "did not close within 0.3 s; its usage receipt is lost" if ending == "never" else "did not close cleanly"
+    assert failure in caplog.text
+    assert "turn 1" not in caplog.text
+
+
+async def test_native_turn_without_a_commit_answer_or_terminal_frame_fails_at_the_timeout():
+    source, relay = ControlledVAD(), AnsweringRelay(ending="never", text=None)
+    async with relay.stream(source, timeout=0.3) as (model, stream):
+        audio = frame()
+        stream.push_frame(audio)
+        await asyncio.wait_for(source.frames.get(), 2)
+        source.processed(audio)
+        source.emit(vad.VADEventType.START_OF_SPEECH, frames=[audio])
+        assert (await asyncio.wait_for(anext(stream), 2)).type is stt.SpeechEventType.START_OF_SPEECH
+        source.emit(vad.VADEventType.END_OF_SPEECH, frames=[audio])
+        with pytest.raises(APIConnectionError):
+            await asyncio.wait_for(anext(stream), 2)
+        assert model._native_failed
+        await asyncio.wait_for(relay.gone.wait(), 2)
+
+
+async def test_closing_the_native_stream_during_a_background_close_leaves_no_task_or_socket():
+    source, relay = ControlledVAD(), AnsweringRelay(ending="never")
+    async with relay.stream(source) as (model, stream):
+        audio = frame()
+        stream.push_frame(audio)
+        await asyncio.wait_for(source.frames.get(), 2)
+        assert await native_turn(source, stream, audio) == "turn 1"
+        await asyncio.wait_for(relay.close_requested.wait(), 2)
+        await asyncio.wait_for(stream.aclose(), 2)
+        await asyncio.wait_for(relay.gone.wait(), 2)
+        assert not [task for task in asyncio.all_tasks() if task.get_name().startswith("speko.native.stt")]
+        assert not model._native_failed, "the request had delivered its transcript: nothing to fence"
+
+
+async def test_framework_commit_is_refused_until_the_commits_answer_and_permitted_before_the_close():
+    source, relay = ControlledVAD(), AnsweringRelay()
+    relay.answer.clear()
+    async with peer(relay.handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=source, auto_reconnect=False)
+        session = AgentSession(stt=model, llm=None, tts=None, vad=None, turn_detection="stt", min_endpointing_delay=0.2, max_endpointing_delay=0.2)
+        audio = OwnedAudioInput()
+        session.input.audio = audio
+        turns = asyncio.Queue()
+
+        class OwnedAgent(Agent):
+            async def on_user_turn_completed(self, turn_ctx, new_message):
+                turns.put_nowait(new_message.text_content)
+
+        try:
+            agent = OwnedAgent(instructions="Owned local speech fixture")
+            model.bind_agent(agent)
+            await session.start(agent=agent, **({"record": False} if "record" in inspect.signature(session.start).parameters else {}))
+            first = frame()
+            trailing = rtc.AudioFrame(data=b"\0\0" * 8800, sample_rate=16000, num_channels=1, samples_per_channel=8800)
+            await audio.frames.put(first)
+            await audio.frames.put(trailing)
+            await asyncio.wait_for(source.frames.get(), 3)
+            await asyncio.wait_for(source.frames.get(), 3)
+            source.processed(first)
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            source.processed(trailing)
+            source.emit(vad.VADEventType.END_OF_SPEECH, silence_duration=0.55)
+            await asyncio.wait_for(relay.committed.wait(), 3)
+            (native,) = model._streams
+            assert not native.permits_framework_commit("turn 1"), "the transcript is still pending"
+            relay.answer.set()
+            assert await asyncio.wait_for(turns.get(), 3) == "turn 1"
+            assert relay.order == ["open 0"], "the framework committed the turn while the stream was still closing"
+        finally:
+            relay.answer.set()
+            relay.release.set()
+            await audio.frames.put(None)
+            await session.aclose()
             await model.aclose()
             await client.aclose()

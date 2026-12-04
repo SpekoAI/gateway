@@ -476,6 +476,17 @@ What to supply:
   that reads the stream itself uses `stream(manual_turns=True)`.
   `recognize()` on a complete buffer needs no binding.
 
+Commit answers (STT):
+
+- When the relay's `session.ready` has `commit_ids: true`, each
+  `commit_audio()` sends `input.commit` with its own `commit_id`.
+- The `transcript.final` that answers a commit carries that id in
+  `event.data["commit_id"]`. A final the provider sent on its own carries
+  none, and an id the session did not send is removed.
+- A plain session logs `relay speech final N ms after commit` at the answer
+  and `relay speech closed N ms after commit` at the terminal frame. Neither
+  line contains transcript text.
+
 Stream continuation (STT):
 
 - `RelaySpeechClient.open`, the LiveKit `STT` and the Pipecat
@@ -529,8 +540,25 @@ How LiveKit STT behaves:
 
 - The LiveKit stream stays open across turns. Each VAD turn is its own
   Router request.
-- Final transcript segments and `END_OF_SPEECH` are emitted only after the
-  request's final usage arrives.
+- At the end of a VAD turn the stream sends `input.commit` with a
+  `commit_id`, then `session.close`. The Router answers the commit with one
+  `transcript.final` that carries the same `commit_id`.
+- Final transcript segments and `END_OF_SPEECH` are emitted when that final
+  arrives. The request then closes in the background, and its final usage
+  arrives after the turn.
+- A relay that does not echo commit ids (`commit_ids` on `session.ready` is
+  not true) gets no `commit_id`. The turn is then emitted when the request's
+  final usage arrives.
+- A closing request holds the session's STT slot, so the next turn's request
+  opens only after the previous one has closed. `START_OF_SPEECH` is emitted
+  without waiting.
+- A close that fails or times out after its turn was emitted is logged and
+  does not fail the stream. A timed-out close drops the connection and loses
+  the request's usage receipt.
+- A `transcript.final` with text that arrives after the commit's answer is
+  dropped and logged as a warning.
+- Closing the stream while a request is still closing drops that request's
+  connection.
 - `speaker_id` values are valid within one request only. The vendor's label
   is in `provider_speaker_id`. The same vendor label in a later request is
   not the same person.
@@ -727,7 +755,8 @@ has prepared and registered for one piece of work. Use the first for a
 - A response is not a settled charge, and received audio is not proof that
   anyone heard it.
 - Only a final usage frame produces `usage.reported`. A lost final frame
-  fails the stream.
+  fails the session's events. LiveKit STT logs it instead once the turn's
+  transcript was emitted.
 
 ## Development
 

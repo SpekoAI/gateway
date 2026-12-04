@@ -44,6 +44,9 @@ class LiveKitSpeechEvent:
     # Empty strings mark earlier parts; None preserves standalone event fakes.
     canonical_text: str | None = None
     speaker_segments: tuple[LiveKitSpeechEvent, ...] = ()
+    # On the last part of the final that answers an input.commit by its id:
+    # the audio up to that commit has no more text to come.
+    answers_commit: bool = False
 
 
 @dataclass(frozen=True)
@@ -319,7 +322,12 @@ class LiveKitSTTStream:
                     raise _commit_failed()
                 failed_commit = True
                 continue
-            for mapped in _speech_events(event, local_speakers=self._local_speakers):
+            parts = _speech_events(event, local_speakers=self._local_speakers)
+            if event.type == "transcript.final" and isinstance(
+                event.data.get("commit_id"), str
+            ):
+                parts = (*parts[:-1], replace(parts[-1], answers_commit=True))
+            for mapped in parts:
                 yield self._scoped(mapped)
         if failed_commit:
             raise _commit_failed()
