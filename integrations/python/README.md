@@ -172,6 +172,7 @@ own setting, from the Gateway's table (`providers/ttsoptions` `Neutral`):
 | --- | --- | --- |
 | Cartesia | `speed`, 0.6 to 1.5, sonic-3 and newer | none |
 | ElevenLabs | `speed`, 0.7 to 1.2, not on eleven_v3 or eleven_v4 | none |
+| MiniMax | `speed`, 0.5 to 2 on T2A WebSocket models | none |
 | OpenAI | none | `instructions`, not on tts-1 or tts-1-hd |
 | Gemini | none | `instructions`: the 3.8 models take them as the speech style, the preview as a prefix |
 

@@ -27,6 +27,13 @@
       "key": "instructions"
     }
   },
+  "minimax": {
+    "speed": {
+      "key": "speed",
+      "min": 0.5,
+      "max": 2
+    }
+  },
   "openai": {
     "instructions": {
       "key": "instructions",

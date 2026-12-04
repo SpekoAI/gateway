@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -41,6 +42,14 @@ var (
 func TestAdapterHandshakeRequestShapeAndDecodedStreamingAudio(t *testing.T) {
 	t.Parallel()
 
+	t.Run("normal rate", func(t *testing.T) { testAdapterSpeech(t, nil, 1.0) })
+	t.Run("configured rate", func(t *testing.T) {
+		testAdapterSpeech(t, &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{"minimax": {"speed": 1.25}}}, 1.25)
+	})
+}
+
+func testAdapterSpeech(t *testing.T, options *protocol.TtsOptions, wantSpeed float64) {
+	t.Helper()
 	handshakes := make(chan *http.Request, 1)
 	starts := make(chan taskStart, 1)
 	continues := make(chan taskContinue, 1)
@@ -99,7 +108,9 @@ func TestAdapterHandshakeRequestShapeAndDecodedStreamingAudio(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new adapter: %v", err)
 	}
-	stream, err := adapter.Open(context.Background(), adapterRequest(server.URL))
+	request := adapterRequest(server.URL)
+	request.Options.TTS = options
+	stream, err := adapter.Open(context.Background(), request)
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
@@ -174,8 +185,8 @@ func TestAdapterHandshakeRequestShapeAndDecodedStreamingAudio(t *testing.T) {
 		if start.VoiceSetting.VoiceID != "English_Graceful_Lady" {
 			t.Fatalf("voice_id = %q", start.VoiceSetting.VoiceID)
 		}
-		if start.VoiceSetting.Speed != 1.0 || start.VoiceSetting.Vol != 1.0 || start.VoiceSetting.Pitch != 0 {
-			t.Fatalf("voice_setting defaults = %+v", start.VoiceSetting)
+		if start.VoiceSetting.Speed != wantSpeed || start.VoiceSetting.Vol != 1.0 || start.VoiceSetting.Pitch != 0 {
+			t.Fatalf("voice_setting = %+v, want speed %g", start.VoiceSetting, wantSpeed)
 		}
 		// format must be the documented "pcm" token and the rate must be echoed
 		// from the negotiated media, not a hardcoded default.
@@ -799,6 +810,27 @@ func TestAdapterRejectsUnusableRequests(t *testing.T) {
 			name:    "missing voice",
 			mutate:  func(r *runtimepkg.AdapterRequest) { r.Options.Voice = "" },
 			wantSub: "voice id",
+		},
+		{
+			name: "speed outside the documented range",
+			mutate: func(r *runtimepkg.AdapterRequest) {
+				r.Options.TTS = &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{"minimax": {"speed": 2.1}}}
+			},
+			wantSub: "provider_options.minimax.speed",
+		},
+		{
+			name: "nonfinite speed",
+			mutate: func(r *runtimepkg.AdapterRequest) {
+				r.Options.TTS = &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{"minimax": {"speed": math.NaN()}}}
+			},
+			wantSub: "provider_options.minimax.speed",
+		},
+		{
+			name: "unsupported synthesis setting",
+			mutate: func(r *runtimepkg.AdapterRequest) {
+				r.Options.TTS = &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{"minimax": {"pitch": 2}}}
+			},
+			wantSub: "provider_options.minimax.pitch",
 		},
 		{
 			name:    "missing credential",
