@@ -287,7 +287,12 @@ class LiveKitSTTStream:
     async def aclose(self) -> None:
         await self._session.aclose()
 
-    async def events(self) -> AsyncIterator[LiveKitSpeechEvent]:
+    async def events(
+        self, *, terminal: bool = False
+    ) -> AsyncIterator[LiveKitSpeechEvent]:
+        """With ``terminal``, the relay's terminal frame is a ``session.closed``
+        event: its usage has arrived and no transcript follows, only the
+        socket is left to close. A failed commit fails the stream instead."""
         failed_commit = False
         async for event in self._session.events():
             if event.type == "error":
@@ -318,6 +323,9 @@ class LiveKitSTTStream:
                 if event.data["commit_failed"] == "audio_fell_out_of_log":
                     raise _commit_failed()
                 failed_commit = True
+                continue
+            if terminal and event.type == "session.closed" and not failed_commit:
+                yield LiveKitSpeechEvent(type="session.closed")
                 continue
             for mapped in _speech_events(event, local_speakers=self._local_speakers):
                 yield self._scoped(mapped)

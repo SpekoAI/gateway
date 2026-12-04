@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -647,3 +648,47 @@ async def test_actual_pipecat_services_use_native_speech_admission_and_audio(kin
                 await service._finish_all(interrupted=True)
                 await client.aclose()
     assert controls[-1] == {"type": "session.close"}
+
+
+@pytest.mark.parametrize("commit_ids", [True, False])
+async def test_plain_stt_session_matches_a_commits_answer_by_the_id_it_sent(commit_ids, caplog):
+    caplog.set_level(logging.INFO, logger="speko_gateway.relay_speech")
+    controls = []
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json({
+            "type": "session.ready", "request_id": "request-fixture", "commit_ids": commit_ids,
+            "route": {"provider": "fixture", "model": "fixture-model", "region": "fixture-region"},
+        })
+        async for message in ws:
+            control = json.loads(message.data)
+            controls.append(control)
+            if control["type"] == "input.commit":
+                # A final the provider sent on its own, one with an id this session never sent, then the answer.
+                await ws.send_json({"type": "transcript.final", "text": "own"})
+                await ws.send_json({"type": "transcript.final", "text": "foreign", "commit_id": "other"})
+                answer = {"commit_id": control["commit_id"]} if "commit_id" in control else {}
+                await ws.send_json({"type": "transcript.final", "text": "answer", **answer})
+            elif control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        try:
+            session = await client.open(config(), auto_reconnect=False)
+            await session.commit_audio()
+            await session.finish()
+            finals = [event.data async for event in session.events() if event.type == "transcript.final"]
+        finally:
+            await client.aclose()
+    commit = {"type": "input.commit", "commit_id": "speko-c1"} if commit_ids else {"type": "input.commit"}
+    assert controls == [commit, {"type": "session.close"}]
+    answered = {"commit_id": "speko-c1"} if commit_ids else {}
+    assert finals == [{"text": "own"}, {"text": "foreign"}, {"text": "answer", **answered}]
+    logged = [record.getMessage().split(" ms")[0].rstrip("0123456789") for record in caplog.records]
+    assert logged == ["relay speech final ", "relay speech closed "][0 if commit_ids else 1 :]

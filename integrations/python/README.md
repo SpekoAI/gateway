@@ -476,6 +476,17 @@ What to supply:
   that reads the stream itself uses `stream(manual_turns=True)`.
   `recognize()` on a complete buffer needs no binding.
 
+Commit answers (STT):
+
+- When the relay's `session.ready` has `commit_ids: true`, each
+  `commit_audio()` sends `input.commit` with its own `commit_id`.
+- The `transcript.final` that answers a commit carries that id in
+  `event.data["commit_id"]`. A final the provider sent on its own carries
+  none, and an id the session did not send is removed.
+- A plain session logs `relay speech final N ms after commit` at the answer
+  and `relay speech closed N ms after commit` at the terminal frame. Neither
+  line contains transcript text.
+
 Stream continuation (STT):
 
 - `RelaySpeechClient.open`, the LiveKit `STT` and the Pipecat
@@ -529,8 +540,20 @@ How LiveKit STT behaves:
 
 - The LiveKit stream stays open across turns. Each VAD turn is its own
   Router request.
-- Final transcript segments and `END_OF_SPEECH` are emitted only after the
-  request's final usage arrives.
+- At the end of a VAD turn the stream sends `input.commit`, then
+  `session.close`.
+- Final transcript segments and `END_OF_SPEECH` are emitted when the
+  request's terminal frame (`session.closed` with its final usage) arrives.
+- The commit's answer does not end the turn. The Router lets any provider
+  final that is not interim answer a commit, and another final for the same
+  audio can follow it.
+- The request's connection then closes in the background. The next turn's
+  request opens only after that close. `START_OF_SPEECH` is emitted without
+  waiting.
+- A connection close that fails or times out after its turn was emitted is
+  logged and does not fail the stream.
+- Closing the stream while a request's connection is still closing drops
+  that connection.
 - `speaker_id` values are valid within one request only. The vendor's label
   is in `provider_speaker_id`. The same vendor label in a later request is
   not the same person.

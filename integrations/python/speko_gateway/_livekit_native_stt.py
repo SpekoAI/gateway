@@ -42,7 +42,9 @@ class NativeSpeechStream(stt.RecognizeStream):
     boundary events. The inference sample rate can differ from the input rate.
     A logical SDK turn may continue through several physical utterances.
     Every request must deliver terminal usage before its complete text can
-    participate in framework turn acceptance.
+    participate in framework turn acceptance. The relay's terminal frame is
+    that evidence: the turn is emitted there and the socket then closes in
+    the background. The next request opens only after that close.
     """
 
     def __init__(
@@ -91,6 +93,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._channels: int | None = None
         self._gateway_stream: LiveKitSTTStream | None = None
         self._receiver: asyncio.Task[None] | None = None
+        self._terminal: asyncio.Future[None] | None = None
+        self._closing: asyncio.Task[None] | None = None
         self._vad_stream: vad.VADStream | None = None
         self._vad_audio = VADAudio()
         self._probability_vad: ProbabilityVAD | None = None
@@ -251,6 +255,8 @@ class NativeSpeechStream(stt.RecognizeStream):
             if self._fatal in done:
                 self._fatal.result()
             await work
+            if self._closing is not None:
+                await self._closing
         except asyncio.CancelledError:
             if self._admission_started:
                 self._mark_failed()
@@ -269,6 +275,8 @@ class NativeSpeechStream(stt.RecognizeStream):
             await utils.aio.cancel_and_wait(*tasks)
             if work is not None:
                 await asyncio.gather(work, return_exceptions=True)
+            if self._closing is not None:
+                await utils.aio.cancel_and_wait(self._closing)
             if self._receiver is not None:
                 await utils.aio.cancel_and_wait(self._receiver)
             if self._gateway_stream is not None:
@@ -597,6 +605,10 @@ class NativeSpeechStream(stt.RecognizeStream):
 
     async def _open(self, raw: bytes) -> None:
         self._check_admission()
+        if self._closing is not None:
+            # One request at a time holds the session's STT slot: the
+            # previous stream closes before the next one opens.
+            await self._closing
         # Provider labels belong to this physical request. A provider request
         # ID may be reused; generate an independent full-width namespace.
         self._speaker_scope = uuid.uuid4().hex
@@ -609,6 +621,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._gateway_stream = await self._bridge.start(self._frame(raw))
         self._report_open(self._gateway_stream)
         self._request_id = self._gateway_stream.request_id or utils.shortuuid()
+        self._terminal = asyncio.get_running_loop().create_future()
         self._receiver = asyncio.create_task(
             self._receive(self._gateway_stream), name="speko.native.stt.events"
         )
@@ -616,7 +629,7 @@ class NativeSpeechStream(stt.RecognizeStream):
 
     async def _receive(self, stream: LiveKitSTTStream) -> None:
         try:
-            async for event in stream.events():
+            async for event in stream.events(terminal=True):
                 if event.type == "transcript.final":
                     self._final_chars += len(event.text)
                     if self._final_chars > 1 << 20:
@@ -625,6 +638,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                             retryable=False,
                         )
                     self._finals.append(event)
+                elif event.type == "session.closed":
+                    self._terminal.set_result(None)
                 elif event.type == "transcript.delta":
                     self._emit(event, stt.SpeechEventType.INTERIM_TRANSCRIPT)
                 elif event.type == "session.reconnecting":
@@ -637,7 +652,9 @@ class NativeSpeechStream(stt.RecognizeStream):
         except asyncio.CancelledError:
             raise
         except Exception:
-            if not self._fatal.done():
+            # After a finishing turn's terminal frame this is a failed socket
+            # close, which _close logs: the turn is complete.
+            if not (self._finishing and self._terminal.done()) and not self._fatal.done():
                 self._fatal.set_exception(
                     GatewayError("Native speech execution failed", retryable=False)
                 )
@@ -743,28 +760,38 @@ class NativeSpeechStream(stt.RecognizeStream):
         return permitted
 
     async def _wait_for_receiver(
-        self, stream: LiveKitSTTStream, receiver: asyncio.Task[None]
+        self,
+        stream: LiveKitSTTStream,
+        receiver: asyncio.Task[None],
+        terminal: asyncio.Future[None] | None = None,
     ) -> None:
         """Wait for the turn's finals within conn_options.timeout, renewed while
         a dropped stream is being continued and for one period after it caught
         up (its last finals still arrive then). Reaching a session is bounded
-        by the outage budget and catching up by the bounded backlog at 2x."""
+        by the outage budget and catching up by the bounded backlog at 2x.
+        With ``terminal``, the relay's terminal frame ends the wait and the
+        socket closes after it."""
         counts = getattr(stream, "continuation_counts", None)
         seen = counts["session.reconnecting"] if counts is not None else 0
         # A recovery already under way on entry earns its extra period too.
         was_recovering = getattr(stream, "recovering", False) is True
+        waited = {receiver} if terminal is None else {receiver, terminal}
         while True:
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(receiver), self._conn_options.timeout
-                )
+            done, _ = await asyncio.wait(
+                waited,
+                timeout=self._conn_options.timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if terminal is not None and terminal.done():
                 return
-            except (TimeoutError, asyncio.TimeoutError):
-                reconnects = counts["session.reconnecting"] if counts is not None else 0
-                recovering = getattr(stream, "recovering", False) is True
-                if not (recovering or was_recovering or reconnects != seen):
-                    raise
-                seen, was_recovering = reconnects, recovering
+            if receiver in done:
+                receiver.result()
+                return
+            reconnects = counts["session.reconnecting"] if counts is not None else 0
+            recovering = getattr(stream, "recovering", False) is True
+            if not (recovering or was_recovering or reconnects != seen):
+                raise asyncio.TimeoutError
+            seen, was_recovering = reconnects, recovering
 
     async def _finish_turn(self, speech_end: int | None = None) -> None:
         assert self._gateway_stream is not None and self._receiver is not None
@@ -772,7 +799,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._finishing = True
         await stream.flush()
         await stream.finish()
-        await self._wait_for_receiver(stream, receiver)
+        await self._wait_for_receiver(stream, receiver, self._terminal)
         if self._wait_for_turn_commit:
             # Some SDK versions retain this stream across Agent handoffs.
             # Bind the actual current activity again before publishing finals,
@@ -813,11 +840,34 @@ class NativeSpeechStream(stt.RecognizeStream):
         )
         self._gateway_stream = None
         self._receiver = None
+        # The request has ended at the relay: a cancel while its socket closes
+        # leaves nothing to fence.
+        self._admission_started = False
         keep = max(0, bisect_right(self._input_positions, Fraction(self._assigned_until, self._sample_rate)) - 1)
         if keep:
             del self._input_positions[:keep]
             del self._input_sources[:keep]
             del self._input_synthetic[:keep]
-        await stream.aclose()
-        self._admission_started = False
+        self._closing = asyncio.create_task(
+            self._close(stream, receiver), name="speko.native.stt.close_request"
+        )
         self._reconsider_turn()
+
+    async def _close(
+        self, stream: LiveKitSTTStream, receiver: asyncio.Task[None]
+    ) -> None:
+        """Close the socket of a request whose turn was emitted at the relay's
+        terminal frame. A failed close is logged, never raised."""
+        try:
+            try:
+                await asyncio.wait_for(receiver, self._conn_options.timeout)
+            finally:
+                await stream.aclose()
+        except asyncio.TimeoutError:
+            _log.warning(
+                "Speko Gateway STT stream %s did not close within %g s",
+                stream.request_id,
+                self._conn_options.timeout,
+            )
+        except Exception:  # noqa: BLE001 -- relay errors may contain content
+            _log.debug("Speko Gateway STT stream did not close cleanly")
