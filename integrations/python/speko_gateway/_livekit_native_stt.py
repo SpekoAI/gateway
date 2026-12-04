@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import uuid
@@ -22,6 +23,42 @@ from ._livekit_vad_audio import ProbabilityVAD, VADAudio
 from .client import GatewayError
 
 _log = logging.getLogger(__name__)
+
+# How long `drop_final` may take to answer; past it the final is kept.
+DROP_FINAL_TIMEOUT_S = 0.5
+
+
+async def kept_finals(
+    finals: list[LiveKitSpeechEvent],
+    drop_final: Callable[[str], bool | Awaitable[bool]],
+) -> list[LiveKitSpeechEvent]:
+    """The request's finals without those `drop_final` drops, a whole provider
+    final at a time: its attributed segments carry an empty `canonical_text`
+    and its last segment the whole text. A predicate that raises, stalls past
+    DROP_FINAL_TIMEOUT_S or answers anything but True keeps the final."""
+    kept: list[LiveKitSpeechEvent] = []
+    group: list[LiveKitSpeechEvent] = []
+    for index, event in enumerate(finals):
+        group.append(event)
+        if event.canonical_text == "" and index + 1 < len(finals):
+            continue
+        last = group[-1]
+        text = last.canonical_text or " ".join(part.text for part in group)
+        if not await _drops(drop_final, text):
+            kept.extend(group)
+        group = []
+    return kept
+
+
+async def _drops(drop_final: Callable[[str], bool | Awaitable[bool]], text: str) -> bool:
+    try:
+        verdict = drop_final(text)
+        if inspect.isawaitable(verdict):
+            verdict = await asyncio.wait_for(verdict, DROP_FINAL_TIMEOUT_S)
+    except Exception as error:  # noqa: BLE001 -- a failing guard keeps the final
+        _log.warning("native stt drop_final kept a final", extra={"error": type(error).__name__})
+        return False
+    return verdict is True
 
 
 class _InputChannel(utils.aio.Chan[Any]):
@@ -63,6 +100,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         input_timeline: NativeInputTimeline | None = None,
         continuation_delay: Callable[[str, float], Awaitable[float | None]] | None = None,
         reconsider_turn: Callable[[], None] = lambda: None,
+        drop_final: Callable[[str], bool | Awaitable[bool]] | None = None,
     ) -> None:
         super().__init__(
             stt=stt_instance, conn_options=conn_options, sample_rate=sample_rate
@@ -81,6 +119,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._mark_failed = mark_failed
         self._report_open = report_open
         self._check_admission = check_admission
+        self._drop_final = drop_final
         self._queued_samples = Fraction(0)
         self._available_samples = 0
         # The SDK resampler retains a filter tail across input pushes. Only
@@ -533,7 +572,10 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._classifying_boundary = True
             try:
                 delay = (
-                    await self._classify_continuation(gap)
+                    await asyncio.wait_for(
+                        self._continuation_delay(self._turn_text, gap),
+                        self._conn_options.timeout,
+                    )
                     if self._continuation_delay is not None
                     else None
                 )
@@ -560,28 +602,6 @@ class NativeSpeechStream(stt.RecognizeStream):
         )
         await self._send_audio(raw)
         self._assigned_until = self._processed_samples
-
-    async def _classify_continuation(self, gap: float) -> float | None:
-        """The continuation delay for the pending turn, within conn_options.timeout.
-        None when the turn settles meanwhile (committed, or its only text taken
-        out by `discard_native_final`): there is nothing left to continue."""
-        commit = self._turn_commit
-        assert commit is not None
-        classify = asyncio.ensure_future(self._continuation_delay(self._turn_text, gap))
-        try:
-            done, _ = await asyncio.wait(
-                {classify, commit},
-                timeout=self._conn_options.timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if classify in done:
-                return classify.result()
-            if commit.done():
-                return None
-            raise asyncio.TimeoutError
-        finally:
-            if not classify.done():
-                classify.cancel()
 
     async def _vad_end(self, event: vad.VADEvent) -> None:
         self._vad_speaking = False
@@ -819,6 +839,9 @@ class NativeSpeechStream(stt.RecognizeStream):
         await stream.flush()
         await stream.finish()
         await self._wait_for_receiver(stream, receiver, self._terminal)
+        if self._drop_final is not None and self._finals:
+            # Before the turn exists: a dropped final never enters it.
+            self._finals = await kept_finals(self._finals, self._drop_final)
         if self._wait_for_turn_commit:
             # Some SDK versions retain this stream across Agent handoffs.
             # Bind the actual current activity again before publishing finals,
@@ -835,7 +858,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         if self._wait_for_turn_commit and self._turn_text and (self._turn_commit is None or self._turn_commit.done()):
             self._turn_commit = asyncio.get_running_loop().create_future()
         self._pending_transcript = False
-        batch = NativeFinalBatch(self, self._canonical_turn, tuple(event.text for event in self._finals), tuple(canonical)) if self._wait_for_turn_commit and self._finals else None
+        batch = NativeFinalBatch(self, self._canonical_turn, tuple(event.text for event in self._finals)) if self._wait_for_turn_commit and self._finals else None
         for index, event in enumerate(self._finals):
             capture_end = (self._processed_samples if speech_end is None else speech_end) if len(self._finals) == 1 else None
             self._emit(event, stt.SpeechEventType.FINAL_TRANSCRIPT, batch, index, capture_end)

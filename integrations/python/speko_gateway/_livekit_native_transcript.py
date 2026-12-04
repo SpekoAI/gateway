@@ -41,17 +41,11 @@ class NativeTranscript:
 
 class NativeFinalBatch:
     def __init__(
-        self,
-        stream: Any,
-        transcript: NativeTranscript,
-        texts: tuple[str, ...],
-        canonical: tuple[str, ...],
+        self, stream: Any, transcript: NativeTranscript, texts: tuple[str, ...]
     ) -> None:
         self.stream = weakref.ref(stream)
         self.transcript = transcript
         self.texts = texts
-        # Each final's canonical text, as the turn joined it.
-        self.canonical = canonical
         self.next_index = 0
         self.token = uuid.uuid4().hex
         _batches[self.token] = self
@@ -110,74 +104,6 @@ class NativeFinalBatch:
         if stream is not None:
             stream._final_batches.pop(self.token, None)
         _batches.pop(self.token, None)
-
-
-def discard_native_final(event: Any) -> bool:
-    """Take a native final that an ``stt_node`` withholds out of its pending turn.
-
-    Only a request whose turn text is that one final can be taken out: the
-    turn then waits for the text before it, and a turn left empty settles so
-    the next one is not held. True means the node withholds the event. False
-    means nothing changed: the node yields the event unchanged and in order
-    (another final of the same request, a request with no text of its own, a
-    newer request or a committed turn).
-    """
-    if event.type is not stt.SpeechEventType.FINAL_TRANSCRIPT:
-        return False
-    witness = _final_witness(event)
-    if witness is None:
-        return False
-    batch, index = witness
-    stream = batch.stream()
-    commit = stream._turn_commit if stream is not None else None
-    if (
-        stream is None
-        or len(batch.texts) != 1
-        or index != 0
-        or batch.next_index != 0
-        or event.alternatives[0].text != batch.texts[0]
-        or not batch.canonical[0].strip()
-        or stream._canonical_turn is not batch.transcript
-        or commit is None
-        or commit.done()
-        or batch.commit is None
-        or batch.commit() is not commit
-    ):
-        return False
-    # The request's own text made its own node (`_finish_turn`), so its
-    # predecessor is exactly the turn's text before this request.
-    batch.next_index = 1
-    previous = batch.transcript.previous
-    stream._canonical_turn = previous
-    stream._turn_text = " ".join(previous.render().split()) if previous is not None else ""
-    if not stream._turn_text:
-        commit.set_result(None)
-        stream._commit_mark = None
-    # The SDK never saw this final, but it may have promoted the request's
-    # interim on a manual-commit timeout: its pending text is the turn's.
-    recognition = _owned_recognition(stream)
-    if recognition is not None:
-        recognition._audio_transcript = previous.render() if previous is not None else ""
-    batch.release()
-    stream._reconsider_turn()
-    return True
-
-
-def _owned_recognition(stream: Any) -> Any:
-    """The current activity's recognition when this stream's STT owns it, else None."""
-    owner = stream._stt
-    binding = getattr(owner, "_native_input_binding", None)
-    if binding is None or owner not in binding.owners:
-        return None
-    activity = getattr(getattr(binding, "_session", None), "_activity", None)
-    recognition = getattr(activity, "_audio_recognition", None)
-    if (
-        recognition is None
-        or recognition._closing.is_set()
-        or not owner._owns_native_recognition(activity.stt)
-    ):
-        return None
-    return recognition
 
 
 def validate_native_final(event: Any, binding: Any) -> None:

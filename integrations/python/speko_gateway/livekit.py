@@ -13,7 +13,7 @@ import inspect
 import logging
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 import aiohttp
@@ -59,7 +59,6 @@ from ._livekit_native_speaker import NativeSpeechData, bind_native_speaker_timin
 from ._livekit_native_stt import NativeSpeechStream
 from ._livekit_native_transcript import (
     bind_native_transcript,
-    discard_native_final,
     restore_native_transcript,
 )
 from ._livekit_native_tts import NativeTTS, NativeTTSReply
@@ -81,7 +80,7 @@ from .relay import (
 )
 from .relay_speech import RelaySpeechClient
 
-__all__ = ["LLM", "STT", "TTS", "DrainingVAD", "discard_native_final", "realtime_options"]
+__all__ = ["LLM", "STT", "TTS", "DrainingVAD", "realtime_options"]
 
 
 def realtime_options(client: RelaySpeechClient) -> dict[str, Any]:
@@ -228,7 +227,12 @@ class STT(stt.STT):
         auto_reconnect: bool | None = None,
         on_continuation: Callable[[CanonicalEvent], None] | None = None,
         agent_text: bool | None = None,
+        drop_final: Callable[[str], bool | Awaitable[bool]] | None = None,
     ) -> None:
+        # drop_final (native relay STT): called with each provider final's text
+        # when its request ends, before the turn is formed. True drops it: it
+        # never reaches the turn, the framework or its commit. Any other answer,
+        # an exception, or no answer within DROP_FINAL_TIMEOUT_S keeps it.
         # agent_text also sends the provider what the agent says, so it can
         # read the caller's reply in context (Soniox stt-rt-v6 on a direct
         # provider connection; the Gateway refuses other routes at create).
@@ -285,6 +289,7 @@ class STT(stt.STT):
         self._sample_rate = sample_rate
         self._auto_reconnect = auto_reconnect
         self._on_continuation = on_continuation
+        self._drop_final = drop_final
         self._streams: weakref.WeakSet[stt.RecognizeStream] = weakref.WeakSet()
         self._bound_agent: Agent | None = None
         self._bound_session: AgentSession | None = None
@@ -725,6 +730,7 @@ class STT(stt.STT):
                 wait_for_turn_commit=not recognize and not manual_turns,
                 continuation_delay=self._native_continuation_delay,
                 reconsider_turn=self._schedule_native_reconsider,
+                drop_final=self._drop_final,
                 input_timeline=native_input_timeline(self._native_input_binding) if not recognize and not manual_turns else None,
             )
         else:
