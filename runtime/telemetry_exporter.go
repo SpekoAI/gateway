@@ -145,14 +145,14 @@ func (e *TelemetryExporter) TryRecord(event TelemetryEvent) bool {
 		case "session.opened", "session.closed", "session.failed", "usage.observed", "usage.reported", "usage.finalized", "agent.event", "error":
 			event.SessionID = telemetryid.Anonymous("session", event.SessionID)
 			event.AttemptID = telemetryid.Anonymous("attempt", event.AttemptID)
-			event.EventID = newTelemetryEventID()
+			event.EventID = newTelemetryEventID(true)
 			if event.Name == string(protocol.EventUsageObserved) {
 				event.Data = anonymousObservation(event.Data)
 			}
 		}
 	}
 	if event.EventID == "" {
-		event.EventID = newTelemetryEventID()
+		event.EventID = newTelemetryEventID(event.Destination.Token == "")
 	}
 	select {
 	case e.queue <- event:

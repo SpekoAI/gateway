@@ -311,9 +311,10 @@ func TestAnonymousBYOKTelemetryUsesOpaqueIDsAndBoundedData(t *testing.T) {
 	}{{"default", false}, {"suppressed", true}} {
 		t.Run(mode.name, func(t *testing.T) {
 			capture := &telemetryCapture{}
-			server := httptest.NewServer(capture.handler(t))
+			server := httptest.NewTLSServer(capture.handler(t))
 			t.Cleanup(server.Close)
 			exporter, err := runtimepkg.NewTelemetryExporter(runtimepkg.TelemetryExporterConfig{
+				HTTPClient:        server.Client(),
 				AnonymousEndpoint: server.URL + "/v1/anonymous-runtime-events", DisableOptionalTelemetry: mode.disable,
 			})
 			if err != nil {
@@ -358,6 +359,23 @@ func TestAnonymousBYOKTelemetryUsesOpaqueIDsAndBoundedData(t *testing.T) {
 			if !slices.Equal(clientData, observations) {
 				t.Fatal("telemetry changed the usage payloads delivered to the BYOK caller")
 			}
+			if !mode.disable {
+				managed := validPlan(protocol.SessionKindSTT, adapter.ID(), 60)
+				managed.Execution.CredentialSource = protocol.CredentialsManaged
+				managed.Route.Credential = &protocol.DelegatedCredential{
+					Kind: protocol.CredentialBearer, Value: "managed-fixture", ExpiresAt: fixedNow.Add(time.Minute),
+				}
+				managed.Telemetry = protocol.Telemetry{Endpoint: server.URL + "/v1/runtime-events", Token: "plan-telemetry-token", FlushIntervalMS: 1000}
+				managedSession, err := engine.Open(ctx, runtimepkg.OpenRequest{Kind: protocol.SessionKindSTT, Plan: managed,
+					Media: &protocol.MediaFormat{Encoding: "pcm_s16le", SampleRateHz: 16000, Channels: 1}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				managedSession.Close()
+				if err := managedSession.Wait(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := exporter.Close(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -371,10 +389,20 @@ func TestAnonymousBYOKTelemetryUsesOpaqueIDsAndBoundedData(t *testing.T) {
 			var exported []string
 			var sessionID, attemptID string
 			seen := make(map[string]bool)
+			managedNonces, anonymousNonces := make(map[string]bool), make(map[string]bool)
 			sessionPattern := regexp.MustCompile(`^session_[0-9a-f]{32}$`)
 			attemptPattern := regexp.MustCompile(`^attempt_[0-9a-f]{32}$`)
 			eventPattern := regexp.MustCompile(`^tel_[A-Z2-7]{26}_[1-9][0-9]*$`)
 			for _, request := range requests {
+				if request.path == "/v1/runtime-events" && request.authorization == "Bearer plan-telemetry-token" {
+					for _, event := range request.events {
+						if !eventPattern.MatchString(event.EventID) {
+							t.Fatalf("invalid managed event ID %q", event.EventID)
+						}
+						managedNonces[strings.Split(event.EventID, "_")[1]] = true
+					}
+					continue
+				}
 				if request.authorization != "" || request.path != "/v1/anonymous-runtime-events" {
 					t.Fatalf("anonymous telemetry used the wrong destination or authorization: %q", request.path)
 				}
@@ -392,6 +420,7 @@ func TestAnonymousBYOKTelemetryUsesOpaqueIDsAndBoundedData(t *testing.T) {
 						t.Fatalf("invalid or repeated anonymous event ID %q", event.EventID)
 					}
 					seen[event.EventID] = true
+					anonymousNonces[strings.Split(event.EventID, "_")[1]] = true
 					if event.Type == protocol.EventUsageObserved {
 						exported = append(exported, string(event.Data))
 					}
@@ -399,6 +428,14 @@ func TestAnonymousBYOKTelemetryUsesOpaqueIDsAndBoundedData(t *testing.T) {
 			}
 			if want := []string{"", `{"audio_processed_ms":420}`, "", ""}; !slices.Equal(exported, want) {
 				t.Fatalf("anonymous usage payloads = %q, want %q", exported, want)
+			}
+			if len(managedNonces) != 1 || len(anonymousNonces) != 1 {
+				t.Fatalf("expected one nonce per telemetry stream, got %d and %d", len(managedNonces), len(anonymousNonces))
+			}
+			for nonce := range anonymousNonces {
+				if managedNonces[nonce] {
+					t.Fatal("anonymous and managed event IDs share a nonce")
+				}
 			}
 		})
 	}

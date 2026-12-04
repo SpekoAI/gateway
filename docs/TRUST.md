@@ -234,6 +234,8 @@ The exporter never sends:
 - Each event occurrence has its own ID, including repeated data-free
   provider observations. The ID and the whole body stay the same across
   delivery retries, so a receiver can tell new facts from duplicates.
+  Anonymous runtime event IDs use a separate nonce and counter from
+  authenticated runtime events.
 - Events can be dropped under pressure or after bounded retries. Counters
   expose that without recording customer content.
 
