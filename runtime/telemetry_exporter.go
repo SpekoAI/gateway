@@ -298,36 +298,45 @@ func (e *TelemetryExporter) dispatch(batch telemetryBatch) {
 }
 
 func (e *TelemetryExporter) send(batch telemetryBatch) {
-	body, err := json.Marshal(map[string]any{"events": wireTelemetryEvents(batch.events)})
-	if err != nil {
-		e.dropped.Add(uint64(len(batch.events)))
-		e.failedBatches.Add(1)
-		return
-	}
-	for attempt := 1; ; attempt++ {
-		if e.postBatch(batch.endpoint, batch.token, body) == nil {
-			e.exported.Add(uint64(len(batch.events)))
-			return
-		}
-		if attempt >= e.config.MaxAttempts {
-			e.dropped.Add(uint64(len(batch.events)))
-			e.failedBatches.Add(1)
-			return
-		}
-		e.retried.Add(1)
-		select {
-		case <-time.After(e.config.RetryBackoff * time.Duration(attempt)):
-		case <-e.stop:
-			// One immediate final attempt during shutdown instead of backoff.
-			if e.postBatch(batch.endpoint, batch.token, body) == nil {
-				e.exported.Add(uint64(len(batch.events)))
+	events := wireTelemetryEvents(batch.events)
+	body, err := json.Marshal(map[string]any{"events": events})
+	deliverable := len(events)
+	if err == nil {
+		for attempt := 1; attempt <= e.config.MaxAttempts; attempt++ {
+			rejection := e.postBatch(batch.endpoint, batch.token, body)
+			if rejection == nil {
+				e.exported.Add(uint64(deliverable))
+				e.dropped.Add(uint64(len(events) - deliverable))
 				return
 			}
-			e.dropped.Add(uint64(len(batch.events)))
-			e.failedBatches.Add(1)
-			return
+			if attempt == e.config.MaxAttempts {
+				break
+			}
+			if attempt == 1 {
+				if legacy := legacyAnonymousEvents(rejection, events); legacy != nil {
+					if len(legacy) == 0 {
+						break
+					}
+					body, err = json.Marshal(map[string]any{"events": legacy})
+					if err != nil {
+						break
+					}
+					deliverable = len(legacy)
+					e.retried.Add(1)
+					continue
+				}
+			}
+			e.retried.Add(1)
+			select {
+			case <-time.After(e.config.RetryBackoff * time.Duration(attempt)):
+			case <-e.stop:
+				// One immediate final attempt during shutdown instead of backoff.
+				attempt = e.config.MaxAttempts - 1
+			}
 		}
 	}
+	e.dropped.Add(uint64(len(events)))
+	e.failedBatches.Add(1)
 }
 
 func (e *TelemetryExporter) postBatch(endpoint, token string, body []byte) error {
@@ -352,6 +361,11 @@ func (e *TelemetryExporter) postBatch(endpoint, token string, body []byte) error
 		return errors.New("runtime: telemetry request failed")
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusBadRequest && token == "" {
+		if rejection := anonymousFormatRejection(request.URL.Path, response.Body); rejection != nil {
+			return rejection
+		}
+	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("runtime: telemetry request rejected with HTTP %d", response.StatusCode)
 	}

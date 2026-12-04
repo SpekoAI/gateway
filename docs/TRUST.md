@@ -232,10 +232,14 @@ The exporter never sends:
   plan.
 - Delivery is asynchronous and bounded. It never blocks audio or text.
 - Each event occurrence has its own ID, including repeated data-free
-  provider observations. The ID and the whole body stay the same across
-  delivery retries, so a receiver can tell new facts from duplicates.
+  provider observations. Delivery retries keep the selected body and IDs.
   Anonymous runtime event IDs use a separate nonce and counter from
   authenticated runtime events.
+- When the first attempt gets an explicit schema rejection from an
+  anonymous endpoint, the Gateway can retry with the earlier closed
+  format. The older runtime format uses IDs derived from anonymous event
+  occurrences and a fixed redaction value for the provider request field.
+  Processed-audio duration is available in the current format.
 - Events can be dropped under pressure or after bounded retries. Counters
   expose that without recording customer content.
 
@@ -297,7 +301,9 @@ Turn markers are always optional telemetry:
   `https://gateway.speko.dev/v1/anonymous-turn-events` with no authorization
   header. The Gateway replaces the conversation ID with an opaque value
   and drops integration, workload, instance and leg identifiers. An
-  anonymous leg marker carries only its kind and timing.
+  anonymous leg marker carries its kind and timing. A retry in the older
+  format fills required integration and leg fields with fixed redaction
+  values. Evaluation leg markers require the current format.
 - `SPEKO_TELEMETRY_DISABLED=true` suppresses them entirely. No turn marker is
   ever required for billing.
 
