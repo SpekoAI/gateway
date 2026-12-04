@@ -224,8 +224,9 @@ The exporter never sends:
 ### Destinations and delivery
 
 - Anonymous BYOK events are sent without an authorization header to
-  `https://gateway.speko.dev/v1/anonymous-runtime-events`. The receiver
-  rejects unknown event fields and stores these events with no organization,
+  `https://gateway.speko.dev/v1/anonymous-runtime-events`. The Gateway
+  replaces session and attempt IDs with opaque values local to its process.
+  The receiver rejects unknown event fields and keeps no organization,
   API key, plan, reservation or billing association.
 - Managed plan telemetry is sent to the authenticated endpoint in the signed
   plan.
@@ -292,7 +293,9 @@ Turn markers are always optional telemetry:
   origin and only there.
 - With BYOK they go to
   `https://gateway.speko.dev/v1/anonymous-turn-events` with no authorization
-  header and no account linkage.
+  header. The Gateway replaces the conversation ID with an opaque value
+  and drops integration, workload, instance and leg identifiers. An
+  anonymous leg marker carries only its kind and timing.
 - `SPEKO_TELEMETRY_DISABLED=true` suppresses them entirely. No turn marker is
   ever required for billing.
 

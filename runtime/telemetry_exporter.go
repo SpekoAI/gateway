@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SpekoAI/gateway/internal/telemetryid"
 	"github.com/SpekoAI/gateway/protocol"
 )
 
@@ -139,8 +140,16 @@ func (e *TelemetryExporter) TryRecord(event TelemetryEvent) bool {
 	if e.closed.Load() {
 		return false
 	}
-	if event.Destination.Token == "" && event.Name == string(protocol.EventUsageObserved) {
-		event.Data = anonymousObservation(event.Data)
+	if event.Destination.Token == "" {
+		switch event.Name {
+		case "session.opened", "session.closed", "session.failed", "usage.observed", "usage.reported", "usage.finalized", "agent.event", "error":
+			event.SessionID = telemetryid.Anonymous("session", event.SessionID)
+			event.AttemptID = telemetryid.Anonymous("attempt", event.AttemptID)
+			event.EventID = newTelemetryEventID()
+			if event.Name == string(protocol.EventUsageObserved) {
+				event.Data = anonymousObservation(event.Data)
+			}
+		}
 	}
 	if event.EventID == "" {
 		event.EventID = newTelemetryEventID()

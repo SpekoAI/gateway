@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -296,7 +297,7 @@ func TestTelemetryExporterUsesAnonymousDefaultDestination(t *testing.T) {
 	}
 }
 
-func TestAnonymousBYOKTelemetryKeepsOnlyBoundedDuration(t *testing.T) {
+func TestAnonymousBYOKTelemetryUsesOpaqueIDsAndBoundedData(t *testing.T) {
 	t.Parallel()
 	observations := []string{
 		`{"provider_request_id":"owned-xai-request","audio_duration_ms":420,"provider_state":"final"}`,
@@ -337,6 +338,8 @@ func TestAnonymousBYOKTelemetryKeepsOnlyBoundedDuration(t *testing.T) {
 			engine := newEngine(t, adapter, runtimepkg.DefaultLimits(), exporter)
 			plan := validPlan(protocol.SessionKindSTT, adapter.ID(), 60)
 			plan.Telemetry = protocol.Telemetry{}
+			plan.SessionID = "my-caller-session"
+			plan.AttemptID = "attempt_00000000000000000000000000000000"
 			session, err := engine.Open(ctx, runtimepkg.OpenRequest{Kind: protocol.SessionKindSTT, Plan: plan,
 				Media: &protocol.MediaFormat{Encoding: "pcm_s16le", SampleRateHz: 16000, Channels: 1}})
 			if err != nil {
@@ -366,11 +369,29 @@ func TestAnonymousBYOKTelemetryKeepsOnlyBoundedDuration(t *testing.T) {
 				return
 			}
 			var exported []string
+			var sessionID, attemptID string
+			seen := make(map[string]bool)
+			sessionPattern := regexp.MustCompile(`^session_[0-9a-f]{32}$`)
+			attemptPattern := regexp.MustCompile(`^attempt_[0-9a-f]{32}$`)
+			eventPattern := regexp.MustCompile(`^tel_[A-Z2-7]{26}_[1-9][0-9]*$`)
 			for _, request := range requests {
 				if request.authorization != "" || request.path != "/v1/anonymous-runtime-events" {
 					t.Fatalf("anonymous telemetry used the wrong destination or authorization: %q", request.path)
 				}
 				for _, event := range request.events {
+					if sessionID == "" {
+						sessionID, attemptID = event.SessionID, event.AttemptID
+					}
+					if !sessionPattern.MatchString(event.SessionID) || event.SessionID == plan.SessionID || event.SessionID != sessionID {
+						t.Fatalf("unexpected anonymous session ID %q", event.SessionID)
+					}
+					if !attemptPattern.MatchString(event.AttemptID) || event.AttemptID == plan.AttemptID || event.AttemptID != attemptID {
+						t.Fatalf("unexpected anonymous attempt ID %q", event.AttemptID)
+					}
+					if !eventPattern.MatchString(event.EventID) || seen[event.EventID] {
+						t.Fatalf("invalid or repeated anonymous event ID %q", event.EventID)
+					}
+					seen[event.EventID] = true
 					if event.Type == protocol.EventUsageObserved {
 						exported = append(exported, string(event.Data))
 					}
