@@ -1175,7 +1175,7 @@ func (s *Session) record(name string, data json.RawMessage) {
 		SessionID:   s.plan.SessionID,
 		AttemptID:   s.plan.AttemptID,
 		At:          s.now(),
-		EventID:     newTelemetryEventID(),
+		EventID:     newTelemetryEventID(s.plan.Telemetry.Token == ""),
 		Destination: s.plan.Telemetry,
 		Data:        data,
 		Required:    s.plan.Execution.CredentialSource == protocol.CredentialsManaged && requiredMeteringEvent(name),
@@ -1230,7 +1230,7 @@ func (e *Engine) recordOpenFailure(request OpenRequest, openErr error, at time.T
 	for _, event := range []TelemetryEvent{
 		{
 			Name: "session.failed", SessionID: request.Plan.SessionID, AttemptID: request.Plan.AttemptID,
-			At: at, EventID: newTelemetryEventID(),
+			At: at, EventID: newTelemetryEventID(request.Plan.Telemetry.Token == ""),
 			Destination: request.Plan.Telemetry, Data: telemetryErrorData(openErr),
 			Required: request.Plan.Execution.CredentialSource == protocol.CredentialsManaged,
 		},
@@ -1273,8 +1273,13 @@ func usageReportedData(kind protocol.SessionKind, media protocol.MediaFormat, us
 // are allocated at creation and retained by the exporter across delivery retries.
 var telemetryProcessID = rand.Text()
 var telemetryEventSequence atomic.Uint64
+var anonymousTelemetryProcessID = rand.Text()
+var anonymousTelemetryEventSequence atomic.Uint64
 
-func newTelemetryEventID() string {
+func newTelemetryEventID(anonymous bool) string {
+	if anonymous {
+		return "tel_" + anonymousTelemetryProcessID + "_" + strconv.FormatUint(anonymousTelemetryEventSequence.Add(1), 10)
+	}
 	return "tel_" + telemetryProcessID + "_" + strconv.FormatUint(telemetryEventSequence.Add(1), 10)
 }
 

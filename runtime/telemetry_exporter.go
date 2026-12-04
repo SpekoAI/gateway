@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SpekoAI/gateway/internal/telemetryid"
 	"github.com/SpekoAI/gateway/protocol"
 )
 
@@ -23,6 +24,7 @@ const (
 	defaultTelemetryFlushInterval  = 5 * time.Second
 	telemetryFlushQueueSize        = 8
 	telemetryTickInterval          = 250 * time.Millisecond
+	anonymousObservationMaxBytes   = 4 * 1024
 )
 
 // TelemetryExporterConfig bounds every exporter resource explicitly. All
@@ -138,8 +140,19 @@ func (e *TelemetryExporter) TryRecord(event TelemetryEvent) bool {
 	if e.closed.Load() {
 		return false
 	}
+	if event.Destination.Token == "" {
+		switch event.Name {
+		case "session.opened", "session.closed", "session.failed", "usage.observed", "usage.reported", "usage.finalized", "agent.event", "error":
+			event.SessionID = telemetryid.Anonymous("session", event.SessionID)
+			event.AttemptID = telemetryid.Anonymous("attempt", event.AttemptID)
+			event.EventID = newTelemetryEventID(true)
+			if event.Name == string(protocol.EventUsageObserved) {
+				event.Data = anonymousObservation(event.Data)
+			}
+		}
+	}
 	if event.EventID == "" {
-		event.EventID = newTelemetryEventID()
+		event.EventID = newTelemetryEventID(event.Destination.Token == "")
 	}
 	select {
 	case e.queue <- event:
@@ -149,6 +162,23 @@ func (e *TelemetryExporter) TryRecord(event TelemetryEvent) bool {
 		e.dropped.Add(1)
 		return false
 	}
+}
+
+// Anonymous observations carry the provider-neutral duration when it is
+// available. Keep provider correlation and adapter-specific fields out of
+// public telemetry, including when a BYOK adapter adds more data later.
+func anonymousObservation(data json.RawMessage) json.RawMessage {
+	if len(data) == 0 || len(data) > anonymousObservationMaxBytes {
+		return nil
+	}
+	var observation struct {
+		AudioProcessedMS *int64 `json:"audio_processed_ms"`
+	}
+	if err := json.Unmarshal(data, &observation); err != nil || observation.AudioProcessedMS == nil || *observation.AudioProcessedMS < 0 {
+		return nil
+	}
+	encoded, _ := json.Marshal(observation)
+	return encoded
 }
 
 // Close stops intake, flushes buffered events, and waits for delivery to
@@ -268,36 +298,45 @@ func (e *TelemetryExporter) dispatch(batch telemetryBatch) {
 }
 
 func (e *TelemetryExporter) send(batch telemetryBatch) {
-	body, err := json.Marshal(map[string]any{"events": wireTelemetryEvents(batch.events)})
-	if err != nil {
-		e.dropped.Add(uint64(len(batch.events)))
-		e.failedBatches.Add(1)
-		return
-	}
-	for attempt := 1; ; attempt++ {
-		if e.postBatch(batch.endpoint, batch.token, body) == nil {
-			e.exported.Add(uint64(len(batch.events)))
-			return
-		}
-		if attempt >= e.config.MaxAttempts {
-			e.dropped.Add(uint64(len(batch.events)))
-			e.failedBatches.Add(1)
-			return
-		}
-		e.retried.Add(1)
-		select {
-		case <-time.After(e.config.RetryBackoff * time.Duration(attempt)):
-		case <-e.stop:
-			// One immediate final attempt during shutdown instead of backoff.
-			if e.postBatch(batch.endpoint, batch.token, body) == nil {
-				e.exported.Add(uint64(len(batch.events)))
+	events := wireTelemetryEvents(batch.events)
+	body, err := json.Marshal(map[string]any{"events": events})
+	deliverable := len(events)
+	if err == nil {
+		for attempt := 1; attempt <= e.config.MaxAttempts; attempt++ {
+			rejection := e.postBatch(batch.endpoint, batch.token, body)
+			if rejection == nil {
+				e.exported.Add(uint64(deliverable))
+				e.dropped.Add(uint64(len(events) - deliverable))
 				return
 			}
-			e.dropped.Add(uint64(len(batch.events)))
-			e.failedBatches.Add(1)
-			return
+			if attempt == e.config.MaxAttempts {
+				break
+			}
+			if attempt == 1 {
+				if legacy := legacyAnonymousEvents(rejection, events); legacy != nil {
+					if len(legacy) == 0 {
+						break
+					}
+					body, err = json.Marshal(map[string]any{"events": legacy})
+					if err != nil {
+						break
+					}
+					deliverable = len(legacy)
+					e.retried.Add(1)
+					continue
+				}
+			}
+			e.retried.Add(1)
+			select {
+			case <-time.After(e.config.RetryBackoff * time.Duration(attempt)):
+			case <-e.stop:
+				// One immediate final attempt during shutdown instead of backoff.
+				attempt = e.config.MaxAttempts - 1
+			}
 		}
 	}
+	e.dropped.Add(uint64(len(events)))
+	e.failedBatches.Add(1)
 }
 
 func (e *TelemetryExporter) postBatch(endpoint, token string, body []byte) error {
@@ -322,6 +361,11 @@ func (e *TelemetryExporter) postBatch(endpoint, token string, body []byte) error
 		return errors.New("runtime: telemetry request failed")
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusBadRequest && token == "" {
+		if rejection := anonymousFormatRejection(request.URL.Path, response.Body); rejection != nil {
+			return rejection
+		}
+	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("runtime: telemetry request rejected with HTTP %d", response.StatusCode)
 	}

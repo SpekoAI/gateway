@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -217,7 +219,10 @@ func TestTurnEventsLegIdentityNamespaces(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sink := &fakeTelemetrySink{}
-			server := newTurnEventServer(t, sink, gateway.TurnEventDestinations{AnonymousEndpoint: "https://telemetry.speko.test/v1/anonymous-turn-events"}, nil)
+			server := newTurnEventServer(t, sink, gateway.TurnEventDestinations{
+				AuthenticatedEndpoint: "https://telemetry.speko.test/v1/turn-events",
+				AuthenticatedToken:    "test-key",
+			}, nil)
 			fields := map[string]any{"mono_ms": 1, "kind": tc.kind}
 			for key, value := range tc.identity {
 				fields[key] = value
@@ -342,32 +347,37 @@ func TestTurnEventsWithoutAPIKeyUseAnonymousDestination(t *testing.T) {
 	t.Parallel()
 	sink := &fakeTelemetrySink{}
 	destinations := gateway.TurnEventDestinations{AnonymousEndpoint: "https://telemetry.speko.test/v1/anonymous-turn-events"}
-	httpServer := newTurnEventServer(t, sink, destinations, nil)
+	httpServer := newTurnEventServer(t, sink, destinations, &protocol.Workload{Type: "custom", ID: "private-workload"})
 
 	response := postTurnEvents(t, httpServer.URL, "local-token", []map[string]any{
 		turnEventPayload("conversation.started", "", 1, map[string]any{"mono_ms": 0, "integration": "livekit-python", "integration_version": "0.1.0"}),
+		turnEventPayload("leg.attached", "turn_000001", 2, map[string]any{
+			"mono_ms": 10, "kind": "stt", "session_id": "private-session", "attempt_id": "private-attempt", "provider": "mock",
+		}),
 	})
 	accepted, dropped := decodeTurnEventResponse(t, response)
-	if accepted != 1 || dropped != 0 {
+	if accepted != 2 || dropped != 0 {
 		t.Fatalf("accepted=%d dropped=%d", accepted, dropped)
 	}
 	recorded := sink.recorded()
-	if len(recorded) != 1 {
+	if len(recorded) != 2 {
 		t.Fatalf("sink recorded %d events", len(recorded))
 	}
-	if recorded[0].Destination.Endpoint != destinations.AnonymousEndpoint || recorded[0].Destination.Token != "" {
-		t.Fatalf("anonymous destination = %+v", recorded[0].Destination)
+	conversation := recorded[0].SessionID
+	if conversation == testConversationID || !regexp.MustCompile(`^conv_[0-9a-f]{32}$`).MatchString(conversation) {
+		t.Fatalf("unexpected anonymous conversation ID %q", conversation)
 	}
-	// Without a configured workload only the instance identity is enriched.
-	var data map[string]any
-	if err := json.Unmarshal(recorded[0].Data, &data); err != nil {
-		t.Fatalf("decode data: %v", err)
+	for i, event := range recorded {
+		if event.Destination.Endpoint != destinations.AnonymousEndpoint || event.Destination.Token != "" {
+			t.Fatalf("anonymous destination = %+v", event.Destination)
+		}
+		if want := "tev_" + conversation + "_" + strconv.Itoa(i+1); event.SessionID != conversation || event.EventID != want {
+			t.Fatalf("marker %d has unexpected session/event IDs %q, %q", i, event.SessionID, event.EventID)
+		}
 	}
-	if _, present := data["workload_id"]; present {
-		t.Fatalf("workload enrichment without workload config: %v", data)
-	}
-	if data["instance_id"] != "gateway-test" || data["gateway_version"] != "test" {
-		t.Fatalf("instance enrichment = %v", data)
+	if string(recorded[0].Data) != `{"mono_ms":0,"seq":1}` ||
+		string(recorded[1].Data) != `{"kind":"stt","mono_ms":10,"seq":2}` {
+		t.Fatalf("unexpected anonymous marker data %s, %s", recorded[0].Data, recorded[1].Data)
 	}
 }
 
