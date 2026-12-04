@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -232,6 +233,61 @@ func TestRealtimeTranscriptionChargesARepeatedItemOnce(t *testing.T) {
 	}
 	if charges != 1 {
 		t.Fatalf("one item charged %d times", charges)
+	}
+}
+
+// TestRealtimeTranscriptionRepeatCompletesAnIncompleteItem: an item whose
+// first delivery had no usable usage is not recorded as charged, so a repeat
+// that brings the usage completes the same operation.
+func TestRealtimeTranscriptionRepeatCompletesAnIncompleteItem(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.model = "gpt-transcribe"
+	stream.sessionID = "sess_a"
+	for _, usage := range []string{"", `,"usage":{"type":"duration","seconds":1}`, `,"usage":{"type":"duration","seconds":1}`} {
+		if err := stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"x"` + usage + `}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, second, third := (<-stream.events).Billing, (<-stream.events).Billing, (<-stream.events).Billing
+	if first == nil || first.Complete || second == nil || !second.Complete || second.OperationID != first.OperationID || third != nil {
+		t.Fatalf("billing %+v, %+v, %+v", first, second, third)
+	}
+}
+
+// TestRealtimeTranscriptionChargedIDsStayBounded: a long session remembers at
+// most sttBilledWindow charged items, the most recent ones.
+func TestRealtimeTranscriptionChargedIDsStayBounded(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.model = "gpt-live-transcribe"
+	stream.sessionID = "sess_a"
+	const turns = 1_000
+	for turn := range turns {
+		item := fmt.Sprintf("item_%d", turn)
+		if err := stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"` + item + `","transcript":"x","usage":{"type":"duration","seconds":1}}`)); err != nil {
+			t.Fatal(err)
+		}
+		if billing := (<-stream.events).Billing; billing == nil || !billing.Complete {
+			t.Fatalf("turn %d: billing %+v", turn, billing)
+		}
+		if len(stream.billed) > sttBilledWindow {
+			t.Fatalf("turn %d: %d ids remembered", turn, len(stream.billed))
+		}
+	}
+	if len(stream.billed) != sttBilledWindow || stream.billed[0] != fmt.Sprintf("item_%d", turns-sttBilledWindow) || stream.billed[sttBilledWindow-1] != fmt.Sprintf("item_%d", turns-1) {
+		t.Fatalf("remembered %d ids, %q to %q", len(stream.billed), stream.billed[0], stream.billed[len(stream.billed)-1])
+	}
+	// The most recent item delivered again is still one charge.
+	if err := stream.handleMessage([]byte(fmt.Sprintf(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_%d","transcript":"x","usage":{"type":"duration","seconds":1}}`, turns-1))); err != nil {
+		t.Fatal(err)
+	}
+	if billing := (<-stream.events).Billing; billing != nil {
+		t.Fatalf("a repeat was charged again: %+v", billing)
 	}
 }
 

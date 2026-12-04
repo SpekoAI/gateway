@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -412,10 +413,33 @@ type sttStream struct {
 	// billedItems counts completed transcription items, so an item that
 	// arrives without an id still gets a distinct billing OperationID.
 	billedItems int64
-	// billedIDs holds the item ids already charged on this socket. Nothing
-	// downstream de-duplicates on the per-turn response id, so a completed
-	// item delivered twice must not become a second charge here.
-	billedIDs map[string]struct{}
+	// billed holds the ids of the most recently charged items, oldest first,
+	// at most sttBilledWindow of them. Nothing downstream de-duplicates on
+	// the per-turn response id, so a completed item delivered twice must not
+	// become a second charge here (see sttBilledWindow).
+	billed []string
+}
+
+// sttBilledWindow bounds the item ids a socket remembers as charged. A
+// completed item answers one commit; a repeat of it is a redelivery of that
+// same event, which arrives next to the original, not after dozens of later
+// turns have completed (with turn detection off, turns complete one commit at
+// a time). 64 recent ids cover that with a wide margin and keep a long session's
+// memory constant: an item repeated after 64 later items would be charged
+// again, which this window accepts.
+const sttBilledWindow = 64
+
+func (s *sttStream) wasBilled(id string) bool {
+	return slices.Contains(s.billed, id)
+}
+
+// markBilled records id as charged, dropping the oldest id past the window.
+func (s *sttStream) markBilled(id string) {
+	if len(s.billed) == sttBilledWindow {
+		copy(s.billed, s.billed[1:])
+		s.billed = s.billed[:sttBilledWindow-1]
+	}
+	s.billed = append(s.billed, id)
 }
 
 func (s *sttStream) Events() <-chan runtimepkg.ProviderEvent { return s.events }
@@ -703,18 +727,15 @@ func (s *sttStream) handleMessage(payload []byte) error {
 // session, so it cannot repeat one. Without an item id (or a session id) the
 // response id stays empty rather than being made up from a counter.
 //
-// A completed item whose id was already charged returns nil: the same item
-// delivered twice is one charge.
+// A completed item whose id was already charged with usable usage returns
+// nil: the same item delivered twice is one charge. An item is recorded only
+// once its observation is complete, so a repeat that brings the usage the
+// first delivery lacked still completes the same operation (the collector
+// merges an incomplete observation into a complete one for one operation id).
 func (s *sttStream) itemBilling(message sttInboundMessage) *protocol.BillingObservation {
 	id := message.ItemID
-	if id != "" {
-		if _, seen := s.billedIDs[id]; seen {
-			return nil
-		}
-		if s.billedIDs == nil {
-			s.billedIDs = map[string]struct{}{}
-		}
-		s.billedIDs[id] = struct{}{}
+	if id != "" && s.wasBilled(id) {
+		return nil
 	}
 	s.billedItems++
 	operationID := "item/" + id
@@ -724,6 +745,9 @@ func (s *sttStream) itemBilling(message sttInboundMessage) *protocol.BillingObse
 	observation := transcriptionBilling(operationID, s.model, "streaming", message.Usage)
 	if id != "" && s.sessionID != "" {
 		observation.ProviderResponseID = s.sessionID + "/" + id
+	}
+	if id != "" && observation.Complete {
+		s.markBilled(id)
 	}
 	return observation
 }

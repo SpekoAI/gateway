@@ -449,6 +449,20 @@ provider operation.
   or transcription ID, the model, the mode and the audio duration. They hold
   no audio, transcript, keywords or speaker labels.
 
+### OpenAI realtime transcription billing
+
+- The Realtime transcription socket is one provider request. Its OpenAI
+  session ID is sent once, on `usage.observed` as `provider_request_id`, and
+  is the stream's request attribution.
+- Each completed item (turn) is one billing observation: an opaque operation
+  ID, the model, the mode and the usage OpenAI states for the item (audio
+  seconds or input and output tokens). It carries no request ID. Its response
+  ID is `<session ID>/<item ID>`, both as OpenAI sent them, or empty when the
+  item has no ID. It holds no audio, transcript, prompt or keywords.
+- An item that OpenAI delivers twice is charged once. The adapter remembers
+  the last 64 items charged with usable usage; an item whose first delivery
+  lacked usage can still be completed by a repeat.
+
 ### Soniox usage attribution
 
 - Realtime STT and TTS requests on relay or managed plans include
