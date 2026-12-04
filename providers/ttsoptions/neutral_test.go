@@ -35,6 +35,7 @@ func TestTheNeutralTableAgreesWithEachValidator(t *testing.T) {
 		"cartesia":   {"sonic-3.6", ""},
 		"elevenlabs": {"eleven_flash_v2_5", "eleven_v3"},
 		"gemini":     {"gemini-3.8-flash-tts", ""},
+		"minimax":    {"speech-2.8-hd", ""},
 		"openai":     {"gpt-4o-mini-tts", "tts-1-hd"},
 	}
 	for provider, neutral := range Neutral() {

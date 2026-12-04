@@ -171,6 +171,10 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 	if err := validateGenerationOptions(request.Plan.Route.Model, request.Options.Voice, *request.Media); err != nil {
 		return nil, err
 	}
+	speed, err := ttsSpeed(request.Options.TTS.Provider("minimax"))
+	if err != nil {
+		return nil, err
+	}
 	credential := request.Plan.Route.Credential
 	if credential == nil || !acceptableCredentialKind(request.Plan.Execution.ProviderRoute, credential.Kind) || strings.TrimSpace(credential.Value) == "" {
 		return nil, errors.New("minimax requires a bearer credential")
@@ -226,6 +230,7 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		events:  make(chan runtimepkg.ProviderEvent, a.eventBuffer),
 		model:   strings.TrimSpace(request.Plan.Route.Model),
 		voice:   strings.TrimSpace(request.Options.Voice),
+		speed:   speed,
 		media:   *request.Media,
 		taskAck: make(chan struct{}),
 	}
@@ -328,6 +333,7 @@ type stream struct {
 
 	model string
 	voice string
+	speed float64
 	media protocol.MediaFormat
 
 	writeMu      sync.Mutex
@@ -626,7 +632,7 @@ func (s *stream) taskStart() taskStart {
 		Model: s.model,
 		VoiceSetting: voiceSetting{
 			VoiceID: s.voice,
-			Speed:   1.0,
+			Speed:   s.speed,
 			Vol:     1.0,
 			Pitch:   0,
 		},

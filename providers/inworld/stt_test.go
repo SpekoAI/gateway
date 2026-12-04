@@ -45,7 +45,7 @@ func TestSTTOpenSendsDocumentedConfigAndStreamsPartials(t *testing.T) {
 		sttSend(t, ctx, conn, `{"result":{"transcription":{"transcript":"open the","isFinal":false,"silenceDurationMs":0}}}`)
 	})
 
-	adapter, err := NewSTT(sttTestSTTConfig(harness.server.URL))
+	adapter, err := NewSTT(sttTestSTTConfig(harness.server))
 	if err != nil {
 		t.Fatalf("new STT adapter: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestSTTCredentialSourceSelectsAuthChannel(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			harness := newSTTHarness(t, nil)
-			adapter, err := NewSTT(sttTestSTTConfig(harness.server.URL))
+			adapter, err := NewSTT(sttTestSTTConfig(harness.server))
 			if err != nil {
 				t.Fatalf("new STT adapter: %v", err)
 			}
@@ -803,7 +803,7 @@ func TestSTTHandshakeFailuresMapToDistinctCodes(t *testing.T) {
 				w.WriteHeader(status)
 			}))
 			defer server.Close()
-			adapter, err := NewSTT(sttTestSTTConfig(server.URL))
+			adapter, err := NewSTT(sttTestSTTConfig(server))
 			if err != nil {
 				t.Fatalf("new STT adapter: %v", err)
 			}
@@ -825,7 +825,7 @@ func TestSTTHandshakeFailuresMapToDistinctCodes(t *testing.T) {
 func TestSTTOpenRejectsUnusableRequests(t *testing.T) {
 	t.Parallel()
 	harness := newSTTHarness(t, nil)
-	adapter, err := NewSTT(sttTestSTTConfig(harness.server.URL))
+	adapter, err := NewSTT(sttTestSTTConfig(harness.server))
 	if err != nil {
 		t.Fatalf("new STT adapter: %v", err)
 	}
@@ -1272,7 +1272,7 @@ func sttSend(t *testing.T, ctx context.Context, conn *websocket.Conn, frame stri
 
 func sttOpenStream(t *testing.T, harness *sttHarness, source protocol.CredentialSource, mutate func(*runtimepkg.AdapterRequest)) runtimepkg.ProviderStream {
 	t.Helper()
-	adapter, err := NewSTT(sttTestSTTConfig(harness.server.URL))
+	adapter, err := NewSTT(sttTestSTTConfig(harness.server))
 	if err != nil {
 		t.Fatalf("new STT adapter: %v", err)
 	}
@@ -1292,9 +1292,10 @@ func sttOpenStream(t *testing.T, harness *sttHarness, source protocol.Credential
 	return stream
 }
 
-func sttTestSTTConfig(serverURL string) STTConfig {
-	endpoint, _ := url.Parse(serverURL)
-	return STTConfig{AllowedEndpointHosts: []string{endpoint.Hostname()}, AllowInsecureEndpoint: true}
+func sttTestSTTConfig(server *httptest.Server) STTConfig {
+	endpoint, _ := url.Parse(server.URL)
+	// Each parallel fixture owns its connection pool.
+	return STTConfig{HTTPClient: server.Client(), AllowedEndpointHosts: []string{endpoint.Hostname()}, AllowInsecureEndpoint: true}
 }
 
 func sttAdapterRequest(serverURL string, source protocol.CredentialSource) runtimepkg.AdapterRequest {

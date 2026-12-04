@@ -217,6 +217,7 @@ tts = SpekoTTSService(
 | Cartesia | `max_buffer_delay_ms` | `sonic-3`, `sonic-3.5`, `sonic-3.6`. 0 to 5000, streaming only |
 | Cartesia | `speed` | `sonic-3`, `sonic-3.5`, `sonic-3.6`. 0.6 to 1.5 |
 | ElevenLabs | `stability`, `similarity_boost`, `style`, `speed`, `use_speaker_boost` | |
+| MiniMax | `speed` | T2A WebSocket. 0.5 to 2 |
 
 Options fail closed: a provider that cannot honor one refuses the session.
 Pin both `provider` and `model` when an option is a requirement. With
