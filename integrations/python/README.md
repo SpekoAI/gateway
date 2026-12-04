@@ -578,7 +578,13 @@ How LiveKit STT behaves:
   known dropped, an interim still showing its words is cleared too, and if
   every final of a request is dropped after the framework promoted one of
   its interims, the framework's transcript is set back to the turn's text.
-  The 0.5 seconds count the predicate's synchronous part as well. It runs
+  The 0.5 seconds count the predicate's synchronous part as well.
+  Limit: a request whose finals are all dropped still ends its speech for
+  the framework (LiveKit's STT end of speech carries no time of its own).
+  When a caller turn is still waiting to end, LiveKit measures that turn's
+  end from the dropped speech instead: the agent answers the caller later,
+  by about the dropped speech's length plus the time it took to end, and a
+  caller who starts a new turn meanwhile waits for that one first. It runs
   on the event loop. A guard that reads its state at once and then waits
   (an echo guard's VAD grace, say) is a plain function that takes its
   snapshot and returns an awaitable for finals only: an `async def` starts
