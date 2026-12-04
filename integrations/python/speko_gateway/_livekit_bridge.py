@@ -44,9 +44,6 @@ class LiveKitSpeechEvent:
     # Empty strings mark earlier parts; None preserves standalone event fakes.
     canonical_text: str | None = None
     speaker_segments: tuple[LiveKitSpeechEvent, ...] = ()
-    # On the last part of the final that answers an input.commit by its id:
-    # the audio up to that commit has no more text to come.
-    answers_commit: bool = False
 
 
 @dataclass(frozen=True)
@@ -290,7 +287,12 @@ class LiveKitSTTStream:
     async def aclose(self) -> None:
         await self._session.aclose()
 
-    async def events(self) -> AsyncIterator[LiveKitSpeechEvent]:
+    async def events(
+        self, *, terminal: bool = False
+    ) -> AsyncIterator[LiveKitSpeechEvent]:
+        """With ``terminal``, the relay's terminal frame is a ``session.closed``
+        event: its usage has arrived and no transcript follows, only the
+        socket is left to close. A failed commit fails the stream instead."""
         failed_commit = False
         async for event in self._session.events():
             if event.type == "error":
@@ -322,12 +324,10 @@ class LiveKitSTTStream:
                     raise _commit_failed()
                 failed_commit = True
                 continue
-            parts = _speech_events(event, local_speakers=self._local_speakers)
-            if event.type == "transcript.final" and isinstance(
-                event.data.get("commit_id"), str
-            ):
-                parts = (*parts[:-1], replace(parts[-1], answers_commit=True))
-            for mapped in parts:
+            if terminal and event.type == "session.closed" and not failed_commit:
+                yield LiveKitSpeechEvent(type="session.closed")
+                continue
+            for mapped in _speech_events(event, local_speakers=self._local_speakers):
                 yield self._scoped(mapped)
         if failed_commit:
             raise _commit_failed()
