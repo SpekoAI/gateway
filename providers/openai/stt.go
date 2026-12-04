@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -398,9 +399,16 @@ type sttStream struct {
 	// after the runtime already committed the batch turn. OpenAI rejects an
 	// empty second commit, and—more importantly—never closes a transcription
 	// socket on its own after a completed item.
-	commitSent    atomic.Bool
-	commitPending atomic.Bool
-	finalSeen     atomic.Bool
+	commitSent atomic.Bool
+	// beforeCloseCommit, nil outside tests, runs at the start of Close, before
+	// the closing commit is counted: a test delivers an earlier turn's final
+	// there.
+	beforeCloseCommit func()
+	// pendingCommits counts commits sent and not yet answered (by a completed
+	// item or an empty-buffer rejection). Close waits until it is zero, so the
+	// final that answers the last commit lands before the read stops; a final
+	// from an earlier turn does not end the wait.
+	pendingCommits atomic.Int64
 
 	// partial is the running text of the CURRENT turn, owned solely by readLoop.
 	partial   string
@@ -412,6 +420,43 @@ type sttStream struct {
 	// billedItems counts completed transcription items, so an item that
 	// arrives without an id still gets a distinct billing OperationID.
 	billedItems int64
+	// billed holds the ids of the most recently charged items, oldest first,
+	// at most sttBilledWindow of them. Nothing downstream de-duplicates on
+	// the per-turn response id, so a completed item delivered twice must not
+	// become a second charge here (see sttBilledWindow).
+	billed []string
+	// committed holds the ids OpenAI announced on input_audio_buffer.committed
+	// whose completion has not yet been charged, at most sttBilledWindow of
+	// them: the turns this socket still owes.
+	committed []string
+	// unanswered holds the ids announced on input_audio_buffer.committed whose
+	// final has not arrived yet, at most sttBilledWindow of them: the commits
+	// Close still waits for (see answersOwedCommit). It is apart from
+	// committed, which keeps an item until it is charged with usable usage.
+	unanswered []string
+}
+
+// sttBilledWindow bounds the item ids a socket remembers as charged, and as
+// owed (committed, not yet charged). A
+// completed item answers one commit; a repeat of it is a redelivery of that
+// same event, which arrives next to the original, not after dozens of later
+// turns have completed (with turn detection off, turns complete one commit at
+// a time). 64 recent ids cover that with a wide margin and keep a long session's
+// memory constant: an item repeated after 64 later items would be charged
+// again, which this window accepts.
+const sttBilledWindow = 64
+
+func (s *sttStream) wasBilled(id string) bool {
+	return slices.Contains(s.billed, id)
+}
+
+// boundedAppend appends id, dropping the oldest past sttBilledWindow.
+func boundedAppend(ids []string, id string) []string {
+	if len(ids) == sttBilledWindow {
+		copy(ids, ids[1:])
+		ids = ids[:sttBilledWindow-1]
+	}
+	return append(ids, id)
 }
 
 func (s *sttStream) Events() <-chan runtimepkg.ProviderEvent { return s.events }
@@ -444,9 +489,15 @@ func (s *sttStream) WriteAudio(ctx context.Context, audio []byte) error {
 // ONLY thing that makes the model emit an utterance final, so the runtime's
 // end-of-speech signal has to reach the provider through this method.
 func (s *sttStream) CommitAudio(ctx context.Context) error {
-	s.commitPending.Store(true)
+	s.pendingCommits.Add(1)
+	return s.sendCommit(ctx)
+}
+
+// sendCommit writes a commit already counted in pendingCommits, and uncounts
+// it if the write fails.
+func (s *sttStream) sendCommit(ctx context.Context) error {
 	if err := s.writeJSON(ctx, sttControlEvent{Type: "input_audio_buffer.commit"}); err != nil {
-		s.commitPending.Store(false)
+		s.answerCommit()
 		return err
 	}
 	s.commitSent.Store(true)
@@ -479,17 +530,29 @@ func (s *sttStream) Abort(context.Context) error { return s.abort() }
 // socket stays open so that final can land; the runtime aborts afterwards.
 func (s *sttStream) Close(ctx context.Context) error {
 	s.gracefulOnce.Do(func() {
+		if s.beforeCloseCommit != nil {
+			s.beforeCloseCommit()
+		}
+		// The closing commit is counted before closing is set: a final for an
+		// earlier turn arriving in between then finds this commit still
+		// open, and cannot end the read before the last turn's final.
+		commit := !s.commitSent.Load()
+		if commit {
+			s.pendingCommits.Add(1)
+		}
 		s.closing.Store(true)
-		if !s.commitSent.Load() {
-			if err := s.CommitAudio(ctx); err != nil && !errors.Is(err, runtimepkg.ErrSessionClosed) {
+		if commit {
+			if err := s.sendCommit(ctx); err != nil && !errors.Is(err, runtimepkg.ErrSessionClosed) {
 				s.closeErr = err
 			}
 		}
 		s.closed.Store(true)
-		// A very fast completion may land between CommitAudio and Close. In that
-		// case there is no future provider frame to wake the read loop, so cancel
-		// it here after the already-emitted final has been preserved.
-		if s.finalSeen.Load() {
+		// Every commit may already be answered (a fast completion between the
+		// commit and here, or no commit outstanding at all). Then no future
+		// provider frame wakes the read loop, so cancel it here; the finals
+		// already emitted are preserved. The count is read only now that
+		// closing is on, so a final answered before then is seen here.
+		if s.pendingCommits.Load() == 0 {
 			s.cancel()
 		}
 		if s.closeErr != nil {
@@ -497,6 +560,42 @@ func (s *sttStream) Close(ctx context.Context) error {
 		}
 	})
 	return s.closeErr
+}
+
+// answersOwedCommit reports whether a final for id answers an outstanding
+// commit: id is in the unanswered list right now (announced on
+// input_audio_buffer.committed, no final yet), and it leaves that list in the
+// same step. A final whose id is not there (already answered, pushed out of
+// the full list, or never announced) answers nothing, so a repeat can never
+// end Close's wait before the last commit's own final. A final without an
+// item id cannot be correlated and counts, as before. A turn pushed out of a
+// full list (more than 64 outstanding commits) no longer counts: Close then
+// waits for the runtime's teardown instead of ending early.
+func (s *sttStream) answersOwedCommit(id string) bool {
+	if id == "" {
+		return true
+	}
+	index := slices.Index(s.unanswered, id)
+	if index < 0 {
+		return false
+	}
+	s.unanswered = slices.Delete(s.unanswered, index, index+1)
+	return true
+}
+
+// answerCommit records that one outstanding commit was answered and returns
+// how many remain. It never goes below zero: OpenAI can answer a commit the
+// adapter did not send (a completion with no commit, a repeat).
+func (s *sttStream) answerCommit() int64 {
+	for {
+		pending := s.pendingCommits.Load()
+		if pending <= 0 {
+			return 0
+		}
+		if s.pendingCommits.CompareAndSwap(pending, pending-1) {
+			return pending - 1
+		}
+	}
 }
 
 func (s *sttStream) abort() error {
@@ -626,8 +725,7 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		// An empty transcript is still a completed turn. Silence legitimately
 		// produces one, and suppressing it leaves batch callers waiting forever
 		// for the final event that closes their response.
-		s.commitPending.Store(false)
-		s.finalSeen.Store(true)
+		answers := s.answersOwedCommit(message.ItemID)
 		err := s.emit(runtimepkg.ProviderEvent{
 			Type:       protocol.EventTranscriptFinal,
 			Data:       sttTranscriptData(text, true, message),
@@ -636,9 +734,15 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		})
 		// Realtime transcription has no end-session control and does not close
 		// after a committed item. Once Close has been requested, the completed
-		// item is the graceful terminal acknowledgement; canceling the read
-		// context closes Events so batch callers can return.
-		if err == nil && s.closing.Load() {
+		// item answering the last outstanding commit is the graceful terminal
+		// acknowledgement; canceling the read context closes Events so batch
+		// callers can return. The count is lowered only after the final (and
+		// its charge) is delivered, so Close can never see zero and cancel
+		// while that final is still on its way out.
+		if err == nil && answers {
+			s.answerCommit()
+		}
+		if err == nil && s.closing.Load() && s.pendingCommits.Load() == 0 {
 			s.cancel()
 		}
 		return err
@@ -658,19 +762,37 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		// already closing is released exactly as a completed final would
 		// release it — no final will ever arrive for a rejected commit.
 		if sttIsEmptyBufferError(message.Error) {
-			s.commitPending.Store(false)
 			err := s.emit(runtimepkg.ProviderEvent{
 				Type:       protocol.EventWarning,
 				Data:       marshalData(map[string]any{"message": "OpenAI rejected a commit with no buffered audio; turn skipped"}),
 				Extensions: sttExtension(raw),
 			})
-			if err == nil && s.closing.Load() {
+			if err == nil && s.answerCommit() == 0 && s.closing.Load() {
 				s.cancel()
 			}
 			return err
 		}
 		return sttEventError(message.Error, raw)
-	case "input_audio_buffer.committed", "input_audio_buffer.cleared",
+	case "input_audio_buffer.committed":
+		// The acknowledgement names the item a commit created: that item's
+		// completion is a turn this socket still owes (see itemBilling).
+		if message.ItemID == "" {
+			return nil
+		}
+		if len(s.committed) == sttBilledWindow {
+			// The owed list is full: its oldest turn leaves it now, recorded
+			// as an incomplete charge, so the report stays incomplete rather
+			// than complete without that turn. A later final with usage for
+			// it still completes the same operation.
+			evicted := s.committed[0]
+			s.committed = boundedAppend(s.committed, message.ItemID)
+			s.unanswered = boundedAppend(s.unanswered, message.ItemID)
+			return s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Billing: s.owedBilling(evicted)})
+		}
+		s.committed = boundedAppend(s.committed, message.ItemID)
+		s.unanswered = boundedAppend(s.unanswered, message.ItemID)
+		return nil
+	case "input_audio_buffer.cleared",
 		"conversation.item.created", "conversation.item.added", "conversation.item.done":
 		// Documented acknowledgements with no canonical counterpart. They are
 		// listed explicitly so they do not produce a warning per turn.
@@ -690,14 +812,58 @@ func (s *sttStream) handleMessage(payload []byte) error {
 // an item whose frame carries no usage — or usage in the other arm of the
 // vendor's union — stays incomplete, which withholds the charge instead of
 // inventing a quantity. Called only from readLoop, which owns this state.
+//
+// The socket is one provider request: the session id is the stream's request
+// id (usage.observed), and the router and the cell both require every
+// operation's request id to be that one id. An item is a turn, not a request,
+// so its operation carries no request id. Its own id, "<session>/<item>" as
+// OpenAI reports both, goes in ProviderResponseID; a reconnect opens a new
+// session, so it cannot repeat one. Without an item id (or a session id) the
+// response id stays empty rather than being made up from a counter.
+//
+// A completed item whose id was already charged with usable usage returns
+// nil: the same item delivered twice is one charge. An item is recorded only
+// once its observation is complete, so a repeat that brings the usage the
+// first delivery lacked still completes the same operation (the collector
+// merges an incomplete observation into a complete one for one operation id).
+//
+// A delivery without usable usage is charged as incomplete only for an item
+// the socket still owes (announced committed, not yet charged). Any other
+// such delivery returns nil: it can be a late repeat of an item charged and
+// since evicted from the window, and an incomplete observation for an
+// operation already complete would make the collector discard the whole
+// report, the turns already charged included. A late repeat WITH usage is the
+// same snapshot again, which the collector merges into the one operation.
 func (s *sttStream) itemBilling(message sttInboundMessage) *protocol.BillingObservation {
-	s.billedItems++
 	id := message.ItemID
-	if id == "" {
-		id = fmt.Sprintf("item-%d", s.billedItems)
+	if id != "" && s.wasBilled(id) {
+		return nil
 	}
-	observation := transcriptionBilling("item/"+id, s.model, "streaming", message.Usage)
-	observation.ProviderRequestID = s.sessionID
+	s.billedItems++
+	operationID := "item/" + id
+	if id == "" {
+		operationID = fmt.Sprintf("item/item-%d", s.billedItems)
+	}
+	observation := transcriptionBilling(operationID, s.model, "streaming", message.Usage)
+	if id != "" && s.sessionID != "" {
+		observation.ProviderResponseID = s.sessionID + "/" + id
+	}
+	if id != "" && observation.Complete {
+		s.billed = boundedAppend(s.billed, id)
+		s.committed = slices.DeleteFunc(s.committed, func(owed string) bool { return owed == id })
+	} else if id != "" && !slices.Contains(s.committed, id) {
+		return nil
+	}
+	return observation
+}
+
+// owedBilling is the incomplete charge of an owed turn whose final has not
+// arrived: the item's operation with no quantities.
+func (s *sttStream) owedBilling(id string) *protocol.BillingObservation {
+	observation := transcriptionBilling("item/"+id, s.model, "streaming", nil)
+	if s.sessionID != "" {
+		observation.ProviderResponseID = s.sessionID + "/" + id
+	}
 	return observation
 }
 
