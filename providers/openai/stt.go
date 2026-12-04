@@ -425,6 +425,9 @@ type sttStream struct {
 	// whose completion has not yet been charged, at most sttBilledWindow of
 	// them: the turns this socket still owes.
 	committed []string
+	// answered holds the owed items whose first final has already answered a
+	// commit, at most sttBilledWindow of them (see answersOwedCommit).
+	answered []string
 }
 
 // sttBilledWindow bounds the item ids a socket remembers as charged, and as
@@ -534,6 +537,25 @@ func (s *sttStream) Close(ctx context.Context) error {
 		}
 	})
 	return s.closeErr
+}
+
+// answersOwedCommit reports whether a final for id answers an outstanding
+// commit: the first final for an item OpenAI announced on
+// input_audio_buffer.committed and still owes. A repeat of a final (charged
+// or not, recent or long evicted) answers nothing, so it cannot end Close's
+// wait before the last commit's own final. A final without an item id cannot
+// be correlated and counts, as before. A turn evicted from a full owed list
+// (more than 64 outstanding commits) no longer counts: Close then waits for
+// the runtime's teardown instead of ending early.
+func (s *sttStream) answersOwedCommit(id string) bool {
+	if id == "" {
+		return true
+	}
+	if !slices.Contains(s.committed, id) || slices.Contains(s.answered, id) {
+		return false
+	}
+	s.answered = boundedAppend(s.answered, id)
+	return true
 }
 
 // answerCommit records that one outstanding commit was answered and returns
@@ -678,7 +700,7 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		// An empty transcript is still a completed turn. Silence legitimately
 		// produces one, and suppressing it leaves batch callers waiting forever
 		// for the final event that closes their response.
-		pending := s.answerCommit()
+		answers := s.answersOwedCommit(message.ItemID)
 		err := s.emit(runtimepkg.ProviderEvent{
 			Type:       protocol.EventTranscriptFinal,
 			Data:       sttTranscriptData(text, true, message),
@@ -689,8 +711,13 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		// after a committed item. Once Close has been requested, the completed
 		// item answering the last outstanding commit is the graceful terminal
 		// acknowledgement; canceling the read context closes Events so batch
-		// callers can return.
-		if err == nil && s.closing.Load() && pending == 0 {
+		// callers can return. The count is lowered only after the final (and
+		// its charge) is delivered, so Close can never see zero and cancel
+		// while that final is still on its way out.
+		if err == nil && answers {
+			s.answerCommit()
+		}
+		if err == nil && s.closing.Load() && s.pendingCommits.Load() == 0 {
 			s.cancel()
 		}
 		return err
@@ -710,13 +737,12 @@ func (s *sttStream) handleMessage(payload []byte) error {
 		// already closing is released exactly as a completed final would
 		// release it — no final will ever arrive for a rejected commit.
 		if sttIsEmptyBufferError(message.Error) {
-			pending := s.answerCommit()
 			err := s.emit(runtimepkg.ProviderEvent{
 				Type:       protocol.EventWarning,
 				Data:       marshalData(map[string]any{"message": "OpenAI rejected a commit with no buffered audio; turn skipped"}),
 				Extensions: sttExtension(raw),
 			})
-			if err == nil && s.closing.Load() && pending == 0 {
+			if err == nil && s.answerCommit() == 0 && s.closing.Load() {
 				s.cancel()
 			}
 			return err

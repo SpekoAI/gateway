@@ -672,6 +672,85 @@ func TestSTTCloseWaitsForTheLastCommitsFinal(t *testing.T) {
 	}
 }
 
+// TestSTTCloseCountsAFinalOnlyOnceDelivered: the outstanding commit is
+// counted answered only after its final (with the charge) is delivered, so a
+// Close racing it cannot cancel the read with that final still on its way.
+func TestSTTCloseCountsAFinalOnlyOnceDelivered(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.events = make(chan runtimepkg.ProviderEvent) // unbuffered: emit waits for the reader
+	stream.model = "gpt-transcribe"
+	stream.sessionID = "sess_a"
+	stream.committed = []string{"item_1"}
+	stream.pendingCommits.Store(1)
+	stream.closing.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		done <- stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"x","usage":{"type":"duration","seconds":1}}`))
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if stream.pendingCommits.Load() != 1 || stream.ctx.Err() != nil {
+		t.Fatal("the commit was counted answered before its final was delivered")
+	}
+	if event := <-stream.events; event.Billing == nil || !event.Billing.Complete {
+		t.Fatalf("final %+v", event)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if stream.pendingCommits.Load() != 0 || stream.ctx.Err() == nil {
+		t.Fatal("the delivered final did not release the closing stream")
+	}
+}
+
+// TestSTTRepeatedFinalDoesNotEndClosesWait: with Close's commit outstanding,
+// a repeat of the earlier turn's final answers nothing; the read continues
+// until the last commit's own final, which is delivered and charged.
+func TestSTTRepeatedFinalDoesNotEndClosesWait(t *testing.T) {
+	t.Parallel()
+
+	stream, cancel := newHandlerOnlySTTStream()
+	defer cancel()
+	stream.model = "gpt-transcribe"
+	stream.sessionID = "sess_a"
+	final := func(item string) runtimepkg.ProviderEvent {
+		t.Helper()
+		if err := stream.handleMessage([]byte(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"` + item + `","transcript":"x","usage":{"type":"duration","seconds":1}}`)); err != nil {
+			t.Fatal(err)
+		}
+		return <-stream.events
+	}
+	ack := func(item string) {
+		t.Helper()
+		if err := stream.handleMessage([]byte(`{"type":"input_audio_buffer.committed","item_id":"` + item + `"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stream.pendingCommits.Store(1)
+	ack("item_1")
+	if event := final("item_1"); event.Billing == nil || !event.Billing.Complete {
+		t.Fatalf("turn 1 %+v", event)
+	}
+	// Close's commit for the trailing turn.
+	stream.pendingCommits.Store(1)
+	stream.closing.Store(true)
+	ack("item_2")
+	if event := final("item_1"); event.Billing != nil {
+		t.Fatalf("the repeat was charged: %+v", event.Billing)
+	}
+	if stream.pendingCommits.Load() != 1 || stream.ctx.Err() != nil {
+		t.Fatal("a repeated final ended Close's wait")
+	}
+	if event := final("item_2"); event.Billing == nil || !event.Billing.Complete || event.Billing.OperationID != "item/item_2" {
+		t.Fatalf("trailing turn %+v", event)
+	}
+	if stream.ctx.Err() == nil {
+		t.Fatal("the trailing turn's final did not release the closing stream")
+	}
+}
+
 // TestSTTRejectsMismatchedPlans covers every way a plan can be wrong for this
 // adapter. Each rejection exists so a misrouted session fails at Open, where the
 // runtime can fail over, rather than as an upstream error mid-call.

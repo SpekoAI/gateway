@@ -330,7 +330,7 @@ authentication is in the adapter source and tests under `providers/`.
   across every application component.
 - Process memory is not a hardware security boundary. Run the image with
   least privilege, a read-only filesystem and a dedicated workload identity.
-- OpenAI realtime transcription: when the caller leaves, the adapter commits the buffered audio and waits for that turn's final. If OpenAI never answers that last commit before teardown, the turn has no charge and the report settles one turn short. This can only under-charge.
+- OpenAI realtime transcription: when the caller leaves, the adapter commits the buffered audio and waits for that turn's final. If OpenAI never answers that last commit before teardown, that turn has no charge. When the earlier turns were all charged with usable usage, the report settles one turn short, an under-charge only. When there was no earlier charged turn, the report has no operations and the stream stays pending audit.
 - OpenAI realtime transcription remembers at most 64 owed turns. If 65 or more commits are acknowledged before a final and an evicted turn's final then has no usage, the whole stream's report stays pending for audit: the turns that were measured are not settled automatically, and the report is never silently short.
 
 ## Provider notes
