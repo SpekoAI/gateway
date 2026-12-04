@@ -583,6 +583,11 @@ How LiveKit STT behaves:
   words reach the turn even if their final is then dropped (after a caller
   turn still waiting to commit, they join that turn). Whether a reply
   follows is LiveKit's usual rule (none with `skip_reply=True`).
+  Limit: after such an explicit commit adds an interim to a caller turn
+  still waiting to commit, and that interim's request then has all its
+  finals dropped, the turn can be accepted while LiveKit still holds the
+  final of a request that continued it. That final then reaches the next
+  turn instead.
   Limit: a request whose finals are all dropped still ends its speech for
   the framework (LiveKit's STT end of speech carries no time of its own).
   When a caller turn is still waiting to end, LiveKit measures that turn's
