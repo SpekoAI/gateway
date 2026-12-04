@@ -18,11 +18,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
 	"time"
 
+	"github.com/SpekoAI/gateway/internal/telemetryid"
 	"github.com/SpekoAI/gateway/protocol"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 )
@@ -118,8 +120,8 @@ type turnEventSchema struct {
 
 func nonNegativeIntegerField(required bool) turnEventField {
 	return turnEventField{required: required, validate: func(raw json.RawMessage) error {
-		var value int64
-		if err := json.Unmarshal(raw, &value); err != nil || value < 0 {
+		var value *int64
+		if err := json.Unmarshal(raw, &value); err != nil || value == nil || *value < 0 {
 			return errors.New("must be a non-negative integer")
 		}
 		return nil
@@ -138,8 +140,8 @@ func positiveIntegerField() turnEventField {
 
 func booleanField(required bool) turnEventField {
 	return turnEventField{required: required, validate: func(raw json.RawMessage) error {
-		var value bool
-		if err := json.Unmarshal(raw, &value); err != nil {
+		var value *bool
+		if err := json.Unmarshal(raw, &value); err != nil || value == nil {
 			return errors.New("must be a boolean")
 		}
 		return nil
@@ -286,14 +288,14 @@ func validateTurnEvent(event turnEvent) (map[string]json.RawMessage, error) {
 		return nil, errors.New("conversation_id must match conv_<32 lowercase hex>")
 	}
 	if schema.turnScoped {
-		if !turnIDPattern.MatchString(event.TurnID) {
+		if !turnIDPattern.MatchString(event.TurnID) || event.TurnID == "turn_000000" {
 			return nil, errors.New("turn_id must match turn_<6 digits>")
 		}
 	} else if event.TurnID != "" {
 		return nil, errors.New("turn_id must be empty for conversation-scoped events")
 	}
-	if event.Seq < 1 {
-		return nil, errors.New("seq must be positive")
+	if event.Seq < 1 || event.Seq > math.MaxInt64 {
+		return nil, errors.New("seq must be a positive signed 64-bit integer")
 	}
 	if event.CreatedAtMS < 1 {
 		return nil, errors.New("created_at_ms must be positive")
@@ -393,6 +395,19 @@ func telemetryTurnEvent(event turnEvent, fields map[string]json.RawMessage, dest
 	}, nil
 }
 
+func anonymousTurnEvent(event *turnEvent, fields map[string]json.RawMessage) {
+	event.ConversationID = telemetryid.Anonymous("conv", event.ConversationID)
+	switch event.Type {
+	case turnEventConversationStarted:
+		delete(fields, "integration")
+		delete(fields, "integration_version")
+	case "leg.attached":
+		for _, name := range []string{"session_id", "attempt_id", "request_id", "provider", "model"} {
+			delete(fields, name)
+		}
+	}
+}
+
 // recordTurnEvents serves POST /v1/turn-events. Any invalid event rejects the
 // whole batch — the same abort semantics the control plane applies — so a
 // probe bug cannot half-ingest a conversation. The 202 response reports how
@@ -426,7 +441,9 @@ func (s *Server) recordTurnEvents(writer http.ResponseWriter, request *http.Requ
 			writeError(writer, http.StatusBadRequest, "invalid_turn_event", fmt.Sprintf("event %d: %v", index, err))
 			return
 		}
-		if event.Type == turnEventConversationStarted {
+		if destination.Token == "" {
+			anonymousTurnEvent(&event, fields)
+		} else if event.Type == turnEventConversationStarted {
 			s.enrichConversationStarted(fields)
 		}
 		telemetryEvent, err := telemetryTurnEvent(event, fields, destination)
