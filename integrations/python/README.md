@@ -537,6 +537,25 @@ Stream continuation (STT):
   the old one. The LiveKit and Pipecat classes pass no key, so they send the
   continuation ask and continue exact streams by default.
 
+How a relay speech stream closes:
+
+- `aclose()` ends a relay STT or TTS stream cleanly. Unless `finish()`
+  already sent `session.close`, it sends it, keeps reading (and drops) what
+  still arrives (a trailing final, `speech.ended`), and closes the socket
+  once the relay's `session.closed`, error frame or own close arrives. The
+  edge settles a report-billed stream from its connector's report, and a
+  socket closed before that report loses it.
+- The wait is bounded by `RelaySpeechClient(close_timeout=4.0)`, under an
+  agent worker's 5 s call teardown. Past it the socket is closed anyway and
+  the stream's receipt may stay pending.
+- A caller that called `finish()` itself owns the wait: `aclose()` then
+  closes at once.
+- `abandon()` closes the socket at once with no `session.close`, for a
+  stream this client no longer owns (a takeover).
+- Each close logs one line on the `speko_gateway.close` logger, with
+  `provider`, `kind`, `close_wait_ms` and `outcome` (`closed` or
+  `abandoned`).
+
 How LiveKit STT behaves:
 
 - The LiveKit stream stays open across turns. Each VAD turn is its own
