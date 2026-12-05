@@ -769,11 +769,20 @@ class ContinuingSpeechSession:
         await self._end(clean=False)
 
     async def _end(self, *, clean: bool) -> None:
+        # One settle for every closer (the first decides clean or abandon);
+        # then each closes, as before, with the socket close bounded.
         if self._close_task is None:
-            self._close_task = asyncio.ensure_future(self._ending(clean))
+            self._close_task = asyncio.ensure_future(self._settle(clean))
         await asyncio.shield(self._close_task)
+        self._closed = True
+        self._input.set()
+        if self._dialing is not None:
+            self._dialing.cancel()
+        if self._drainer is not None:
+            self._drainer.cancel()
+        await self._close_socket(self._ws)
 
-    async def _ending(self, clean: bool) -> None:
+    async def _settle(self, clean: bool) -> None:
         started = time.monotonic()
         outcome = "closed" if self._terminal else "abandoned"
         if (
@@ -798,18 +807,15 @@ class ContinuingSpeechSession:
                     else:
                         ended = await drain_to_terminal(self._ws, self._close_timeout)
                     outcome = "closed" if ended else "abandoned"
-            except (GatewayError, aiohttp.ClientError, ConnectionError, RuntimeError, *_TIMEOUTS):
+            except (
+                GatewayError,
+                aiohttp.ClientError,
+                ConnectionError,
+                RuntimeError,
+                *_TIMEOUTS,
+            ):
                 outcome = "abandoned"
-        self._closed = True
-        self._input.set()
-        if self._dialing is not None:
-            self._dialing.cancel()
-        if self._drainer is not None:
-            self._drainer.cancel()
-        try:
-            await self._close_socket(self._ws)
-        finally:
-            log_close(self.metadata, "stt", started, outcome)
+        log_close(self.metadata, "stt", started, outcome)
 
     # Events ---------------------------------------------------------------
 

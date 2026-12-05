@@ -626,7 +626,7 @@ class RelaySpeechSession:
         if self._kind == "stt":
             # Native STT has no cancel control. Disconnect aborts that stream;
             # its durable receipt and settlement lifecycle remains on the relay.
-            await self.aclose()
+            await self.abandon()
             return
         await self._send({"type": "input.cancel"})
 
@@ -645,11 +645,15 @@ class RelaySpeechSession:
         await self._end(clean=False)
 
     async def _end(self, *, clean: bool) -> None:
+        # One settle for every closer (the first decides clean or abandon);
+        # then each closes the socket itself, which aiohttp makes idempotent.
         if self._close_task is None:
-            self._close_task = asyncio.ensure_future(self._ending(clean))
+            self._close_task = asyncio.ensure_future(self._settle(clean))
         await asyncio.shield(self._close_task)
+        self._closed = True
+        await self._websocket.close()
 
-    async def _ending(self, clean: bool) -> None:
+    async def _settle(self, clean: bool) -> None:
         started = time.monotonic()
         outcome = "closed" if self._terminal else "abandoned"
         if (
@@ -666,15 +670,13 @@ class RelaySpeechSession:
                     await wait_for_terminal(self._ended, self._close_timeout)
                     ended = self._terminal
                 else:
-                    ended = await drain_to_terminal(self._websocket, self._close_timeout)
+                    ended = await drain_to_terminal(
+                        self._websocket, self._close_timeout
+                    )
                 outcome = "closed" if ended else "abandoned"
             except (GatewayError, aiohttp.ClientError, ConnectionError, RuntimeError):
                 outcome = "abandoned"
-        self._closed = True
-        try:
-            await self._websocket.close()
-        finally:
-            log_close(self.metadata, self._kind, started, outcome)
+        log_close(self.metadata, self._kind, started, outcome)
 
     async def events(self) -> AsyncIterator[CanonicalEvent]:
         if self._reading:
