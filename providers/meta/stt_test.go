@@ -437,10 +437,10 @@ func TestTranscribeFallsBackToTheLastPartialAndSuppressesEmptyTurns(t *testing.T
 	}
 }
 
-// A speechEnd whose turn never completes still ends its turn: its
-// speech.ended comes before a later turn's final, and that final has no end
-// of its own unless Meta sends one.
-func TestTranscribeEndsAnUncompletedTurnBeforeALaterFinal(t *testing.T) {
+// A speechEnd whose turn never completes is not lost: a later turn's
+// completion does not retire it (its own completion may still be on its
+// way), and it goes out when the stream ends.
+func TestTranscribeEndsAnUncompletedTurnAtTheStreamEnd(t *testing.T) {
 	t.Parallel()
 	fake := newFakeRealtime(t,
 		`{"type":"speechStart","turnId":1,"audioProcessedMs":100}`,
@@ -456,22 +456,34 @@ func TestTranscribeEndsAnUncompletedTurnBeforeALaterFinal(t *testing.T) {
 	events := expectEvents(t, stream, ctx, []protocol.EventType{
 		protocol.EventSessionReady, protocol.EventUsageObserved,
 		protocol.EventSpeechStarted, protocol.EventTranscriptDelta,
-		protocol.EventSpeechStarted, protocol.EventSpeechEnded,
-		protocol.EventTranscriptFinal,
+		protocol.EventSpeechStarted, protocol.EventTranscriptFinal,
 	})
-	if data := eventData(t, events[5]); data["turn_id"] != float64(1) || data["audio_end_ms"] != float64(500) {
-		t.Fatalf("speech.ended = %v, want turn 1 at 500 ms", data)
-	}
-	if data := eventData(t, events[6]); data["turn_id"] != float64(2) || data["text"] != "Go on." {
+	if data := eventData(t, events[5]); data["turn_id"] != float64(2) || data["text"] != "Go on." {
 		t.Fatalf("final = %v", data)
+	}
+	if err := stream.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	ended := expectEvents(t, stream, ctx, []protocol.EventType{protocol.EventSpeechEnded})
+	if data := eventData(t, ended[0]); data["turn_id"] != float64(1) || data["audio_end_ms"] != float64(500) {
+		t.Fatalf("speech.ended = %v, want turn 1 at 500 ms", data)
 	}
 }
 
 // Meta may start a turn before it completes the one before: each turn's end
 // still follows that turn's own final, whichever order the ends arrive in.
+// Turns are matched by id, never by the ids' numeric order.
 func TestTranscribeKeepsOverlappingTurnsApart(t *testing.T) {
 	t.Parallel()
 	for name, frames := range map[string][]string{
+		"ids not in numeric order": {
+			`{"type":"speechStart","turnId":9,"audioProcessedMs":100}`,
+			`{"type":"speechEnd","turnId":9,"audioProcessedMs":500}`,
+			`{"type":"speechStart","turnId":3,"audioProcessedMs":700}`,
+			`{"type":"speechComplete","turnId":9,"transcript":"Yes.","audioProcessedMs":800}`,
+			`{"type":"speechEnd","turnId":3,"audioProcessedMs":1200}`,
+			`{"type":"speechComplete","turnId":3,"transcript":"No.","audioProcessedMs":1300}`,
+		},
 		"second end after first completion": {
 			`{"type":"speechStart","turnId":1,"audioProcessedMs":100}`,
 			`{"type":"speechEnd","turnId":1,"audioProcessedMs":500}`,
@@ -502,11 +514,15 @@ func TestTranscribeKeepsOverlappingTurnsApart(t *testing.T) {
 				protocol.EventTranscriptFinal, protocol.EventSpeechEnded,
 				protocol.EventTranscriptFinal, protocol.EventSpeechEnded,
 			})
+			first, second := float64(1), float64(2)
+			if name == "ids not in numeric order" {
+				first, second = 9, 3
+			}
 			for index, want := range map[int]map[string]any{
-				4: {"text": "Yes.", "turn_id": float64(1)},
-				5: {"turn_id": float64(1), "audio_end_ms": float64(500)},
-				6: {"text": "No.", "turn_id": float64(2)},
-				7: {"turn_id": float64(2), "audio_end_ms": float64(1200)},
+				4: {"text": "Yes.", "turn_id": first},
+				5: {"turn_id": first, "audio_end_ms": float64(500)},
+				6: {"text": "No.", "turn_id": second},
+				7: {"turn_id": second, "audio_end_ms": float64(1200)},
 			} {
 				data := eventData(t, events[index])
 				for key, value := range want {
@@ -516,6 +532,107 @@ func TestTranscribeKeepsOverlappingTurnsApart(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A later turn may complete first: it publishes only its own final and end,
+// and the earlier turn's text and end wait for that turn's completion.
+func TestTranscribeCompletesTurnsInTheOrderMetaCompletesThem(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t,
+		`{"type":"speechStart","turnId":1,"audioProcessedMs":100}`,
+		`{"type":"transcript","transcript":"yes","final":false,"turnId":1,"audioProcessedMs":300}`,
+		`{"type":"speechEnd","turnId":1,"audioProcessedMs":500}`,
+		`{"type":"speechStart","turnId":2,"audioProcessedMs":700}`,
+		`{"type":"speechEnd","turnId":2,"audioProcessedMs":1200}`,
+		`{"type":"speechComplete","turnId":2,"transcript":"No.","audioProcessedMs":1250}`,
+		`{"type":"speechComplete","turnId":1,"transcript":"","audioProcessedMs":1300}`,
+	)
+	stream, ctx := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+	if err := stream.WriteAudio(ctx, []byte("pcm")); err != nil {
+		t.Fatalf("WriteAudio: %v", err)
+	}
+	events := expectEvents(t, stream, ctx, []protocol.EventType{
+		protocol.EventSessionReady, protocol.EventUsageObserved,
+		protocol.EventSpeechStarted, protocol.EventTranscriptDelta, protocol.EventSpeechStarted,
+		protocol.EventTranscriptFinal, protocol.EventSpeechEnded,
+		protocol.EventTranscriptFinal, protocol.EventSpeechEnded,
+	})
+	for index, want := range map[int]map[string]any{
+		5: {"text": "No.", "turn_id": float64(2)},
+		6: {"turn_id": float64(2), "audio_end_ms": float64(1200)},
+		7: {"text": "yes", "turn_id": float64(1)},
+		8: {"turn_id": float64(1), "audio_end_ms": float64(500)},
+	} {
+		data := eventData(t, events[index])
+		for key, value := range want {
+			if data[key] != value {
+				t.Fatalf("event %d %s = %v, want %s %v", index, events[index].Type, data, key, value)
+			}
+		}
+	}
+}
+
+// A turn id of zero is an id like any other, not "no id".
+func TestTranscribeTreatsTurnZeroAsAnID(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t,
+		`{"type":"speechStart","turnId":0,"audioProcessedMs":100}`,
+		`{"type":"transcript","transcript":"yes","final":false,"turnId":0,"audioProcessedMs":300}`,
+		`{"type":"speechEnd","turnId":0,"audioProcessedMs":400}`,
+		`{"type":"speechStart","turnId":1,"audioProcessedMs":600}`,
+		`{"type":"transcript","transcript":"no","final":false,"turnId":1,"audioProcessedMs":700}`,
+		`{"type":"speechComplete","turnId":0,"transcript":"","audioProcessedMs":750}`,
+		`{"type":"speechComplete","turnId":1,"transcript":"","audioProcessedMs":900}`,
+	)
+	stream, ctx := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+	if err := stream.WriteAudio(ctx, []byte("pcm")); err != nil {
+		t.Fatalf("WriteAudio: %v", err)
+	}
+	events := expectEvents(t, stream, ctx, []protocol.EventType{
+		protocol.EventSessionReady, protocol.EventUsageObserved,
+		protocol.EventSpeechStarted, protocol.EventTranscriptDelta,
+		protocol.EventSpeechStarted, protocol.EventTranscriptDelta,
+		protocol.EventTranscriptFinal, protocol.EventSpeechEnded,
+		protocol.EventTranscriptFinal,
+	})
+	if data := eventData(t, events[2]); data["turn_id"] != float64(0) {
+		t.Fatalf("speech.started = %v, want turn 0 named", data)
+	}
+	if data := eventData(t, events[6]); data["text"] != "yes" || data["turn_id"] != float64(0) {
+		t.Fatalf("first final = %v, want turn 0's partial", data)
+	}
+	if data := eventData(t, events[7]); data["turn_id"] != float64(0) {
+		t.Fatalf("speech.ended = %v, want turn 0", data)
+	}
+	if data := eventData(t, events[8]); data["text"] != "no" || data["turn_id"] != float64(1) {
+		t.Fatalf("second final = %v, want turn 1's partial", data)
+	}
+}
+
+// An end Meta announced goes out before a provider error ends the stream.
+func TestTranscribeReleasesAHeldEndBeforeAnError(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t,
+		`{"type":"speechStart","turnId":1,"audioProcessedMs":100}`,
+		`{"type":"speechEnd","turnId":1,"audioProcessedMs":400}`,
+		`{"type":"error","message":"audio too quiet","sessionId":"sess-1"}`,
+	)
+	stream, ctx := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+	if err := stream.WriteAudio(ctx, []byte("pcm")); err != nil {
+		t.Fatalf("WriteAudio: %v", err)
+	}
+	expectEvents(t, stream, ctx, []protocol.EventType{
+		protocol.EventSessionReady, protocol.EventUsageObserved,
+		protocol.EventSpeechStarted, protocol.EventSpeechEnded,
+	})
+	select {
+	case event := <-stream.Events():
+		if event.Err == nil {
+			t.Fatalf("event = %+v, want the provider error after the end", event)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for the error")
 	}
 }
 
