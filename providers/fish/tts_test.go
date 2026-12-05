@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -30,7 +31,7 @@ func TestAdapterUsesDocumentedMessagePackWireContract(t *testing.T) {
 		requests <- request.Clone(request.Context())
 		ctx := context.Background()
 		start := readClientEvent(t, ctx, conn)
-		if start.Event != "start" || start.Request == nil || start.Request.Text != "" || start.Request.Format != "pcm" || start.Request.SampleRate != 24_000 || start.Request.ReferenceID != "voice-123" {
+		if start.Event != "start" || start.Request == nil || start.Request.Text != "" || start.Request.Format != "pcm" || start.Request.SampleRate != 24_000 || start.Request.ReferenceID != "voice-123" || start.Request.Prosody != nil {
 			t.Errorf("start = %+v", start)
 			return
 		}
@@ -110,6 +111,61 @@ func TestAdapterSendsDrama3ModelHeader(t *testing.T) {
 	defer func() { _ = stream.Close(context.Background()) }()
 	if got := <-models; got != "drama-3" {
 		t.Fatalf("model header = %q, want drama-3", got)
+	}
+}
+
+// A caller's speed rides the start request as prosody.speed, the field Fish
+// documents, on every model; without one the request carries no prosody at
+// all. An invalid setting is refused before the socket is dialed.
+func TestAdapterSendsSpeedAsProsody(t *testing.T) {
+	t.Parallel()
+	starts := make(chan map[string]any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			t.Errorf("accept: %v", err)
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		_, payload, err := conn.Read(context.Background())
+		if err != nil {
+			t.Errorf("read: %v", err)
+			return
+		}
+		// Decoded as a plain map: the assertion is about the vendor's field names.
+		var start map[string]any
+		if err := msgpack.Unmarshal(payload, &start); err != nil {
+			t.Errorf("decode: %v", err)
+			return
+		}
+		starts <- start
+	}))
+	defer server.Close()
+
+	adapter, err := New(testConfig(server.URL))
+	if err != nil {
+		t.Fatalf("new adapter: %v", err)
+	}
+	request := adapterRequest(server.URL, protocol.CredentialsBYOK)
+	request.Plan.Route.Model = "drama-3"
+	request.Options.TTS = &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{"fish": {"speed": 1.25}}}
+	stream, err := adapter.Open(context.Background(), request)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = stream.Close(context.Background()) }()
+	start := <-starts
+	sent, _ := start["request"].(map[string]any)
+	if start["event"] != "start" || sent["reference_id"] != "voice-123" || !reflect.DeepEqual(sent["prosody"], map[string]any{"speed": 1.25}) {
+		t.Fatalf("start = %#v, want prosody.speed 1.25", start)
+	}
+
+	var refusal *protocol.TtsOptionError
+	for _, settings := range []map[string]any{{"speed": 2.01}, {"speed": 0.49}, {"speed": "fast"}, {"volume": 3.0}} {
+		request.Options.TTS = &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{"fish": settings}}
+		if _, err := adapter.Open(context.Background(), request); !errors.As(err, &refusal) {
+			t.Fatalf("open with %v = %v, want a named refusal", settings, err)
+		}
 	}
 }
 

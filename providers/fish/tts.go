@@ -121,6 +121,10 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 	if _, ok := supportedModels[model]; !ok {
 		return nil, fmt.Errorf("fish tts model %q is not supported", model)
 	}
+	speed, err := TTSSpeed(request.Options.TTS.Provider("fish"))
+	if err != nil {
+		return nil, err
+	}
 	endpoint, err := a.endpointPolicy.Parse(request.Plan.Route.Endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("fish tts endpoint: %w", err)
@@ -138,7 +142,7 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		ctx: streamCtx, cancel: cancel,
 		events:     make(chan runtimepkg.ProviderEvent, a.eventBuffer),
 		httpClient: a.httpClient, endpoint: endpoint.String(), apiKey: credential.Value,
-		model: model, voice: strings.TrimSpace(request.Options.Voice),
+		model: model, voice: strings.TrimSpace(request.Options.Voice), speed: speed,
 		sampleRate: request.Media.SampleRateHz, maxMessageBytes: a.maxMessageBytes,
 		shutdownTimeout: a.shutdownTimeout,
 	}
@@ -173,6 +177,7 @@ type stream struct {
 	apiKey          string
 	model           string
 	voice           string
+	speed           float64
 	sampleRate      int
 	maxMessageBytes int64
 	shutdownTimeout time.Duration
@@ -380,6 +385,9 @@ func (s *stream) startGeneration(ctx context.Context) error {
 	start := clientEvent{Event: "start", Request: &startRequest{
 		Text: "", Format: "pcm", SampleRate: s.sampleRate, ReferenceID: s.voice,
 	}}
+	if s.speed != 0 {
+		start.Request.Prosody = &prosody{Speed: s.speed}
+	}
 	if err := s.writeMessage(ctx, generation, start); err != nil {
 		_ = conn.CloseNow()
 		s.completeGeneration(generation)
@@ -517,6 +525,12 @@ type startRequest struct {
 	Format      string `msgpack:"format"`
 	SampleRate  int    `msgpack:"sample_rate"`
 	ReferenceID string `msgpack:"reference_id,omitempty"`
+	// Left off when the caller set no speed: the vendor's default is 1.0.
+	Prosody *prosody `msgpack:"prosody,omitempty"`
+}
+
+type prosody struct {
+	Speed float64 `msgpack:"speed"`
 }
 
 type serverEvent struct {

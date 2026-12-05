@@ -32,9 +32,19 @@ const multilingualLanguage = "multi"
 // separately, and with it on, the billed mono/multilingual tier is not
 // determined at request time at all. A caller that names a language gets a
 // priced request; one that does not gets a flagged, unpriced one.
+//
+// smart_format, filler_words and profanity_filter are base keys on both
+// paths: they change how the transcript is written, and Deepgram does not
+// sell them. Its price list names what is "billed on top of transcription"
+// (redaction, keyterm prompting, entity detection and, on streaming, speaker
+// diarization) and says "Smart formatting is included at no cost"; filler
+// words and profanity filtering are not on that list (deepgram.com/pricing,
+// read 2026-12-06). A request that sets one is billed as the same variant as
+// one that does not.
 var streamingBaseQueryKeys = map[string]bool{
 	"model": true, "encoding": true, "sample_rate": true, "channels": true,
 	"interim_results": true, "endpointing": true, "language": true,
+	"smart_format": true, "filler_words": true, "profanity_filter": true,
 	"tag": true, "extra": true, mipOptOutParam: true,
 }
 
@@ -45,6 +55,7 @@ var streamingBaseQueryKeys = map[string]bool{
 // describe no request this adapter is able to send.
 var batchBaseQueryKeys = map[string]bool{
 	"model": true, "language": true, "punctuate": true, "smart_format": true,
+	"filler_words": true, "profanity_filter": true,
 	"utterances": true, "extra": true, mipOptOutParam: true,
 }
 

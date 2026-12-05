@@ -217,7 +217,7 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 	if err != nil {
 		return nil, err
 	}
-	instructions, err := ttsInstructions(model, request.Options.TTS.Provider("openai"))
+	instructions, speed, err := ttsSettings(model, request.Options.TTS.Provider("openai"))
 	if err != nil {
 		return nil, err
 	}
@@ -256,6 +256,7 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 		model:            model,
 		voice:            ttsVoice(request.Options.Voice, request.Plan.Route.Voice),
 		instructions:     instructions,
+		speed:            speed,
 	}, nil
 }
 
@@ -372,6 +373,7 @@ type ttsStream struct {
 	model        string
 	voice        string
 	instructions string
+	speed        float64
 
 	// readers tracks the response goroutine so the event channel is closed only
 	// after every possible sender has returned.
@@ -444,6 +446,7 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		Input:          text,
 		Voice:          s.voice,
 		Instructions:   s.instructions,
+		Speed:          s.speed,
 		ResponseFormat: ttsResponseFormat,
 		StreamFormat:   streamFormat,
 	})
@@ -912,12 +915,14 @@ func ttsUtteranceData(utteranceID string) json.RawMessage {
 
 // ttsSpeechRequest mirrors the CreateSpeechRequest schema. `model`, `input`, and
 // `voice` are the schema's required fields; the snake_case names are what the
-// schema declares.
+// schema declares. `speed` is left off when the caller set none: the vendor's
+// default is 1.0.
 type ttsSpeechRequest struct {
-	Model          string `json:"model"`
-	Input          string `json:"input"`
-	Voice          string `json:"voice"`
-	Instructions   string `json:"instructions,omitempty"`
-	ResponseFormat string `json:"response_format"`
-	StreamFormat   string `json:"stream_format"`
+	Model          string  `json:"model"`
+	Input          string  `json:"input"`
+	Voice          string  `json:"voice"`
+	Instructions   string  `json:"instructions,omitempty"`
+	Speed          float64 `json:"speed,omitempty"`
+	ResponseFormat string  `json:"response_format"`
+	StreamFormat   string  `json:"stream_format"`
 }

@@ -31,9 +31,12 @@ func TestThePythonSDKMirrorsTheNeutralTable(t *testing.T) {
 // both ends of its range and on its models only.
 func TestTheNeutralTableAgreesWithEachValidator(t *testing.T) {
 	t.Parallel()
+	// excepted is a model the provider's restricted settings leave out; a
+	// setting with no model rule (OpenAI's speed) is served there too.
 	models := map[string]struct{ served, excepted string }{
 		"cartesia":   {"sonic-3.6", ""},
 		"elevenlabs": {"eleven_flash_v2_5", "eleven_v3"},
+		"fish":       {"s2.1-pro", ""},
 		"gemini":     {"gemini-3.8-flash-tts", ""},
 		"minimax":    {"speech-2.8-hd", ""},
 		"openai":     {"gpt-4o-mini-tts", "tts-1-hd"},
@@ -55,8 +58,12 @@ func TestTheNeutralTableAgreesWithEachValidator(t *testing.T) {
 			if ask(route.served, speed.Key, speed.Max+0.01) == nil || ask(route.served, speed.Key, speed.Min-0.01) == nil {
 				t.Fatalf("%s speed outside %g..%g must be refused", provider, speed.Min, speed.Max)
 			}
-			if route.excepted != "" && (speed.Serves(route.excepted) || ask(route.excepted, speed.Key, speed.Min) == nil) {
+			restricted := len(speed.Models)+len(speed.ExceptModels) > 0
+			if route.excepted != "" && restricted && (speed.Serves(route.excepted) || ask(route.excepted, speed.Key, speed.Min) == nil) {
 				t.Fatalf("%s/%s takes no speed", provider, route.excepted)
+			}
+			if route.excepted != "" && !restricted && ask(route.excepted, speed.Key, speed.Min) != nil {
+				t.Fatalf("%s/%s speed must be accepted: the table names no model rule", provider, route.excepted)
 			}
 		}
 		if instructions := neutral.Instructions; instructions != nil {

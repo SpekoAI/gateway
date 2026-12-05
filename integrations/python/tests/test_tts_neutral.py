@@ -29,6 +29,12 @@ def test_speed_is_clamped_to_the_providers_range() -> None:
     assert neutral_provider_options("elevenlabs", "eleven_flash_v2_5", speed=0.5) == {
         "elevenlabs": {"speed": 0.7}
     }
+    # OpenAI takes a speed on every speech model, Fish on every model.
+    for model in ("gpt-4o-mini-tts", "tts-1", "tts-1-hd"):
+        assert neutral_provider_options("openai", model, speed=1.1) == {"openai": {"speed": 1.1}}
+    assert neutral_provider_options("openai", "tts-1", speed=5.0) == {"openai": {"speed": 4}}
+    assert neutral_provider_options("fish", "s2.1-pro", speed=1.25) == {"fish": {"speed": 1.25}}
+    assert neutral_provider_options("fish", "drama-3", speed=0.2) == {"fish": {"speed": 0.5}}
 
 
 @pytest.mark.parametrize(
@@ -37,7 +43,7 @@ def test_speed_is_clamped_to_the_providers_range() -> None:
         ("elevenlabs", "eleven_v3"),  # the text-to-dialogue socket takes no speed
         ("cartesia", "sonic-2"),
         ("deepgram", "aura-2"),
-        ("openai", "gpt-4o-mini-tts"),
+        ("gemini", "gemini-3.8-flash-tts"),
         ("auto", "auto"),
     ],
 )
@@ -57,7 +63,7 @@ def test_a_speed_of_zero_or_below_is_the_slowest_the_provider_takes() -> None:
         assert neutral_provider_options("cartesia", "sonic-3.6", speed=speed) == {
             "cartesia": {"speed": 0.6}
         }
-        assert neutral_provider_options("openai", "gpt-4o-mini-tts", speed=speed) == {}
+        assert neutral_provider_options("deepgram", "aura-2", speed=speed) == {}
 
 
 def test_instructions_reach_the_models_that_take_them() -> None:
