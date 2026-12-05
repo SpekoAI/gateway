@@ -278,6 +278,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._speech_generation = 0
         self._start_deferred = False
         self._held_interim: LiveKitSpeechEvent | None = None
+        # Whether the open interval was opened by a deferred START, which belongs to the provider turn after it.
+        self._opened_by_deferral = False
         self._publishing = 0
         # Monotonic seconds the receiver spent publishing turns, closed spans, and the open span's start.
         self._published_seconds = 0.0
@@ -856,6 +858,12 @@ class NativeSpeechStream(stt.RecognizeStream):
                         # Never seen by the framework, so it cannot be promoted to a turn; an empty interim
                         # clears what an earlier one showed.
                         event = replace(event, text="")
+                    if self._start_deferred and not self._speech_open:
+                        # Every replacement, an empty one included, updates the held caption.
+                        if event.text.strip():
+                            self._request_interims.add(" ".join(event.text.split()))
+                        self._held_interim = event if event.text.strip() else None
+                        continue
                     if event.text.strip() and self._provider_turns() and not self._speech_open:
                         # New words after a provider-ended turn: the framework hears speech before their interim,
                         # but only once it accepted that turn, or the START would cancel its commit. Until then
@@ -942,8 +950,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._commit_mark = None
             self._promotable = set()
             if self._start_deferred:
-                self._start_deferred = False
-                self._open_speech()
+                self._open_speech(deferred=True)
 
     def _is_turn(self, transcript: str) -> bool:
         """`transcript` is the pending turn: its text, or its text with one promoted interim of a dropped
@@ -1049,12 +1056,13 @@ class NativeSpeechStream(stt.RecognizeStream):
             seen, was_recovering = reconnects, recovering
             period_start, credit_start = loop.time(), self._publish_credit()
 
-    def _open_speech(self) -> None:
+    def _open_speech(self, *, deferred: bool = False) -> None:
         self._start_deferred = False
         held, self._held_interim = self._held_interim, None
         if not self._speech_open:
             self._speech_open = True
             self._speech_generation += 1
+            self._opened_by_deferral = deferred
             self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH))
         if held is not None:
             self._last_interim = held
@@ -1152,6 +1160,8 @@ class NativeSpeechStream(stt.RecognizeStream):
             # A session request that heard nothing since its last turn (its closing commit answered empty) ends
             # without another.
             await self._emit_turn(speech_end, continues=False)
+        # Nothing follows the close: a START still waiting for the previous turn's acceptance never comes.
+        self._retire_deferred_start()
         self._gateway_stream = None
         self._receiver = None
         # The request has ended at the relay: a cancel while its socket closes
@@ -1170,6 +1180,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         single = not self._session_stream and len(self._finals) == 1
         # The speech interval this turn belongs to, before drop_final may wait: the VAD can open a new one meanwhile.
         open_before, generation_before = self._speech_open, self._speech_generation
+        deferred_before = self._start_deferred
         if continues:
             self._dropped_all = False
         if self._drop_final is not None and self._finals:
@@ -1182,7 +1193,12 @@ class NativeSpeechStream(stt.RecognizeStream):
             # A commit's empty answer only correlates the turn; left last, it would hide the words before it from
             # the canonical reconciliation that reads the batch's last member.
             self._finals = [event for event in self._finals if event.text or event.canonical_text]
-        elif self._session_stream and not (open_before and self._speech_generation == generation_before):
+        # An interval opened during the filter by this turn's own deferred START is this turn's.
+        opened_by_this = (
+            deferred_before and self._speech_generation != generation_before and self._opened_by_deferral
+        )
+        owns_open = (open_before and self._speech_generation == generation_before) or opened_by_this
+        if self._session_stream and not owns_open and not any(event.text.strip() for event in self._finals):
             # No words (an empty answer, or every final dropped) and no speech interval of this turn's open: nothing
             # to tell the framework. No END_OF_SPEECH without its START, and none for an interval opened since.
             self._retire_deferred_start()
@@ -1193,7 +1209,12 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._request_interims = set()
             return
         # The VAD opened a new interval while this turn's words were filtered: they join it, and its END is its own.
-        reopened = self._session_stream and not open_before and self._speech_generation != generation_before
+        reopened = (
+            self._session_stream
+            and not open_before
+            and self._speech_generation != generation_before
+            and not opened_by_this
+        )
         if self._session_stream and self._finals and not reopened:
             # A provider turn inside a speech interval the framework already saw close opens a new one.
             self._open_speech()
@@ -1280,6 +1301,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         """A dropped final's words may still be the framework's interim, which it can promote to a turn on an
         explicit commit: cleared in event order, as soon as the final is known dropped, unless a newer
         interim has replaced it."""
+        # A held caption is older than the dropped final: it goes too.
+        self._held_interim = None
         shown = self._last_interim
         if shown is superseded and shown is not None and shown.text.strip() and self._gateway_stream is not None:
             self._last_interim = replace(shown, text="")
