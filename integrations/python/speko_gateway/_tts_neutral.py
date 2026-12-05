@@ -1,9 +1,9 @@
 """A provider-neutral TTS speed and instructions, as the routed provider's own
 settings.
 
-Each provider spells these differently (Cartesia and ElevenLabs take a
-``speed`` in their own ranges, OpenAI and Gemini take ``instructions``), and
-some take neither. The table is the Gateway's own (Go
+Each provider spells these differently (Cartesia, ElevenLabs, Fish Audio,
+MiniMax and OpenAI take a ``speed`` in their own ranges, OpenAI and Gemini take
+``instructions``), and some take neither. The table is the Gateway's own (Go
 ``providers/ttsoptions.Neutral``), mirrored in ``tts_neutral.json``; a Go test
 fails when the two differ.
 """

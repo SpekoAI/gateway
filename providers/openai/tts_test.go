@@ -96,6 +96,46 @@ func TestTTSCommitTextSendsDocumentedRequest(t *testing.T) {
 	}
 }
 
+// A caller's speed reaches the vendor as CreateSpeechRequest.speed and changes
+// nothing in what is billed: the charge is still the vendor's own token counts.
+func TestTTSSpeedReachesTheSpeechRequestAndLeavesBillingAlone(t *testing.T) {
+	t.Parallel()
+	bodies := make(chan []byte, 1)
+	server := newSpeechServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies <- body
+		_, _ = w.Write(speechDeltaFrame([]byte{1, 2, 3, 4}))
+		_, _ = w.Write(speechDoneFrame(14, 101))
+	})
+	defer server.Close()
+
+	stream := openTTS(t, server.URL, nil, func(request *runtimepkg.AdapterRequest) {
+		request.Options.TTS = &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{"openai": {"speed": 1.25}}}
+	})
+	defer func() { _ = stream.Abort(context.Background()) }()
+	synthesizeTTS(t, stream, "Hello, world!")
+
+	var body map[string]any
+	if err := json.Unmarshal(<-bodies, &body); err != nil {
+		t.Fatalf("request body is not JSON: %v", err)
+	}
+	want := map[string]any{"model": "gpt-4o-mini-tts", "input": "Hello, world!", "voice": "ash", "speed": 1.25, "response_format": "pcm", "stream_format": "sse"}
+	if !reflect.DeepEqual(body, want) {
+		t.Fatalf("request body =\n%#v\nwant\n%#v", body, want)
+	}
+	for {
+		event := nextTTS(t, stream.Events())
+		if event.Type != protocol.EventAudioDone {
+			continue
+		}
+		assertTTSBilling(t, event.Billing, "gpt-4o-mini-tts", map[string]int64{"input_tokens": 14_000, "output_audio_tokens": 101_000}, true)
+		if len(event.Billing.Features) != 0 {
+			t.Fatalf("speed must not become a billed feature: %v", event.Billing.Features)
+		}
+		return
+	}
+}
+
 // TestTTSLegacyModelsKeepTheRawAudioArm: the vendor documents `sse` as
 // unsupported for tts-1 and tts-1-hd, so asking for token usage on those two
 // would turn every synthesis into a 400. They keep the raw arm — and they are

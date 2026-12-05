@@ -11,6 +11,7 @@ import (
 	"github.com/SpekoAI/gateway/protocol"
 	"github.com/SpekoAI/gateway/providers/cartesia"
 	"github.com/SpekoAI/gateway/providers/elevenlabs"
+	"github.com/SpekoAI/gateway/providers/fish"
 	"github.com/SpekoAI/gateway/providers/gemini"
 	"github.com/SpekoAI/gateway/providers/minimax"
 	"github.com/SpekoAI/gateway/providers/openai"
@@ -19,6 +20,7 @@ import (
 var validators = map[string]func(model string, settings map[string]any) error{
 	"cartesia":   cartesia.ValidateTTSOptions,
 	"elevenlabs": elevenlabs.ValidateTTSOptions,
+	"fish":       fish.ValidateTTSOptions,
 	"gemini":     gemini.ValidateTTSOptions,
 	"minimax":    minimax.ValidateTTSOptions,
 	"openai":     openai.ValidateTTSOptions,
@@ -34,6 +36,7 @@ func Neutral() map[string]protocol.TtsNeutral {
 	return map[string]protocol.TtsNeutral{
 		"cartesia":   cartesia.TTSNeutral,
 		"elevenlabs": elevenlabs.TTSNeutral,
+		"fish":       fish.TTSNeutral,
 		"gemini":     gemini.TTSNeutral,
 		"minimax":    minimax.TTSNeutral,
 		"openai":     openai.TTSNeutral,
@@ -47,6 +50,7 @@ func Options() map[string]map[string]protocol.TtsOption {
 	return map[string]map[string]protocol.TtsOption{
 		"cartesia":   cartesia.TTSOptions,
 		"elevenlabs": elevenlabs.TTSOptions,
+		"fish":       fish.TTSOptions,
 		"gemini":     gemini.TTSOptions,
 		"minimax":    minimax.TTSOptions,
 		"openai":     openai.TTSOptions,

@@ -34,11 +34,18 @@ func TestStreamingMetadataCarriesBillableDuration(t *testing.T) {
 		{name: "mono", sendMetadata: true, language: "en-US", wantDuration: 12_500, wantComplete: true},
 		{name: "multilingual", sendMetadata: true, language: multilingualLanguage, wantDuration: 12_500, wantComplete: true, wantLanguage: multilingualLanguage},
 		{name: "add-on fails closed", sendMetadata: true, language: "en-US", providerKeys: map[string]any{"summarize": "v2", "redact": "pci"}, wantDuration: 12_500, wantComplete: true, wantFeatures: []string{"redact", "summarize"}},
+		// The three formatting flags reach the vendor and stay the base variant.
+		{name: "formatting flags are not add-ons", sendMetadata: true, language: "en-US", providerKeys: map[string]any{"smart_format": true, "filler_words": true, "profanity_filter": false}, wantDuration: 12_500, wantComplete: true},
 		{name: "no metadata frame", sendMetadata: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			server := newListenServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
+			server := newListenServer(t, func(ctx context.Context, request *http.Request, conn *websocket.Conn) {
+				for key, value := range tc.providerKeys {
+					if got := request.URL.Query().Get(key); got != protocol.SttOptionString(value) {
+						t.Errorf("vendor query %s = %q, want %v", key, got, value)
+					}
+				}
 				if tc.sendMetadata {
 					if err := writeJSON(ctx, conn, map[string]any{
 						"type": "Metadata", "request_id": "dg_meta_1", "duration": 12.5, "channels": 1,
@@ -253,5 +260,12 @@ func TestBillingDimensionsReadTheExecutedQuery(t *testing.T) {
 	language, features = billingDimensions(url.Values{"model": {"nova-3"}, "language": {"en"}, "diarize": {"true"}, "keyterm": {"Speko"}}, streamingBaseQueryKeys)
 	if language != "" || !slices.Equal(features, []string{"diarize", "keyterm"}) {
 		t.Fatalf("language=%q features=%v", language, features)
+	}
+	// Formatting flags are base on both paths; every other caller key is still a feature.
+	for _, base := range []map[string]bool{streamingBaseQueryKeys, batchBaseQueryKeys} {
+		_, features = billingDimensions(url.Values{"model": {"nova-3"}, "smart_format": {"true"}, "filler_words": {"true"}, "profanity_filter": {"true"}, "numerals": {"true"}}, base)
+		if !slices.Equal(features, []string{"numerals"}) {
+			t.Fatalf("features=%v, want only numerals", features)
+		}
 	}
 }
