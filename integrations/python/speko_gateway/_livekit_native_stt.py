@@ -178,6 +178,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         reconsider_turn: Callable[[], None] = lambda: None,
         drop_final: Callable[..., bool | Awaitable[bool]] | None = None,
         session_stream: bool = False,
+        stt_turns: bool = False,
     ) -> None:
         super().__init__(
             stt=stt_instance, conn_options=conn_options, sample_rate=sample_rate
@@ -261,6 +262,10 @@ class NativeSpeechStream(stt.RecognizeStream):
         # Session mode: one relay request for the stream's life. A VAD end commits instead of ending the request,
         # and the turn forms from the commit's answer.
         self._session_stream = session_stream
+        # With the relay's grant, the provider's own end of turn (speech.ended) ends turns, in the order LiveKit's
+        # Soniox and AssemblyAI plugins (1.8.8) use: the receiver alone emits speech events, words open speech,
+        # speech.ended publishes the turn's finals and END_OF_SPEECH. The local VAD then only opens the request.
+        self._stt_turns = stt_turns
         # The outstanding input.commit: `_commit_answer` resolves when the final that answers it (its last part)
         # arrives, `_commit_published` once the receiver has published that turn, in wire order; `_commit_end`
         # is that turn's end.
@@ -713,9 +718,13 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._commit_mark = None
         self._vad_speaking = True
         self._vad_onset_pending = False
-        self._open_speech()
+        if not self._stt_turns:
+            self._open_speech()
         if not session_open:
             await self._send_audio(raw)
+        if self._stt_turns and not self._provider_turns():
+            # Not granted for this route: the VAD opens speech, as in session mode.
+            self._open_speech()
         self._assigned_until = self._processed_samples
 
     async def _vad_end(self, event: vad.VADEvent) -> None:
@@ -726,6 +735,10 @@ class NativeSpeechStream(stt.RecognizeStream):
                 "Local speech boundary overtook processed input",
                 retryable=False,
             )
+        if self._provider_turns():
+            # The provider's speech.ended ends the turn (_provider_turn_end); a local end commits nothing.
+            self._reconsider_turn()
+            return
         if self._gateway_stream is not None:
             if (
                 not math.isfinite(event.silence_duration)
@@ -781,6 +794,10 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._admission_started = True
         self._gateway_stream = await self._bridge.start(self._frame(raw))
         self._report_open(self._gateway_stream)
+        if self._provider_turns():
+            # The framework commits on the provider's END_OF_SPEECH, as with LiveKit's own plugins: the native
+            # commit gate, which waits for the local VAD, is off for this stream.
+            self._wait_for_turn_commit = False
         self._request_id = self._gateway_stream.request_id or utils.shortuuid()
         self._terminal = asyncio.get_running_loop().create_future()
         self._receiver = asyncio.create_task(
@@ -804,6 +821,9 @@ class NativeSpeechStream(stt.RecognizeStream):
                         if _final_closes(event):
                             self._judge(tuple(self._open_parts))
                             self._open_parts = []
+                    if event.text.strip() and self._provider_turns() and stream is self._gateway_stream:
+                        # Words open speech, as the plugins' first transcript does.
+                        self._open_speech()
                     answer = self._commit_answer
                     if (
                         event.commit_id
@@ -824,6 +844,15 @@ class NativeSpeechStream(stt.RecognizeStream):
                             self._publish_exit()
                         if published is not None and not published.done():
                             published.set_result(None)
+                elif event.type == "speech.ended":
+                    if self._provider_turns() and stream is self._gateway_stream:
+                        # In wire order: the finals before it are this turn's. drop_final is awaited here, so
+                        # later frames wait, as in the plugins' single receive loop.
+                        self._publish_enter()
+                        try:
+                            await self._provider_turn_end(event)
+                        finally:
+                            self._publish_exit()
                 elif event.type == "session.closed":
                     self._terminal.set_result(None)
                 elif event.type == "transcript.delta":
@@ -836,6 +865,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                         # Never seen by the framework, so it cannot be promoted to a turn; an empty interim
                         # clears what an earlier one showed.
                         event = replace(event, text="")
+                    if event.text.strip() and self._provider_turns() and stream is self._gateway_stream:
+                        self._open_speech()
                     self._last_interim = event
                     if event.text.strip():
                         self._request_interims.add(" ".join(event.text.split()))
@@ -1039,6 +1070,24 @@ class NativeSpeechStream(stt.RecognizeStream):
         if self._publishing == 0 and self._publish_started is not None:
             self._published_seconds += asyncio.get_running_loop().time() - self._publish_started
             self._publish_started = None
+
+    def _provider_turns(self) -> bool:
+        """The provider's own end of turn ends turns: asked for (stt_turns) and granted by the relay."""
+        stream = self._gateway_stream
+        return self._stt_turns and stream is not None and getattr(stream, "turn_events", False) is True
+
+    async def _provider_turn_end(self, event: LiveKitSpeechEvent) -> None:
+        """The relay's speech.ended: the finals since the last turn form one, then END_OF_SPEECH at the
+        provider's audio_end_ms. With no finals and no speech open, nothing (the plugins send nothing either)."""
+        if not (self._finals or self._open_parts or self._speech_open):
+            return
+        speech_end = None
+        end = event.end_time
+        if end is not None and math.isfinite(end) and end >= 0:
+            # The provider's time is on the request's timeline; never past the audio actually sent.
+            speech_end = min(self._request_start_sample + round(end * self._sample_rate), self._processed_samples)
+        await self._emit_turn(speech_end, continues=True)
+        self._reconsider_turn()
 
     async def _commit(self, stream: LiveKitSTTStream, receiver: asyncio.Task[None], speech_end: int | None) -> None:
         """Session mode at a VAD end: commit the audio so far and wait until the receiver has published the turn

@@ -579,6 +579,34 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
 - The connection is billed for every second it is open, not only speech.
 - Limit: a final the provider sends for a turn's audio after the commit's
   answer joins the next turn.
+
+The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
+
+- Asks the Router for `speech.ended` (`session.configure` `turn_events`).
+  When `session.ready` grants it, the stream behaves as LiveKit's own Soniox
+  and AssemblyAI plugins (`livekit-plugins-soniox` and
+  `livekit-plugins-assemblyai` 1.8.8, `stt.py`) under LiveKit's
+  `turn_detection="stt"`:
+  - the provider's first words (an interim or a final) open
+    `START_OF_SPEECH`;
+  - `speech.ended` publishes the finals before it, then `END_OF_SPEECH` at
+    the provider's `audio_end_ms`;
+  - a provider end with no words and no open speech sends nothing.
+- The local VAD only opens the request at the first speech. Its end of speech
+  commits nothing, and the native commit gate is off, so the framework
+  commits on the provider's `END_OF_SPEECH`.
+- `drop_final` is applied at `speech.ended`. Frames after it wait, as in
+  the plugins' single receive loop. When every final is dropped, the open
+  speech still ends.
+- When the Router does not grant it for the route, turns end at the VAD as in
+  session mode.
+- Limit, as in the plugins: words that follow `END_OF_SPEECH` before the
+  framework commits the turn merge into it.
+- Limit: a mid-call STT change (a new stream) starts a new request. A turn
+  in flight then ends with the old stream.
+- A `speech.ended` the Router did not grant fails the stream.
+- `received_ms` on `speech.ended` is the relay's measurement. Turns are
+  timed from `audio_end_ms` only.
 - The last part of each provider final carries the whole text as
   `canonical_text`.
 - `stt.MultiSpeakerAdapter` and a single-model `stt.FallbackAdapter` may
