@@ -28,10 +28,13 @@ import aiohttp
 
 # Under the agent worker's 5 s call-teardown bound.
 CLOSE_TIMEOUT_SECONDS = 4.0
+# The socket close after the settle, bounded on its own: a relay that never
+# answers the close frame would otherwise hold it for aiohttp's own timeout.
+SOCKET_CLOSE_SECONDS = 1.0
 
 _log = logging.getLogger("speko_gateway.close")
 
-_TIMEOUTS = (asyncio.TimeoutError, TimeoutError)
+TIMEOUTS = (asyncio.TimeoutError, TimeoutError)
 _TERMINAL = frozenset({"session.closed", "error"})
 
 
@@ -59,7 +62,7 @@ async def drain_to_terminal(
         except StopAsyncIteration:
             # aiohttp ends the iteration at the relay's close.
             return True
-        except _TIMEOUTS:
+        except TIMEOUTS:
             return False
         except (aiohttp.ClientError, ConnectionError, RuntimeError):
             return False
@@ -68,7 +71,8 @@ async def drain_to_terminal(
                 payload = json.loads(message.data)
             except ValueError:
                 continue
-            if isinstance(payload, dict) and payload.get("type") in _TERMINAL:
+            kind = payload.get("type") if isinstance(payload, dict) else None
+            if isinstance(kind, str) and kind in _TERMINAL:
                 return True
             continue
         if message.type in (
@@ -80,16 +84,6 @@ async def drain_to_terminal(
         if message.type is aiohttp.WSMsgType.ERROR:
             return False
         # BINARY: audio nobody reads any more.
-
-
-async def wait_for_terminal(event: asyncio.Event, timeout: float) -> bool:
-    """Wait for the stream's own reader to see its end, for at most timeout
-    seconds: a reader that is running owns the socket's receive."""
-    try:
-        await asyncio.wait_for(event.wait(), timeout)
-    except _TIMEOUTS:
-        return False
-    return True
 
 
 def log_close(

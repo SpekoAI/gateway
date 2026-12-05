@@ -840,7 +840,10 @@ class SpekoTTSService(PipecatTTSService):
             if isinstance(self._client, RelaySpeechClient):
                 self._native_failed = True
         try:
-            await state.session.aclose()
+            # An interrupted utterance is aborted, not settled: no
+            # session.close, no wait for the relay's terminal frame.
+            abandon = getattr(state.session, "abandon", None) if interrupted else None
+            await (abandon() if abandon is not None else state.session.aclose())
         except (GatewayError, OSError, RuntimeError):
             if isinstance(self._client, RelaySpeechClient):
                 self._native_failed = True

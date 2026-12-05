@@ -545,13 +545,22 @@ How a relay speech stream closes:
   once the relay's `session.closed`, error frame or own close arrives. The
   edge settles a report-billed stream from its connector's report, and a
   socket closed before that report loses it.
-- The wait is bounded by `RelaySpeechClient(close_timeout=4.0)`, under an
-  agent worker's 5 s call teardown. Past it the socket is closed anyway and
-  the stream's receipt may stay pending.
+- The wait is bounded by `RelaySpeechClient(close_timeout=4.0)`, one
+  deadline over the send and the read. Past it the socket is closed anyway
+  and the stream's receipt may stay pending. The socket close itself is
+  bounded at 1 s.
+- A running `events()` reader drops what arrives after the close
+  (it never yields a trailing final) and does not reconnect when the relay
+  closes the socket. A consumer that calls `aclose()` inside its loop is
+  not kept waiting: the close reads to the terminal frame itself.
+- A closer that is cancelled still closes the socket; the outcome is
+  `abandoned`.
 - A caller that called `finish()` itself owns the wait: `aclose()` then
   closes at once.
 - `abandon()` closes the socket at once with no `session.close`, for a
-  stream this client no longer owns (a takeover).
+  stream this client no longer owns (a takeover). It cuts short a clean
+  close already under way. `cancel()` on STT and Pipecat's TTS
+  interruption abandon too.
 - Each close logs one line on the `speko_gateway.close` logger, with
   `provider`, `kind`, `close_wait_ms` and `outcome` (`closed` or
   `abandoned`).

@@ -24,17 +24,22 @@ SESSION = "00000000-0000-4000-8000-000000000000"
 @dataclass
 class Relay:
     """answer: on session.close, send a trailing final and speech.ended, then
-    session.closed. silent: never answer the close."""
+    session.closed. final_only: the same without speech.ended. early: a delta
+    right after session.ready, then as answer. drop: close the socket on
+    session.close, with no session.closed. bad_type: a frame whose type is
+    not a string, then session.closed. silent: never answer the close."""
 
     mode: str = "answer"
     # Controls received, in order, and whether the client closed the socket
     # after a session.close (True) or without one (False).
     controls: list[str] = field(default_factory=list)
     closed_after_close: list[bool] = field(default_factory=list)
+    connections: int = 0
 
     async def handle(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
         await ws.prepare(request)
+        self.connections += 1
         configure = json.loads((await ws.receive()).data)
         ready = {
             "type": "session.ready",
@@ -45,17 +50,31 @@ class Relay:
         if isinstance(configure.get("continuation"), dict):
             ready["continuation"] = True
         await ws.send_json(ready)
+        if self.mode == "early":
+            await ws.send_json({"type": "transcript.delta", "text": "early"})
         async for message in ws:
             if message.type is not aiohttp.WSMsgType.TEXT:
                 continue
             control = json.loads(message.data)["type"]
             self.controls.append(control)
-            if control == "session.close" and self.mode in ("answer", "final_only"):
+            if control == "session.close" and self.mode == "drop":
+                await ws.close()
+                break
+            if control == "session.close" and self.mode == "bad_type":
+                await ws.send_json({"type": ["not", "a", "string"]})
+                await ws.send_json(
+                    {"type": "session.closed", "usage": {"duration_ms": 100}}
+                )
+            if control == "session.close" and self.mode in (
+                "answer",
+                "final_only",
+                "early",
+            ):
                 await asyncio.sleep(0.05)
                 await ws.send_json(
                     {"type": "transcript.final", "text": "trailing words"}
                 )
-                if self.mode == "answer":
+                if self.mode != "final_only":
                     await ws.send_json({"type": "speech.ended"})
                 await ws.send_json(
                     {"type": "session.closed", "usage": {"duration_ms": 100}}
@@ -188,32 +207,161 @@ async def test_a_caller_that_finished_owns_its_wait(caplog):
     assert outcome == "abandoned"
 
 
-async def test_a_close_under_a_running_reader_waits_for_its_terminal_frame(caplog):
+async def test_a_close_under_a_running_reader_drops_the_trailing_frames(caplog):
+    # A trailing transcript.final (and speech.ended) after session.close is
+    # read and dropped, never handed to the consumer nor raised into it.
+    caplog.set_level(logging.INFO, logger="speko_gateway.close")
+    for mode in ("answer", "final_only"):
+        for encoding in ("pcm_s16le", "opus"):
+            caplog.clear()
+            fake = Relay(mode=mode)
+            events: list[str] = []
+            async with relay(fake) as origin:
+                client = RelaySpeechClient(
+                    api_key="sk_speko_agent_fixture", session_id=SESSION, base_url=origin
+                )
+                try:
+                    session = await client.open(config(encoding))
+
+                    async def read(session=session, events=events) -> None:
+                        async for event in session.events():
+                            events.append(event.type)
+
+                    reader = asyncio.create_task(read())
+                    await asyncio.sleep(0.05)
+                    await session.aclose()
+                    await asyncio.wait_for(reader, 2)
+                finally:
+                    await client.aclose()
+            case = (mode, encoding)
+            assert fake.controls == ["session.close"], case
+            assert "transcript.final" not in events, (case, events)
+            assert "speech.ended" not in events, (case, events)
+            assert "session.closed" in events, (case, events)
+            assert [outcome for _, outcome, _ in outcomes(caplog)] == ["closed"], case
+
+
+async def test_a_consumer_that_closes_inside_its_loop_is_not_kept_waiting(caplog):
+    # The reader is held at its yield: the close reads to the terminal frame
+    # itself instead of waiting the bound for that same consumer.
     caplog.set_level(logging.INFO, logger="speko_gateway.close")
     for encoding in ("pcm_s16le", "opus"):
         caplog.clear()
-        fake = Relay(mode="final_only")
-        events: list[str] = []
+        fake = Relay(mode="early")
         async with relay(fake) as origin:
             client = RelaySpeechClient(
-                api_key="sk_speko_agent_fixture", session_id=SESSION, base_url=origin
+                api_key="sk_speko_agent_fixture",
+                session_id=SESSION,
+                base_url=origin,
+                close_timeout=3,
             )
             try:
                 session = await client.open(config(encoding))
+                took = None
 
-                async def read(session=session, events=events) -> None:
-                    async for event in session.events():
-                        events.append(event.type)
+                async def read(session=session) -> float | None:
+                    async for _ in session.events():
+                        started = time.monotonic()
+                        await session.aclose()
+                        return time.monotonic() - started
+                    return None
 
-                reader = asyncio.create_task(read())
-                await asyncio.sleep(0.05)
-                await session.aclose()
-                await asyncio.wait_for(reader, 2)
+                took = await asyncio.wait_for(read(), 4)
+            finally:
+                await client.aclose()
+        assert took is not None and took < 1.5, (encoding, took)
+        assert fake.controls == ["session.close"], encoding
+        assert [outcome for _, outcome, _ in outcomes(caplog)] == ["closed"], encoding
+
+
+async def test_a_cancelled_close_still_closes_the_socket(caplog):
+    caplog.set_level(logging.INFO, logger="speko_gateway.close")
+    for encoding in ("pcm_s16le", "opus"):
+        caplog.clear()
+        fake = Relay(mode="silent")
+        async with relay(fake) as origin:
+            client = RelaySpeechClient(
+                api_key="sk_speko_agent_fixture",
+                session_id=SESSION,
+                base_url=origin,
+                close_timeout=3,
+            )
+            try:
+                session = await client.open(config(encoding))
+                closing = asyncio.create_task(session.aclose())
+                await asyncio.sleep(0.2)
+                closing.cancel()
+                await asyncio.gather(closing, return_exceptions=True)
+                await asyncio.sleep(0.3)
+                assert fake.closed_after_close == [True], encoding
+            finally:
+                await client.aclose()
+        [(_, outcome, _)] = outcomes(caplog)
+        assert outcome == "abandoned", encoding
+
+
+async def test_abandon_cuts_a_clean_close_short(caplog):
+    caplog.set_level(logging.INFO, logger="speko_gateway.close")
+    for encoding in ("pcm_s16le", "opus"):
+        caplog.clear()
+        fake = Relay(mode="silent")
+        async with relay(fake) as origin:
+            client = RelaySpeechClient(
+                api_key="sk_speko_agent_fixture",
+                session_id=SESSION,
+                base_url=origin,
+                close_timeout=3,
+            )
+            try:
+                session = await client.open(config(encoding))
+                closing = asyncio.create_task(session.aclose())
+                await asyncio.sleep(0.2)
+                started = time.monotonic()
+                await session.abandon()
+                assert time.monotonic() - started < 1.5, encoding
+                await asyncio.wait_for(closing, 1.5)
             finally:
                 await client.aclose()
         assert fake.controls == ["session.close"], encoding
-        assert "session.closed" in events, encoding
-        assert [outcome for _, outcome, _ in outcomes(caplog)] == ["closed"], encoding
+        [(_, outcome, _)] = outcomes(caplog)
+        assert outcome == "abandoned", encoding
+
+
+async def test_a_socket_dropped_during_our_close_does_not_reconnect():
+    fake = Relay(mode="drop")
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture", session_id=SESSION, base_url=origin
+        )
+        try:
+            session = await client.open(config(), auto_reconnect=True)
+            assert isinstance(session, ContinuingSpeechSession)
+            await session.send_audio(b"\x00" * 3200)
+
+            async def read(session=session) -> None:
+                async for _ in session.events():
+                    pass
+
+            reader = asyncio.create_task(read())
+            await asyncio.sleep(0.05)
+            await session.send_audio(b"\x00" * 3200)
+            await session.aclose()
+            await asyncio.wait_for(reader, 2)
+            await asyncio.sleep(0.2)
+        finally:
+            await client.aclose()
+    assert fake.connections == 1
+
+
+async def test_a_malformed_trailing_frame_does_not_stop_the_close(caplog):
+    caplog.set_level(logging.INFO, logger="speko_gateway.close")
+    for encoding in ("pcm_s16le", "opus"):
+        caplog.clear()
+        fake = Relay(mode="bad_type")
+        _, took = await close_on(fake, encoding)
+        assert fake.closed_after_close == [True], encoding
+        [(_, outcome, _)] = outcomes(caplog)
+        assert outcome == "closed" and took < 2, encoding
 
 
 async def test_the_close_bound_must_be_positive():

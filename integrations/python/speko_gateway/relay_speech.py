@@ -24,10 +24,13 @@ import aiohttp
 
 from ._clean_close import (
     CLOSE_TIMEOUT_SECONDS,
+    SOCKET_CLOSE_SECONDS,
     check_close_timeout,
     drain_to_terminal,
     log_close,
-    wait_for_terminal,
+)
+from ._clean_close import (
+    TIMEOUTS as _TIMEOUTS,
 )
 from ._relay_continuation import (
     _RELAY_CODES,
@@ -563,6 +566,9 @@ class RelaySpeechSession:
         # end instead of reading under it.
         self._receiving = False
         self._ended = asyncio.Event()
+        # An owner's clean close is under way (the reader drops trailing
+        # frames); the close reads the socket itself; the close was cut short.
+        self._closing = self._close_owns_receive = self._aborted = False
         self._lock = asyncio.Lock()
         self._finishing = self._closed = self._reading = self._terminal = False
         self._commit_sent_at: float | None = None
@@ -645,48 +651,91 @@ class RelaySpeechSession:
         await self._end(clean=False)
 
     async def _end(self, *, clean: bool) -> None:
-        # One settle for every closer (the first decides clean or abandon);
-        # then each closes the socket itself, which aiohttp makes idempotent.
+        # One settle for every closer: the first decides clean or abandon. An
+        # abandon closes the socket first, which cuts a clean settle short;
+        # a closer that is cancelled still closes it.
         if self._close_task is None:
             self._close_task = asyncio.ensure_future(self._settle(clean))
-        await asyncio.shield(self._close_task)
+        task = self._close_task
+        if not clean:
+            await self._shut(task)
+        try:
+            await asyncio.shield(task)
+        finally:
+            await self._shut(task)
+
+    async def _shut(self, task: asyncio.Future[None]) -> None:
+        if not task.done():
+            # Cut short: whatever the settle reads next is not a clean close.
+            self._aborted = True
         self._closed = True
-        await self._websocket.close()
+        try:
+            await asyncio.wait_for(self._websocket.close(), SOCKET_CLOSE_SECONDS)
+        except (*_TIMEOUTS, ConnectionError, aiohttp.ClientError, RuntimeError):
+            pass
 
     async def _settle(self, clean: bool) -> None:
         started = time.monotonic()
-        outcome = "closed" if self._terminal else "abandoned"
-        if (
-            clean
-            and not self._terminal
-            and not self._finishing
-            and not self._closed
-            and not getattr(self._websocket, "closed", False)
-        ):
-            try:
-                await self._send({"type": "session.close"})
-                if self._receiving:
-                    # The reader owns the receive: it marks the terminal frame.
-                    await wait_for_terminal(self._ended, self._close_timeout)
-                    ended = self._terminal
-                else:
-                    ended = await drain_to_terminal(
-                        self._websocket, self._close_timeout
-                    )
-                outcome = "closed" if ended else "abandoned"
-            except (GatewayError, aiohttp.ClientError, ConnectionError, RuntimeError):
-                outcome = "abandoned"
-        log_close(self.metadata, self._kind, started, outcome)
+        ended = self._terminal
+        try:
+            if (
+                clean
+                and not self._terminal
+                and not self._finishing
+                and not self._closed
+                and not getattr(self._websocket, "closed", False)
+            ):
+                # One deadline over the send lock, the send and the drain.
+                ended = await asyncio.wait_for(self._clean(), self._close_timeout)
+        except Exception:  # noqa: BLE001 - any failure is an abandoned close
+            ended = False
+        finally:
+            outcome = "closed" if ended and not self._aborted else "abandoned"
+            log_close(self.metadata, self._kind, started, outcome)
+
+    async def _clean(self) -> bool:
+        async with self._lock:
+            if self._finishing or self._closed:
+                # finish() got there first: its caller owns the wait.
+                return self._terminal
+            # From here the reader drops what still arrives.
+            self._closing = True
+            await self._websocket.send_json({"type": "session.close"})
+            self._finishing = True
+        while not self._terminal:
+            if self._receiving:
+                # The reader is in a receive: it marks the terminal frame, or
+                # wakes this close when it leaves.
+                self._ended.clear()
+                await self._ended.wait()
+                continue
+            # No reader in a receive (none, or one its consumer holds): this
+            # close reads, and a reader that comes back ends quietly.
+            self._close_owns_receive = True
+            return await drain_to_terminal(self._websocket, self._close_timeout)
+        return True
 
     async def events(self) -> AsyncIterator[CanonicalEvent]:
         if self._reading:
             raise GatewayError(
                 "Relay speech events already have a reader", retryable=False
             )
-        self._reading = self._receiving = True
+        self._reading = True
         try:
-            async for message in self._websocket:
+            messages = self._websocket.__aiter__()
+            while True:
+                if self._close_owns_receive:
+                    return
+                self._receiving = True
+                try:
+                    message = await messages.__anext__()
+                except StopAsyncIteration:
+                    break
+                finally:
+                    self._receiving = False
                 if message.type is aiohttp.WSMsgType.BINARY:
+                    if self._closing:
+                        continue
                     if self._kind != "tts":
                         raise GatewayError(
                             "Relay speech protocol failed", retryable=False
@@ -695,9 +744,14 @@ class RelaySpeechSession:
                     continue
                 payload = _json(message)
                 event = payload["type"]
+                if self._closing and event not in ("error", "session.closed"):
+                    # Our own close: a trailing final, speech.ended, audio.
+                    continue
                 if event == "error":
                     self._terminal = True
                     self._ended.set()
+                    if self._closing:
+                        return
                     raise _error(payload)
                 if event == "session.closed":
                     if not isinstance(payload.get("usage"), dict):
@@ -747,7 +801,7 @@ class RelaySpeechSession:
                     data["audio_start_ms"] = segments[0].get("start_ms")
                     data["audio_end_ms"] = segments[-1].get("end_ms")
                 yield CanonicalEvent(type=_EVENT_NAMES.get(event, event), data=data)
-            if not self._terminal and not self._closed:
+            if not self._terminal and not self._closed and not self._closing:
                 raise GatewayError(
                     "Relay speech ended without final usage", retryable=False
                 )

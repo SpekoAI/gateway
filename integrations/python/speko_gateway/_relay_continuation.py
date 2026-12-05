@@ -75,7 +75,6 @@ from ._clean_close import (
     check_close_timeout,
     drain_to_terminal,
     log_close,
-    wait_for_terminal,
 )
 from .client import CanonicalEvent, GatewayError
 
@@ -359,6 +358,10 @@ class ContinuingSpeechSession:
         self._close_task: asyncio.Future[None] | None = None
         self._receiving = False
         self._reader_done = asyncio.Event()
+        # An owner's clean close is under way (the reader drops trailing
+        # frames and does not reconnect); the close reads the socket itself;
+        # the close was cut short.
+        self._closing = self._close_owns_receive = self._aborted = False
         # The relay's session.closed was read.
         self._terminal = False
         # The default (the caller did not pass auto_reconnect): continue only
@@ -770,11 +773,23 @@ class ContinuingSpeechSession:
         await self._end(clean=False)
 
     async def _end(self, *, clean: bool) -> None:
-        # One settle for every closer (the first decides clean or abandon);
-        # then each closes, as before, with the socket close bounded.
+        # One settle for every closer: the first decides clean or abandon. An
+        # abandon closes first, which cuts a clean settle short; a closer that
+        # is cancelled still closes.
         if self._close_task is None:
             self._close_task = asyncio.ensure_future(self._settle(clean))
-        await asyncio.shield(self._close_task)
+        task = self._close_task
+        if not clean:
+            await self._shut(task)
+        try:
+            await asyncio.shield(task)
+        finally:
+            await self._shut(task)
+
+    async def _shut(self, task: asyncio.Future[None]) -> None:
+        if not task.done():
+            # Cut short: whatever the settle reads next is not a clean close.
+            self._aborted = True
         self._closed = True
         self._input.set()
         if self._dialing is not None:
@@ -785,38 +800,48 @@ class ContinuingSpeechSession:
 
     async def _settle(self, clean: bool) -> None:
         started = time.monotonic()
-        outcome = "closed" if self._terminal else "abandoned"
-        if (
-            clean
-            and not self._terminal
-            and not self._finishing
-            and not self._closed
-            and self._live
-            and not self._recovering
-            and self._fatal is None
-            and not getattr(self._ws, "closed", False)
-        ):
-            try:
-                async with self._lock:
-                    self._finishing = True
-                    self._input.set()
-                    await self._send_control({"type": "session.close"})
-                if self._live:
-                    if self._receiving:
-                        await wait_for_terminal(self._reader_done, self._close_timeout)
-                        ended = self._terminal
-                    else:
-                        ended = await drain_to_terminal(self._ws, self._close_timeout)
-                    outcome = "closed" if ended else "abandoned"
-            except (
-                GatewayError,
-                aiohttp.ClientError,
-                ConnectionError,
-                RuntimeError,
-                *_TIMEOUTS,
+        ended = self._terminal
+        try:
+            if (
+                clean
+                and not self._terminal
+                and not self._finishing
+                and not self._closed
+                and self._live
+                and not self._recovering
+                and self._fatal is None
+                and not getattr(self._ws, "closed", False)
             ):
-                outcome = "abandoned"
-        log_close(self.metadata, "stt", started, outcome)
+                # One deadline over the send lock, the send and the drain.
+                ended = await asyncio.wait_for(self._clean(), self._close_timeout)
+        except Exception:  # noqa: BLE001 - any failure is an abandoned close
+            ended = False
+        finally:
+            outcome = "closed" if ended and not self._aborted else "abandoned"
+            log_close(self.metadata, "stt", started, outcome)
+
+    async def _clean(self) -> bool:
+        async with self._lock:
+            if self._finishing or self._closed or not self._live or self._recovering:
+                # finish() got there first, or the session dropped meanwhile.
+                return self._terminal
+            # From here the reader drops what still arrives and treats the
+            # socket's end as the stream's: no reconnect.
+            self._finishing = self._closing = True
+            self._input.set()
+            await self._ws.send_json({"type": "session.close"})
+        while not self._terminal:
+            if self._receiving:
+                # The reader is in a receive: it marks the terminal frame, or
+                # wakes this close when it leaves.
+                self._reader_done.clear()
+                await self._reader_done.wait()
+                continue
+            # No reader in a receive (none, or one its consumer holds): this
+            # close reads, and a reader that comes back ends quietly.
+            self._close_owns_receive = True
+            return await drain_to_terminal(self._ws, self._close_timeout)
+        return True
 
     # Events ---------------------------------------------------------------
 
@@ -825,7 +850,7 @@ class ContinuingSpeechSession:
             raise GatewayError(
                 "Relay speech events already have a reader", retryable=False
             )
-        self._reading = self._receiving = True
+        self._reading = True
         try:
             while True:
                 cause = "socket_closed"
@@ -834,10 +859,15 @@ class ContinuingSpeechSession:
                 messages = self._ws.__aiter__()
                 try:
                     while True:
+                        if self._close_owns_receive:
+                            return
+                        self._receiving = True
                         try:
                             message = await self._next_message(messages)
                         except StopAsyncIteration:
                             break
+                        finally:
+                            self._receiving = False
                         if message is None:
                             # A write timed out and nothing more arrived.
                             break
@@ -853,6 +883,13 @@ class ContinuingSpeechSession:
                             )
                         payload = _payload(message.data)
                         kind = payload["type"]
+                        if self._closing and kind not in ("error", "session.closed"):
+                            # Our own close: a trailing final, speech.ended.
+                            continue
+                        if kind == "error" and self._closing:
+                            self._terminal = True
+                            self._reader_done.set()
+                            return
                         if kind == "error":
                             # The checked error: a raw code may be any JSON.
                             relay_error = _relay_error(payload)
@@ -888,7 +925,8 @@ class ContinuingSpeechSession:
                 except (aiohttp.ClientError, ConnectionError, *_TIMEOUTS) as error:
                     cause = "socket_error"
                     socket_error = error
-                if self._closed:
+                if self._closed or self._closing:
+                    # Our own close: the socket's end is the stream's.
                     return
                 if self._exact_only and not self._exact_seen:
                     # Not exact: the drop ends the stream as on a plain
