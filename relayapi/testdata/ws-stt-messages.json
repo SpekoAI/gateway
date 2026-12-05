@@ -169,6 +169,41 @@
     "commit_id": "turn-7:a_b.c"
   },
   {
+    "type": "session.configure",
+    "routing": {
+      "mode": "explicit",
+      "provider": "soniox",
+      "model": "stt-rt-v6"
+    },
+    "audio": {
+      "encoding": "pcm_s16le",
+      "sample_rate_hz": 16000,
+      "channels": 1
+    },
+    "language": "en",
+    "turn_events": true
+  },
+  {
+    "type": "session.ready",
+    "request_id": "req_5ef3a4",
+    "route": {
+      "provider": "soniox",
+      "model": "stt-rt-v6",
+      "region": "us-east-1",
+      "attempt_id": "att_1"
+    },
+    "commit_ids": true,
+    "turn_events": true
+  },
+  {
+    "type": "speech.ended",
+    "audio_end_ms": 4180,
+    "received_ms": 4720
+  },
+  {
+    "type": "speech.ended"
+  },
+  {
     "type": "usage.updated",
     "usage": {
       "duration_ms": 5000

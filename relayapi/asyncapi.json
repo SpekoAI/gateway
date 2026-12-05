@@ -83,6 +83,9 @@
               "$ref": "#/components/messages/sttSessionClosed"
             },
             {
+              "$ref": "#/components/messages/sttSpeechEnded"
+            },
+            {
               "$ref": "#/components/messages/wsError"
             }
           ]
@@ -551,6 +554,14 @@
         "summary": "The clean terminal frame carrying final usage.",
         "payload": {
           "$ref": "#/components/schemas/STTSessionClosed"
+        }
+      },
+      "sttSpeechEnded": {
+        "name": "speech.ended",
+        "title": "STT speech.ended",
+        "summary": "The provider's own end of the speaker's turn, sent only to a session whose session.ready granted turn_events.",
+        "payload": {
+          "$ref": "#/components/schemas/STTSpeechEnded"
         }
       },
       "ttsSessionConfigure": {
@@ -1048,6 +1059,10 @@
           },
           "continuation": {
             "$ref": "#/components/schemas/STTContinuation"
+          },
+          "turn_events": {
+            "type": "boolean",
+            "description": "Ask for a speech.ended frame each time the provider itself ends the speaker's turn. Omitted or false: none is sent. session.ready says whether the routed provider gives them."
           }
         },
         "required": [
@@ -1220,6 +1235,10 @@
           "continuation": {
             "type": "boolean",
             "description": "True when the server honours the session.configure continuation ask: timestamps carry the requested audio_offset_ms and finals may carry covered_ms. Absent means the server does not: a client that reconnects must treat the new session as a plain new session with its own timeline. Sent only as true, and only to a session that asked."
+          },
+          "turn_events": {
+            "type": "boolean",
+            "description": "True when the session asked for turn_events and the routed provider ends turns itself, so speech.ended frames follow. Absent means none will, and the client must end turns some other way. Sent only as true, and only to a session that asked."
           }
         },
         "required": [
@@ -1349,6 +1368,34 @@
         "required": [
           "type",
           "usage"
+        ],
+        "additionalProperties": false
+      },
+      "STTSpeechEnded": {
+        "type": "object",
+        "description": "The provider's verdict that the speaker finished a turn (AssemblyAI's end_of_turn, Soniox's <end>, Meta's turn end). The finals of that turn come before it. It answers no input.commit and is not terminal.",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "speech.ended"
+            ]
+          },
+          "audio_end_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Where the provider says the speech ended, on the session's audio timeline. Absent when the provider gives no time."
+          },
+          "received_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "How much of the session's audio the server had sent to the provider when the verdict arrived, on the same timeline. Its difference from audio_end_ms is how long the provider took to decide."
+          }
+        },
+        "required": [
+          "type"
         ],
         "additionalProperties": false
       },

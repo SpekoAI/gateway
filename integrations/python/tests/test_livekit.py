@@ -1934,7 +1934,7 @@ async def test_native_turn_waits_after_a_recovery_that_ends_before_the_first_tim
     from speko_gateway._livekit_native_stt import NativeSpeechStream
 
     stream = SimpleNamespace(recovering=True, continuation_counts=Counter())
-    owner = SimpleNamespace(_conn_options=SimpleNamespace(timeout=0.1))
+    owner = SimpleNamespace(_conn_options=SimpleNamespace(timeout=0.1), _publishing=0, _publish_credit=lambda: 0.0)
 
     async def receive() -> None:
         await asyncio.sleep(0.03)

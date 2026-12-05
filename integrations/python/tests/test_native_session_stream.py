@@ -1,0 +1,314 @@
+"""Native relay STT in session mode: one relay request for the stream, turns from commits."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from contextlib import asynccontextmanager
+
+import aiohttp
+import pytest
+from aiohttp import web
+from livekit import rtc
+from livekit.agents import APIConnectionError, stt, vad
+
+from speko_gateway import RelaySpeechClient
+from speko_gateway.livekit import STT
+
+
+@asynccontextmanager
+async def peer(handler):
+    app = web.Application()
+    app.router.add_get("/v1/{kind}/stream", handler)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        yield f"http://127.0.0.1:{runner.addresses[0][1]}"
+    finally:
+        await runner.cleanup()
+
+
+def audio(samples, value=b"\xff\x0f"):
+    return rtc.AudioFrame(data=value * samples, sample_rate=16000, num_channels=1, samples_per_channel=samples)
+
+
+class ControlledVAD(vad.VAD):
+    """Boundaries come from the test, never from the transcript."""
+
+    def __init__(self):
+        super().__init__(capabilities=vad.VADCapabilities(update_interval=0.02))
+        self.current = None
+        self.frames = asyncio.Queue()
+        self.index = 0
+        self.prefix = []
+
+    def stream(self):
+        self.current = ControlledVADStream(self)
+        return self.current
+
+    def processed(self, value):
+        self.index += value.samples_per_channel
+        self.prefix.append(value)
+        self.emit(vad.VADEventType.INFERENCE_DONE, frames=[value])
+
+    def emit(self, kind, *, frames=None, silence_duration=0.0):
+        assert self.current is not None
+        self.current._event_ch.send_nowait(
+            vad.VADEvent(
+                type=kind,
+                samples_index=self.index,
+                timestamp=self.index / 16000,
+                speech_duration=0.02,
+                silence_duration=silence_duration,
+                frames=list(self.prefix if frames is None else frames),
+            )
+        )
+
+
+class ControlledVADStream(vad.VADStream):
+    async def _main_task(self):
+        async for value in self._input_ch:
+            if not isinstance(value, self._FlushSentinel):
+                await self._vad.frames.put(value)
+
+
+async def push(stream, source, frame):
+    stream.push_frame(frame)
+    await asyncio.wait_for(source.frames.get(), 2)
+    source.processed(frame)
+
+
+def session_stt(client, source):
+    return STT(
+        client,
+        provider="soniox",
+        model="stt-rt-v6",
+        credential_source="managed",
+        turn_vad=source,
+        auto_reconnect=False,
+        session_stream=True,
+    )
+
+
+def ready(**grants):
+    return {
+        "type": "session.ready",
+        "request_id": "session-request",
+        "route": {"provider": "soniox", "model": "stt-rt-v6", "region": "owned", "attempt_id": "att_1"},
+        "commit_ids": True,
+        **grants,
+    }
+
+
+async def next_event(stream):
+    return await asyncio.wait_for(anext(stream), 2)
+
+
+async def test_session_stream_keeps_one_request_and_forms_each_turn_from_its_commit():
+    source = ControlledVAD()
+    connections, configures, sent, controls = [], [], [], []
+
+    async def handle(request):
+        connections.append(request)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        configures.append(await ws.receive_json())
+        await ws.send_json(ready())
+        answers = iter(["first", "second"])  # then the closing commit's empty answer
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                sent.append(len(message.data))
+                continue
+            control = json.loads(message.data)
+            controls.append(control["type"])
+            if control["type"] == "input.commit":
+                await ws.send_json({"type": "transcript.final", "text": next(answers, ""), "commit_id": control["commit_id"]})
+            elif control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = session_stt(client, source)
+        stream = model.stream(manual_turns=True)
+        try:
+            await push(stream, source, audio(320))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            assert (await next_event(stream)).type is stt.SpeechEventType.START_OF_SPEECH
+            source.emit(vad.VADEventType.END_OF_SPEECH)
+            final, end = await next_event(stream), await next_event(stream)
+            assert (final.type, final.alternatives[0].text) == (stt.SpeechEventType.FINAL_TRANSCRIPT, "first")
+            assert end.type is stt.SpeechEventType.END_OF_SPEECH
+
+            # The silence between turns goes to the same request; the next speech opens nothing new.
+            await push(stream, source, audio(320, b"\0\0"))
+            await push(stream, source, audio(320))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            assert (await next_event(stream)).type is stt.SpeechEventType.START_OF_SPEECH
+            source.emit(vad.VADEventType.END_OF_SPEECH)
+            final, end = await next_event(stream), await next_event(stream)
+            assert (final.type, final.alternatives[0].text) == (stt.SpeechEventType.FINAL_TRANSCRIPT, "second")
+            assert end.type is stt.SpeechEventType.END_OF_SPEECH
+
+            stream.end_input()
+            # Nothing was heard after the last turn: the request ends without another.
+            assert [event async for event in stream] == []
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()
+    assert len(connections) == 1
+    assert "turn_events" not in configures[0]
+    # Two turns, then the close finalizes what is left.
+    assert controls == ["input.commit", "input.commit", "input.commit", "session.close"]
+    assert sum(sent) == 3 * 320 * 2
+
+
+async def test_speech_ended_the_relay_did_not_grant_fails_the_session():
+    source = ControlledVAD()
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(ready())
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                await ws.send_json({"type": "speech.ended"})
+        return ws
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = session_stt(client, source)
+        stream = model.stream(manual_turns=True)
+        try:
+            await push(stream, source, audio(320))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            assert (await next_event(stream)).type is stt.SpeechEventType.START_OF_SPEECH
+            with pytest.raises(APIConnectionError) as failure:
+                await asyncio.wait_for(anext(stream), 2)
+            assert failure.value.retryable is False
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"session_stream": True}, "auto_reconnect=False"),
+        ({"session_stream": True, "auto_reconnect": True}, "auto_reconnect=False"),
+    ],
+)
+async def test_session_options_are_refused_before_any_request(options, message):
+    client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url="http://127.0.0.1:9")
+    try:
+        with pytest.raises(ValueError, match=message):
+            STT(client, provider="soniox", model="stt-rt-v6", credential_source="managed", turn_vad=ControlledVAD(), **options)
+    finally:
+        await client.aclose()
+
+
+async def test_session_options_need_the_native_relay():
+    with pytest.raises(ValueError, match="native relay"):
+        STT(object(), provider="soniox", model="stt-rt-v6", session_stream=True, auto_reconnect=False)
+
+
+async def test_a_final_after_the_commits_answer_joins_the_next_turn():
+    source = ControlledVAD()
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(ready())
+        commits = 0
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                continue
+            control = json.loads(message.data)
+            if control["type"] == "input.commit":
+                commits += 1
+                text = {1: "first", 2: "second"}.get(commits, "")
+                await ws.send_json({"type": "transcript.final", "text": text, "commit_id": control["commit_id"]})
+                if commits == 1:
+                    # Sent on the provider's own, right behind the answer.
+                    await ws.send_json({"type": "transcript.final", "text": "after"})
+            elif control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = session_stt(client, source)
+        stream = model.stream(manual_turns=True)
+        try:
+            await push(stream, source, audio(320))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            source.emit(vad.VADEventType.END_OF_SPEECH)
+            first = [await next_event(stream) for _ in range(3)]
+            await push(stream, source, audio(320))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            source.emit(vad.VADEventType.END_OF_SPEECH)
+            second = [await next_event(stream) for _ in range(4)]
+            stream.end_input()
+            assert [event async for event in stream] == []
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()
+    S = stt.SpeechEventType
+    assert [(e.type, e.alternatives[0].text if e.type is S.FINAL_TRANSCRIPT else None) for e in first] == [
+        (S.START_OF_SPEECH, None), (S.FINAL_TRANSCRIPT, "first"), (S.END_OF_SPEECH, None)
+    ]
+    assert [(e.type, e.alternatives[0].text if e.type is S.FINAL_TRANSCRIPT else None) for e in second] == [
+        (S.START_OF_SPEECH, None), (S.FINAL_TRANSCRIPT, "after"), (S.FINAL_TRANSCRIPT, "second"), (S.END_OF_SPEECH, None)
+    ]
+
+
+async def test_a_late_interim_in_vad_commit_mode_does_not_reopen_speech():
+    source = ControlledVAD()
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(ready())
+        commits = 0
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                continue
+            control = json.loads(message.data)
+            if control["type"] == "input.commit":
+                commits += 1
+                await ws.send_json({"type": "transcript.final", "text": "ready" if commits == 1 else "", "commit_id": control["commit_id"]})
+                if commits == 1:
+                    await ws.send_json({"type": "transcript.delta", "text": "uh"})
+            elif control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = session_stt(client, source)
+        stream = model.stream(manual_turns=True)
+        try:
+            await push(stream, source, audio(320))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            source.emit(vad.VADEventType.END_OF_SPEECH)
+            events = [await next_event(stream) for _ in range(4)]
+            stream.end_input()
+            assert [event async for event in stream] == []
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()
+    S = stt.SpeechEventType
+    # The local VAD, not a late interim, opens the next speech interval.
+    assert [e.type for e in events] == [S.START_OF_SPEECH, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH, S.INTERIM_TRANSCRIPT]

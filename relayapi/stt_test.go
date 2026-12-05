@@ -37,6 +37,8 @@ func TestSTTWebSocketFixturesRoundTrip(t *testing.T) {
 			assertGoldenValue[relayapi.STTUsageUpdated](t, name, frame)
 		case string(relayapi.STTEventSessionClosed):
 			assertGoldenValue[relayapi.STTSessionClosed](t, name, frame)
+		case string(relayapi.STTEventSpeechEnded):
+			assertGoldenValue[relayapi.STTSpeechEnded](t, name, frame)
 		case relayapi.ErrorEventType:
 			assertGoldenValue[relayapi.ErrorEvent](t, name, frame)
 		default:
@@ -54,6 +56,7 @@ func TestSTTWebSocketFixturesRoundTrip(t *testing.T) {
 		string(relayapi.STTEventTranscriptFinal),
 		string(relayapi.STTEventUsageUpdated),
 		string(relayapi.STTEventSessionClosed),
+		string(relayapi.STTEventSpeechEnded),
 		relayapi.ErrorEventType,
 	} {
 		if !seen[want] {
@@ -216,6 +219,9 @@ func TestSTTStreamMessageValidation(t *testing.T) {
 		{"delta segment with an end and no start", relayapi.STTTranscriptDelta{Type: relayapi.STTEventTranscriptDelta, Text: "x", Segments: []relayapi.TranscriptDeltaSegment{{Text: "x", EndMS: ms(10)}}}, "segments[0]"},
 		{"delta segment before zero", relayapi.STTTranscriptDelta{Type: relayapi.STTEventTranscriptDelta, Text: "x", Segments: []relayapi.TranscriptDeltaSegment{{Text: "x", StartMS: ms(-1), EndMS: ms(5)}}}, "segments[0]"},
 		{"final with bad segment", relayapi.STTTranscriptFinal{Type: relayapi.STTEventTranscriptFinal, Text: "x", Segments: []relayapi.TranscriptSegment{{StartMS: 10, EndMS: 5}}}, "segments[0]"},
+		{"speech ended with wrong tag", relayapi.STTSpeechEnded{Type: "speech.stopped"}, `got "speech.stopped"`},
+		{"speech ended before zero", relayapi.STTSpeechEnded{Type: relayapi.STTEventSpeechEnded, AudioEndMS: ms(-1)}, "audio_end_ms"},
+		{"speech ended received past the timeline", relayapi.STTSpeechEnded{Type: relayapi.STTEventSpeechEnded, ReceivedMS: ms(relayapi.MaxCoveredMS + 1)}, "received_ms"},
 		{"continuation with of and no offset", func() relayapi.STTSessionConfigure {
 			c := configure
 			c.Continuation = &relayapi.STTContinuation{Of: "req_1"}
@@ -346,6 +352,10 @@ func TestSTTContinuationOnTheWire(t *testing.T) {
 		{"ready continuing", readyContinued, `{"type":"session.ready","request_id":"req_1","route":{"provider":"deepgram","model":"nova-3","region":"eu-west-1","attempt_id":"att_1"},"continuation":true}`},
 		{"plain final", relayapi.STTTranscriptFinal{Type: relayapi.STTEventTranscriptFinal, Text: "hi"}, `{"type":"transcript.final","text":"hi"}`},
 		{"final covered at zero", relayapi.STTTranscriptFinal{Type: relayapi.STTEventTranscriptFinal, Text: "hi", CoveredMS: ms(0)}, `{"type":"transcript.final","text":"hi","covered_ms":0}`},
+		{"configure asking for turn events", func() relayapi.STTSessionConfigure { c := configure; c.TurnEvents = true; return c }(), `{"type":"session.configure","routing":{"mode":"auto","objective":"balanced"},"audio":{"encoding":"pcm_s16le","sample_rate_hz":16000,"channels":1},"turn_events":true}`},
+		{"ready granting turn events", func() relayapi.STTSessionReady { r := ready; r.TurnEvents = true; return r }(), `{"type":"session.ready","request_id":"req_1","route":{"provider":"deepgram","model":"nova-3","region":"eu-west-1","attempt_id":"att_1"},"turn_events":true}`},
+		{"speech ended at zero", relayapi.STTSpeechEnded{Type: relayapi.STTEventSpeechEnded, AudioEndMS: ms(0)}, `{"type":"speech.ended","audio_end_ms":0}`},
+		{"speech ended without times", relayapi.STTSpeechEnded{Type: relayapi.STTEventSpeechEnded}, `{"type":"speech.ended"}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if err := test.value.Validate(); err != nil {

@@ -44,6 +44,9 @@ class LiveKitSpeechEvent:
     # Empty strings mark earlier parts; None preserves standalone event fakes.
     canonical_text: str | None = None
     speaker_segments: tuple[LiveKitSpeechEvent, ...] = ()
+    # The input.commit a relay final answers, "" on a final the provider sent
+    # on its own (and on every other event).
+    commit_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -256,6 +259,11 @@ class LiveKitSTTStream:
         return str(self._session.metadata.get("request_id", ""))
 
     @property
+    def commit_ids(self) -> bool:
+        """True when the relay echoes each commit's id on the final that answers it."""
+        return self._session.metadata.get("commit_ids") is True
+
+    @property
     def session_id(self) -> str:
         """Gateway session identifier, exposed for profiler leg attachment."""
 
@@ -400,6 +408,9 @@ def _speech_events(
         canonical_text=str(data.get("text", ""))
         if event.type == "transcript.final"
         else None,
+        commit_id=data["commit_id"]
+        if event.type == "transcript.final" and isinstance(data.get("commit_id"), str)
+        else "",
     )
     segments = data.get("segments")
     if (
