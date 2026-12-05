@@ -50,12 +50,13 @@ class Relay:
                 continue
             control = json.loads(message.data)["type"]
             self.controls.append(control)
-            if control == "session.close" and self.mode == "answer":
+            if control == "session.close" and self.mode in ("answer", "final_only"):
                 await asyncio.sleep(0.05)
                 await ws.send_json(
                     {"type": "transcript.final", "text": "trailing words"}
                 )
-                await ws.send_json({"type": "speech.ended"})
+                if self.mode == "answer":
+                    await ws.send_json({"type": "speech.ended"})
                 await ws.send_json(
                     {"type": "session.closed", "usage": {"duration_ms": 100}}
                 )
@@ -191,7 +192,7 @@ async def test_a_close_under_a_running_reader_waits_for_its_terminal_frame(caplo
     caplog.set_level(logging.INFO, logger="speko_gateway.close")
     for encoding in ("pcm_s16le", "opus"):
         caplog.clear()
-        fake = Relay()
+        fake = Relay(mode="final_only")
         events: list[str] = []
         async with relay(fake) as origin:
             client = RelaySpeechClient(

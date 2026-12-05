@@ -60,6 +60,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
 import time
 import uuid
 from collections import deque
@@ -783,6 +784,7 @@ class ContinuingSpeechSession:
             and self._live
             and not self._recovering
             and self._fatal is None
+            and not getattr(self._ws, "closed", False)
         ):
             try:
                 async with self._lock:
@@ -917,7 +919,13 @@ class ContinuingSpeechSession:
             # Before the close: a close already waiting on this reader returns.
             self._receiving = False
             self._reader_done.set()
-            await self.aclose()
+            # A stream that failed is not closed cleanly: the relay or the
+            # protocol already ended it. A reader the consumer stopped (a
+            # hang-up cancels it) is, unless a close already decided.
+            failed = sys.exc_info()[0] is not None and not isinstance(
+                sys.exc_info()[1], (asyncio.CancelledError, GeneratorExit)
+            )
+            await (self.abandon() if failed else self.aclose())
 
     async def _next_message(self, messages: Any) -> aiohttp.WSMessage | None:
         """The next message; None once a write on this socket timed out and

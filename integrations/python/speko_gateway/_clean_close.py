@@ -49,12 +49,16 @@ async def drain_to_terminal(
     close. False on the bound or a socket that failed under the read."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
+    messages = websocket.__aiter__()
     while True:
         remaining = deadline - loop.time()
         if remaining <= 0:
             return False
         try:
-            message = await asyncio.wait_for(websocket.receive(), remaining)
+            message = await asyncio.wait_for(messages.__anext__(), remaining)
+        except StopAsyncIteration:
+            # aiohttp ends the iteration at the relay's close.
+            return True
         except _TIMEOUTS:
             return False
         except (aiohttp.ClientError, ConnectionError, RuntimeError):

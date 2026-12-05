@@ -12,6 +12,7 @@ import ipaddress
 import json
 import logging
 import re
+import sys
 import time
 import uuid
 import weakref
@@ -651,7 +652,13 @@ class RelaySpeechSession:
     async def _ending(self, clean: bool) -> None:
         started = time.monotonic()
         outcome = "closed" if self._terminal else "abandoned"
-        if clean and not self._terminal and not self._finishing and not self._closed:
+        if (
+            clean
+            and not self._terminal
+            and not self._finishing
+            and not self._closed
+            and not getattr(self._websocket, "closed", False)
+        ):
             try:
                 await self._send({"type": "session.close"})
                 if self._receiving:
@@ -746,4 +753,10 @@ class RelaySpeechSession:
             # Before the close: a close already waiting on this reader returns.
             self._receiving = False
             self._ended.set()
-            await self.aclose()
+            # A stream that failed is not closed cleanly: the relay or the
+            # protocol already ended it. A reader the consumer stopped (a
+            # hang-up cancels it) is, unless a close already decided.
+            failed = sys.exc_info()[0] is not None and not isinstance(
+                sys.exc_info()[1], (asyncio.CancelledError, GeneratorExit)
+            )
+            await (self.abandon() if failed else self.aclose())
