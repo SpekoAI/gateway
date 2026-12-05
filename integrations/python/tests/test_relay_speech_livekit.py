@@ -5392,7 +5392,15 @@ async def test_stt_turns_commit_a_bound_turn_while_the_local_vad_still_hears_spe
                 await ws.close()
         return ws
 
+    finals = []
+
     class OwnedAgent(Agent):
+        async def stt_node(self, audio, settings):
+            async for event in Agent.default.stt_node(self, audio, settings):
+                if event.type is stt.SpeechEventType.FINAL_TRANSCRIPT:
+                    finals.extend(event.alternatives)
+                yield event
+
         async def on_user_turn_completed(self, turn_ctx, new_message):
             turns.put_nowait(new_message.text_content)
 
@@ -5418,6 +5426,8 @@ async def test_stt_turns_commit_a_bound_turn_while_the_local_vad_still_hears_spe
             # diarized final keeps its canonical text.
             assert await asyncio.wait_for(turns.get(), 3) == "你好"
             assert not model._native_failed
+            # Each speaker's part keeps its label.
+            assert {data.provider_speaker_id for data in finals} >= {"A", "B"}
         finally:
             await audio.frames.put(None)
             await session.aclose()

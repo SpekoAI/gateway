@@ -501,7 +501,13 @@ async def test_dropped_provider_turn_closes_its_speech_without_a_final():
 
     async with peer(handle) as origin:
         client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
-        model = session_stt(client, source, stt_turns=True, drop_final=lambda text, final=True: text == "echo")
+        def answered(text, final=True):
+            # Already answered when handed over: it counts at once.
+            verdict = asyncio.get_running_loop().create_future()
+            verdict.set_result(text == "echo")
+            return verdict
+
+        model = session_stt(client, source, stt_turns=True, drop_final=answered)
         stream = model.stream(manual_turns=True)
         try:
             await push(stream, source, audio(8000))

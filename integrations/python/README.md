@@ -612,6 +612,9 @@ The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
 - Limit: when the route does not grant it, the first `START_OF_SPEECH`
   waits for `session.ready`.
 - A `speech.ended` the Router did not grant fails the stream.
+- Limit, in every native mode: audio reaches the Router only after the local
+  VAD has analysed it. A VAD that does not pad idle input can hold its last
+  half window from the provider until more audio arrives.
 - `received_ms` on `speech.ended` is the relay's measurement. Turns are
   timed from `audio_end_ms` only.
 - The last part of each provider final carries the whole text as
