@@ -686,7 +686,7 @@ class RelaySpeechSession:
                 await self._shut(task)
 
     async def _shut(self, task: asyncio.Future[None]) -> None:
-        if not task.done():
+        if not task.done() and not self._terminal:
             # Cut short: whatever the settle reads next is not a clean close.
             self._aborted = True
         self._closed = True
@@ -774,6 +774,10 @@ class RelaySpeechSession:
                     break
                 finally:
                     self._receiving = False
+                    # Wake a close waiting on this reader: if the reader now
+                    # yields to a consumer that is not reading, the close
+                    # takes the receive instead of waiting out its bound.
+                    self._ended.set()
                 if message.type is aiohttp.WSMsgType.BINARY:
                     if self._closing:
                         continue
