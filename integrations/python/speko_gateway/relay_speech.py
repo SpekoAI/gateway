@@ -574,6 +574,10 @@ class RelaySpeechSession:
         # An owner's clean close is under way (the reader drops trailing
         # frames); the close reads the socket itself; the close was cut short.
         self._closing = self._close_owns_receive = self._aborted = False
+        # The relay failed the stream (an error frame): never a clean close.
+        self._failed = False
+        # The one socket close every closer joins.
+        self._shut_task: asyncio.Future[None] | None = None
         self._lock = asyncio.Lock()
         self._finishing = self._closed = self._reading = self._terminal = False
         self._commit_sent_at: float | None = None
@@ -680,6 +684,12 @@ class RelaySpeechSession:
         self._closed = True
         # Wake a settle waiting on the reader: an abort does not wait.
         self._ended.set()
+        # One socket close, which a cancelled closer does not cut short.
+        if self._shut_task is None:
+            self._shut_task = asyncio.ensure_future(self._close_socket())
+        await asyncio.shield(self._shut_task)
+
+    async def _close_socket(self) -> None:
         try:
             await asyncio.wait_for(self._websocket.close(), SOCKET_CLOSE_SECONDS)
         except (*_TIMEOUTS, ConnectionError, aiohttp.ClientError, RuntimeError):
@@ -777,6 +787,7 @@ class RelaySpeechSession:
                     self._ended.set()
                     if self._closing:
                         return
+                    self._failed = True
                     raise _error(payload)
                 if event == "session.closed":
                     if not isinstance(payload.get("usage"), dict):
@@ -839,12 +850,13 @@ class RelaySpeechSession:
             # cancel). A stream that failed is not closed cleanly: the relay or
             # the protocol already ended it. One that ended closes as before.
             error = sys.exc_info()[1]
+            stopped = isinstance(error, (asyncio.CancelledError, GeneratorExit))
             if self._close_task is not None:
                 # A close is under way: its closer owns the socket.
                 pass
-            elif self._terminal:
+            elif self._failed or (error is not None and not stopped):
+                await self.abandon()
+            elif self._terminal or error is None:
                 # The relay ended the stream, even if the consumer stopped at
                 # its last event: close, with nothing left to wait for.
                 await self.aclose()
-            elif not isinstance(error, (asyncio.CancelledError, GeneratorExit)):
-                await (self.abandon() if error is not None else self.aclose())

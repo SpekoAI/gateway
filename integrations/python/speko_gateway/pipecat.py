@@ -843,6 +843,14 @@ class SpekoTTSService(PipecatTTSService):
         except (GatewayError, OSError, asyncio.TimeoutError, TimeoutError):
             if isinstance(self._client, RelaySpeechClient):
                 self._native_failed = True
+        finally:
+            # Even when this handler is cancelled, the stream and its audio
+            # reader are still shut.
+            await self._shut_state(context_id, state, interrupted=interrupted)
+
+    async def _shut_state(
+        self, context_id: str, state: _TTSContextState, *, interrupted: bool
+    ) -> None:
         try:
             # An interrupted utterance is aborted, not settled: no
             # session.close, no wait for the relay's terminal frame.

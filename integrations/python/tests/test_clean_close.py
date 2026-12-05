@@ -35,6 +35,8 @@ class Relay:
     controls: list[str] = field(default_factory=list)
     closed_after_close: list[bool] = field(default_factory=list)
     connections: int = 0
+    # The last commit's id, which the trailing final answers.
+    commit_id: str | None = None
 
     async def handle(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
@@ -46,6 +48,7 @@ class Relay:
             "request_id": "req_clean_close",
             "route": {"provider": "fixture", "model": "fixture-model", "region": "r1"},
             "turn_events": True,
+            "commit_ids": True,
         }
         if isinstance(configure.get("continuation"), dict):
             ready["continuation"] = True
@@ -55,8 +58,11 @@ class Relay:
         async for message in ws:
             if message.type is not aiohttp.WSMsgType.TEXT:
                 continue
-            control = json.loads(message.data)["type"]
+            frame = json.loads(message.data)
+            control = frame["type"]
             self.controls.append(control)
+            if control == "input.commit":
+                self.commit_id = frame.get("commit_id")
             if control == "session.close" and self.mode == "drop":
                 await ws.close()
                 break
@@ -71,9 +77,10 @@ class Relay:
                 "early",
             ):
                 await asyncio.sleep(0.05)
-                await ws.send_json(
-                    {"type": "transcript.final", "text": "trailing words"}
-                )
+                final = {"type": "transcript.final", "text": "trailing words"}
+                if self.commit_id is not None:
+                    final["commit_id"] = self.commit_id
+                await ws.send_json(final)
                 if self.mode != "final_only":
                     await ws.send_json({"type": "speech.ended"})
                 await ws.send_json(
@@ -241,6 +248,8 @@ async def test_a_close_under_a_running_reader_drops_the_trailing_frames(caplog):
                     await client.aclose()
             case = (mode, encoding)
             assert fake.controls == ["input.commit", "session.close"], case
+            # The commit carried an id, so it was pending when the close began.
+            assert fake.commit_id is not None, case
             assert "transcript.final" not in events, (case, events)
             assert "speech.ended" not in events, (case, events)
             assert "session.closed" in events, (case, events)

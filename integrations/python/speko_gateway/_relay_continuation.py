@@ -362,6 +362,10 @@ class ContinuingSpeechSession:
         # frames and does not reconnect); the close reads the socket itself;
         # the close was cut short.
         self._closing = self._close_owns_receive = self._aborted = False
+        # The reader failed the stream: never a clean close.
+        self._failed = False
+        # The one socket close every closer joins.
+        self._shut_task: asyncio.Future[None] | None = None
         # The relay's session.closed was read.
         self._terminal = False
         # The default (the caller did not pass auto_reconnect): continue only
@@ -802,7 +806,10 @@ class ContinuingSpeechSession:
             self._dialing.cancel()
         if self._drainer is not None:
             self._drainer.cancel()
-        await self._close_socket(self._ws)
+        # One socket close, which a cancelled closer does not cut short.
+        if self._shut_task is None:
+            self._shut_task = asyncio.ensure_future(self._close_socket(self._ws))
+        await asyncio.shield(self._shut_task)
 
     async def _settle(self, clean: bool) -> None:
         started = time.monotonic()
@@ -899,6 +906,9 @@ class ContinuingSpeechSession:
                                 aiohttp.WSMsgType.CLOSING,
                             ):
                                 break
+                            if self._closing:
+                                # A trailing binary frame: dropped too.
+                                continue
                             raise GatewayError(
                                 "Relay speech protocol failed", retryable=False
                             )
@@ -984,7 +994,7 @@ class ContinuingSpeechSession:
             # Whatever ends the stream, every commit still waiting is answered,
             # except where the default ends a stream that is not exact: there
             # the error alone ends it, as on a plain session.
-            self._ended = True
+            self._ended = self._failed = True
             if not (self._exact_only and not self._exact_seen):
                 for event in self._fail_pending(
                     str(getattr(error, "code", "") or "stream_failed")
@@ -1000,15 +1010,17 @@ class ContinuingSpeechSession:
             # cancel). A stream that failed is not closed cleanly: the relay or
             # the protocol already ended it. One that ended closes as before.
             error = sys.exc_info()[1]
+            stopped = isinstance(error, (asyncio.CancelledError, GeneratorExit))
             if self._close_task is not None:
                 # A close is under way: its closer owns the socket.
                 pass
-            elif self._terminal:
+            elif self._failed or (error is not None and not stopped):
+                # Also a consumer that stopped at a failure's last event.
+                await self.abandon()
+            elif self._terminal or error is None:
                 # The relay ended the stream, even if the consumer stopped at
                 # its last event: close, with nothing left to wait for.
                 await self.aclose()
-            elif not isinstance(error, (asyncio.CancelledError, GeneratorExit)):
-                await (self.abandon() if error is not None else self.aclose())
 
     async def _next_message(self, messages: Any) -> aiohttp.WSMessage | None:
         """The next message; None once a write on this socket timed out and

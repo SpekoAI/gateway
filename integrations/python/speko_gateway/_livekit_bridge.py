@@ -215,6 +215,12 @@ class LiveKitTTSStream:
     async def aclose(self) -> None:
         await self._session.aclose()
 
+    async def abandon(self) -> None:
+        """Close with no session.close and no wait (a relay session's
+        abandon); a session without one closes as before."""
+        abandon = getattr(self._session, "abandon", None)
+        await (abandon() if abandon is not None else self._session.aclose())
+
     async def events(self) -> AsyncIterator[LiveKitTTSEvent]:
         async for event in self._session.events():
             if event.type == "error":
