@@ -64,8 +64,9 @@ async def drain_to_terminal(
         try:
             message = await asyncio.wait_for(messages.__anext__(), remaining)
         except StopAsyncIteration:
-            # aiohttp ends the iteration at the relay's close.
-            return True
+            # aiohttp ends the iteration at any close: only the relay's own
+            # normal close (1000) ends the stream; a drop (1006) does not.
+            return getattr(websocket, "close_code", None) == 1000
         except TIMEOUTS:
             return False
         except (aiohttp.ClientError, ConnectionError, RuntimeError):
@@ -79,12 +80,10 @@ async def drain_to_terminal(
             if isinstance(kind, str) and kind in _TERMINAL:
                 return True
             continue
-        if message.type in (
-            aiohttp.WSMsgType.CLOSE,
-            aiohttp.WSMsgType.CLOSING,
-            aiohttp.WSMsgType.CLOSED,
-        ):
-            return True
+        if message.type is aiohttp.WSMsgType.CLOSE:
+            return message.data == 1000
+        if message.type in (aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
+            return False
         if message.type is aiohttp.WSMsgType.ERROR:
             return False
         # BINARY: audio nobody reads any more.

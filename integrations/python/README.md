@@ -539,36 +539,45 @@ Stream continuation (STT):
 
 How a relay speech stream closes:
 
-- `aclose()` ends a relay STT or TTS stream cleanly. Unless `finish()`
-  already sent `session.close`, it sends it, keeps reading (and drops) what
-  still arrives (a trailing final, `speech.ended`), and closes the socket
-  once the relay's `session.closed`, error frame or own close arrives. The
-  edge settles a report-billed stream from its connector's report, and a
-  socket closed before that report loses it.
+This covers a continuing relay STT stream: 16-bit PCM STT, the default
+`auto_reconnect`. Plain relay sessions (TTS, other encodings,
+`auto_reconnect=False`) still close the socket at once, as before.
+
+- `aclose()` ends the stream cleanly. Unless `finish()` already sent
+  `session.close`, it sends it, keeps reading what still arrives (a
+  trailing final) and drops it, and closes the socket once the relay sends
+  `session.closed`, an error frame or a normal close (1000). The edge
+  settles a report-billed stream from its connector's report, and a socket
+  closed before that report loses it.
 - The wait is bounded by `RelaySpeechClient(close_timeout=3.5)`, one
   deadline over the send and the read. Past it the socket is closed anyway
   and the stream's receipt may stay pending. The socket close itself is
   bounded at 1 s, so one stream's close takes at most 3.5 + 1 = 4.5 s,
   inside an agent worker's 5 s call teardown.
-- A running `events()` reader drops what arrives after the close
-  (it never yields a trailing final) and does not reconnect when the relay
-  closes the socket. A consumer that calls `aclose()` inside its loop is
-  not kept waiting: the close reads to the terminal frame itself.
-- A closer that is cancelled still closes the socket; the outcome is
-  `abandoned`.
+- A running `events()` reader drops what arrives after the close (it
+  never yields a trailing final) and does not reconnect when the relay
+  closes the socket.
+- A closer that is cancelled still closes the socket, and the outcome is
+  `abandoned`. So is a connection that drops (1006) before the terminal
+  frame.
 - A caller that called `finish()` itself owns the wait: `aclose()` then
   closes at once.
 - `abandon()` closes the socket at once with no `session.close`, for a
-  stream this client no longer owns (a takeover). It cuts short a clean
-  close already under way. `cancel()` on STT and Pipecat's TTS
-  interruption abandon too.
+  stream this client no longer owns (a takeover's seal). It cuts short a
+  clean close already under way. `cancel()` abandons too.
 - Each close logs one line on the `speko_gateway.close` logger, with
   `provider`, `kind`, `close_wait_ms`, `outcome` (`closed` or
   `abandoned`) and `reason`.
-- Known limit: `aclose()` on a continuing STT stream that is reconnecting
-  (after a drop, before the replay has caught up) abandons the replacement
-  socket with no `session.close`, so that receipt is left to the edge's 2 s
-  departure wait. The log line says `outcome=abandoned reason=replay`.
+- Do not call `aclose()` from inside the stream's own `events()` loop.
+  Stop the reader first, as the LiveKit native STT stream does: it cancels
+  its receiver before it closes the relay stream
+  (`_livekit_native_stt.py`, pinned by a test). A close from inside the
+  loop, at a yield, can wait out the bound or deliver a final after the
+  close.
+- Known limit: `aclose()` on a stream that is reconnecting (after a drop,
+  before the replay has caught up) abandons the replacement socket with no
+  `session.close`, so that receipt is left to the edge's 2 s departure
+  wait. The log line says `outcome=abandoned reason=replay`.
 
 How LiveKit STT behaves:
 

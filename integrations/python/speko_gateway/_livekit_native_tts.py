@@ -103,11 +103,9 @@ class _Conn:
         """Cancel the utterance in flight if asked, then close and await the terminal frame."""
         if self.idle_timer is not None:
             self.idle_timer.cancel()
-        clean = False
         if not self.dead:
             try:
                 await asyncio.wait_for(self._end(cancel=cancel), _CLOSE_GRACE)
-                clean = True
             except asyncio.TimeoutError:
                 # The abrupt close below ends the stream without its usage report.
                 _logger.warning(
@@ -118,15 +116,8 @@ class _Conn:
                 )
             except _CLOSE_ERRORS:
                 _logger.debug("Speko Gateway TTS stream did not close cleanly")
-        # Past the grace (or on a dead stream) abort: a second clean close
-        # would wait its own bound on top of the grace.
-        close = (
-            self.stream.aclose
-            if clean
-            else getattr(self.stream, "abandon", self.stream.aclose)
-        )
         try:
-            await close()
+            await self.stream.aclose()
         except _CLOSE_ERRORS:
             _logger.debug("Speko Gateway TTS stream did not close cleanly")
         self.reader.cancel()

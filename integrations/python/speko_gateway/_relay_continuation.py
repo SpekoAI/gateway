@@ -830,6 +830,7 @@ class ContinuingSpeechSession:
                 and self._live
                 and not self._recovering
                 and self._fatal is None
+                and not self._failed
                 and not getattr(self._ws, "closed", False)
             ):
                 # One deadline over the send lock, the send and the drain.
