@@ -240,7 +240,7 @@ async def test_a_close_under_a_running_reader_drops_the_trailing_frames(caplog):
                 finally:
                     await client.aclose()
             case = (mode, encoding)
-            assert fake.controls == ["session.close"], case
+            assert fake.controls == ["input.commit", "session.close"], case
             assert "transcript.final" not in events, (case, events)
             assert "speech.ended" not in events, (case, events)
             assert "session.closed" in events, (case, events)
@@ -253,7 +253,8 @@ async def test_a_consumer_that_stops_at_session_closed_still_closes_the_socket(
     caplog.set_level(logging.INFO, logger="speko_gateway.close")
     for encoding in ("pcm_s16le", "opus"):
         caplog.clear()
-        fake = Relay()
+        # No speech.ended: a continuing stream has no turn events.
+        fake = Relay(mode="final_only")
         async with relay(fake) as origin:
             client = RelaySpeechClient(
                 api_key="sk_speko_agent_fixture", session_id=SESSION, base_url=origin
