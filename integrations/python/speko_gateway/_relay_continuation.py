@@ -728,7 +728,8 @@ class ContinuingSpeechSession:
         raise ValueError("Text commit requires TTS")
 
     async def cancel(self) -> None:
-        await self.aclose()
+        # An abort, as on the plain session: no session.close.
+        await self.abandon()
 
     async def finish(self) -> None:
         async with self._lock:
