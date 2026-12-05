@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -401,9 +402,10 @@ type sttStream struct {
 	turnID         int64
 	lastPartial    string
 	currentSpeaker string
-	// endedTurn is the turn end Meta's speechEnd announced, held until the
-	// turn's final is out (speechComplete follows speechEnd on the wire).
-	endedTurn *pendingEnd
+	// endedTurns are the turn ends Meta's speechEnd announced, in arrival
+	// order, each held until its own turn's final is out: speechComplete
+	// follows speechEnd on the wire, and Meta may start the next turn first.
+	endedTurns []pendingEnd
 
 	terminalMu  sync.Mutex
 	terminalErr error
@@ -697,10 +699,12 @@ func (s *sttStream) session() string {
 
 // serverMessage is the union of every frame the socket sends: the
 // acknowledgement (sessionId alone) and the typed events.
-// pendingEnd is a speechEnd frame waiting for its turn's final.
+// pendingEnd is a speechEnd waiting for its turn's final: the turn it ends,
+// and its event data built on arrival (position, speaker) and raw frame.
 type pendingEnd struct {
-	message serverMessage
-	raw     []byte
+	turnID int64
+	data   json.RawMessage
+	raw    []byte
 }
 
 type serverMessage struct {
@@ -723,6 +727,8 @@ func (s *sttStream) readLoop() {
 		// out the setup timeout, which is how the Gemini socket behaved.
 		_, payload, err := s.conn.Read(s.ctx)
 		if err != nil {
+			// A turn end Meta announced is not lost with the socket.
+			s.emitTurnEndsBefore(math.MaxInt64)
 			s.finish(err)
 			return
 		}
@@ -766,9 +772,6 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 		s.settleSetup(err)
 		s.emit(runtimepkg.ProviderEvent{Err: err})
 	case eventSpeechStart:
-		// A turn Meta ended but never completed still gets its end, before
-		// the next turn starts.
-		s.emitTurnEnd()
 		s.turnMu.Lock()
 		s.turnID = message.TurnID
 		s.lastPartial = ""
@@ -783,8 +786,9 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 	case eventSpeechEnd:
 		// Held until the turn's final: a client that ends its turn on
 		// speech.ended takes the finals that came before it.
+		data := s.turnData(message, map[string]any{"reason": "end_of_turn"})
 		s.turnMu.Lock()
-		s.endedTurn = &pendingEnd{message: message, raw: append([]byte(nil), raw...)}
+		s.endedTurns = append(s.endedTurns, pendingEnd{turnID: s.messageTurn(message), data: data, raw: append([]byte(nil), raw...)})
 		s.turnMu.Unlock()
 	case eventSpeechComplete:
 		s.flushTurn(message, raw)
@@ -798,12 +802,12 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 // a service that sends one anyway is marking the turn's end and is honored
 // as such rather than dropped.
 func (s *sttStream) handleTranscript(message serverMessage, raw []byte) {
-	text := strings.TrimSpace(message.Transcript)
-	if text == "" {
-		return
-	}
 	if message.Final {
 		s.flushTurn(message, raw)
+		return
+	}
+	text := strings.TrimSpace(message.Transcript)
+	if text == "" {
 		return
 	}
 	s.turnMu.Lock()
@@ -819,6 +823,11 @@ func (s *sttStream) handleTranscript(message serverMessage, raw []byte) {
 // caller.
 func (s *sttStream) flushTurn(message serverMessage, raw []byte) {
 	s.turnMu.Lock()
+	turn := s.messageTurn(message)
+	s.turnMu.Unlock()
+	// An earlier turn Meta ended but never completed gets its end first.
+	s.emitTurnEndsBefore(turn)
+	s.turnMu.Lock()
 	text := strings.TrimSpace(message.Transcript)
 	if text == "" {
 		text = s.lastPartial
@@ -828,7 +837,7 @@ func (s *sttStream) flushTurn(message serverMessage, raw []byte) {
 	if text != "" {
 		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventTranscriptFinal, Data: s.transcriptData(text, true, message), Extensions: extension(raw)})
 	}
-	s.emitTurnEnd()
+	s.emitTurnEndsBefore(turn + 1)
 	// The speaker label belongs to the turn that just ended, whether or not it
 	// carried text: a silent diarized turn must not lend its label to the next.
 	s.turnMu.Lock()
@@ -836,18 +845,34 @@ func (s *sttStream) flushTurn(message serverMessage, raw []byte) {
 	s.turnMu.Unlock()
 }
 
-// emitTurnEnd publishes the held speechEnd, if any, as speech.ended at
+// messageTurn is the turn a frame names, else the current one. turnMu held.
+func (s *sttStream) messageTurn(message serverMessage) int64 {
+	if message.TurnID != 0 {
+		return message.TurnID
+	}
+	return s.turnID
+}
+
+// emitTurnEndsBefore publishes, in arrival order, the held turn ends of every
+// turn before `turn` as speech.ended, each with the data its speechEnd had:
 // speechEnd's own position, so the provider's delay stays measured from where
 // Meta said the speech ended.
-func (s *sttStream) emitTurnEnd() {
+func (s *sttStream) emitTurnEndsBefore(turn int64) {
 	s.turnMu.Lock()
-	ended := s.endedTurn
-	s.endedTurn = nil
-	s.turnMu.Unlock()
-	if ended == nil {
-		return
+	var ready []pendingEnd
+	kept := s.endedTurns[:0]
+	for _, ended := range s.endedTurns {
+		if ended.turnID < turn {
+			ready = append(ready, ended)
+		} else {
+			kept = append(kept, ended)
+		}
 	}
-	s.emit(runtimepkg.ProviderEvent{Type: protocol.EventSpeechEnded, Data: s.turnData(ended.message, map[string]any{"reason": "end_of_turn"}), Extensions: extension(ended.raw)})
+	s.endedTurns = kept
+	s.turnMu.Unlock()
+	for _, ended := range ready {
+		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventSpeechEnded, Data: ended.data, Extensions: extension(ended.raw)})
+	}
 }
 
 func (s *sttStream) transcriptData(text string, isFinal bool, message serverMessage) json.RawMessage {

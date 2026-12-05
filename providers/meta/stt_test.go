@@ -438,9 +438,9 @@ func TestTranscribeFallsBackToTheLastPartialAndSuppressesEmptyTurns(t *testing.T
 }
 
 // A speechEnd whose turn never completes still ends its turn: its
-// speech.ended comes once, before the next turn starts, and the next turn's
-// final has no end of its own unless Meta sends one.
-func TestTranscribeEndsAnUncompletedTurnBeforeTheNext(t *testing.T) {
+// speech.ended comes before a later turn's final, and that final has no end
+// of its own unless Meta sends one.
+func TestTranscribeEndsAnUncompletedTurnBeforeALaterFinal(t *testing.T) {
 	t.Parallel()
 	fake := newFakeRealtime(t,
 		`{"type":"speechStart","turnId":1,"audioProcessedMs":100}`,
@@ -456,14 +456,142 @@ func TestTranscribeEndsAnUncompletedTurnBeforeTheNext(t *testing.T) {
 	events := expectEvents(t, stream, ctx, []protocol.EventType{
 		protocol.EventSessionReady, protocol.EventUsageObserved,
 		protocol.EventSpeechStarted, protocol.EventTranscriptDelta,
-		protocol.EventSpeechEnded, protocol.EventSpeechStarted,
+		protocol.EventSpeechStarted, protocol.EventSpeechEnded,
 		protocol.EventTranscriptFinal,
 	})
-	if data := eventData(t, events[4]); data["turn_id"] != float64(1) || data["audio_end_ms"] != float64(500) {
+	if data := eventData(t, events[5]); data["turn_id"] != float64(1) || data["audio_end_ms"] != float64(500) {
 		t.Fatalf("speech.ended = %v, want turn 1 at 500 ms", data)
 	}
 	if data := eventData(t, events[6]); data["turn_id"] != float64(2) || data["text"] != "Go on." {
 		t.Fatalf("final = %v", data)
+	}
+}
+
+// Meta may start a turn before it completes the one before: each turn's end
+// still follows that turn's own final, whichever order the ends arrive in.
+func TestTranscribeKeepsOverlappingTurnsApart(t *testing.T) {
+	t.Parallel()
+	for name, frames := range map[string][]string{
+		"second end after first completion": {
+			`{"type":"speechStart","turnId":1,"audioProcessedMs":100}`,
+			`{"type":"speechEnd","turnId":1,"audioProcessedMs":500}`,
+			`{"type":"speechStart","turnId":2,"audioProcessedMs":700}`,
+			`{"type":"speechComplete","turnId":1,"transcript":"Yes.","audioProcessedMs":800}`,
+			`{"type":"speechEnd","turnId":2,"audioProcessedMs":1200}`,
+			`{"type":"speechComplete","turnId":2,"transcript":"No.","audioProcessedMs":1300}`,
+		},
+		"second end before first completion": {
+			`{"type":"speechStart","turnId":1,"audioProcessedMs":100}`,
+			`{"type":"speechEnd","turnId":1,"audioProcessedMs":500}`,
+			`{"type":"speechStart","turnId":2,"audioProcessedMs":700}`,
+			`{"type":"speechEnd","turnId":2,"audioProcessedMs":1200}`,
+			`{"type":"speechComplete","turnId":1,"transcript":"Yes.","audioProcessedMs":1250}`,
+			`{"type":"speechComplete","turnId":2,"transcript":"No.","audioProcessedMs":1300}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fake := newFakeRealtime(t, frames...)
+			stream, ctx := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+			if err := stream.WriteAudio(ctx, []byte("pcm")); err != nil {
+				t.Fatalf("WriteAudio: %v", err)
+			}
+			events := expectEvents(t, stream, ctx, []protocol.EventType{
+				protocol.EventSessionReady, protocol.EventUsageObserved,
+				protocol.EventSpeechStarted, protocol.EventSpeechStarted,
+				protocol.EventTranscriptFinal, protocol.EventSpeechEnded,
+				protocol.EventTranscriptFinal, protocol.EventSpeechEnded,
+			})
+			for index, want := range map[int]map[string]any{
+				4: {"text": "Yes.", "turn_id": float64(1)},
+				5: {"turn_id": float64(1), "audio_end_ms": float64(500)},
+				6: {"text": "No.", "turn_id": float64(2)},
+				7: {"turn_id": float64(2), "audio_end_ms": float64(1200)},
+			} {
+				data := eventData(t, events[index])
+				for key, value := range want {
+					if data[key] != value {
+						t.Fatalf("event %d %s = %v, want %s %v", index, events[index].Type, data, key, value)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Two speechEnds for one turn both go out, in order, after its final; an
+// end keeps the speaker it was announced with.
+func TestTranscribeKeepsEveryEndOfATurn(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t,
+		`{"type":"speechStart","turnId":1,"audioProcessedMs":100}`,
+		`{"type":"speaker","label":"A","audioProcessedMs":200}`,
+		`{"type":"speechEnd","turnId":1,"audioProcessedMs":500}`,
+		`{"type":"speaker","label":"B","audioProcessedMs":550}`,
+		`{"type":"speechEnd","turnId":1,"audioProcessedMs":600}`,
+		`{"type":"speechComplete","turnId":1,"transcript":"Done.","audioProcessedMs":700}`,
+	)
+	request := realtimeRequest(fake.endpoint())
+	diarize := true
+	request.Options.STT = &protocol.SttOptions{Diarization: &diarize}
+	stream, ctx := openRealtime(t, fake, request)
+	if err := stream.WriteAudio(ctx, []byte("pcm")); err != nil {
+		t.Fatalf("WriteAudio: %v", err)
+	}
+	events := expectEvents(t, stream, ctx, []protocol.EventType{
+		protocol.EventSessionReady, protocol.EventUsageObserved,
+		protocol.EventSpeechStarted, protocol.EventTranscriptFinal,
+		protocol.EventSpeechEnded, protocol.EventSpeechEnded,
+	})
+	if data := eventData(t, events[4]); data["audio_end_ms"] != float64(500) || data["speaker"] != "A" {
+		t.Fatalf("first end = %v, want 500 ms by speaker A", data)
+	}
+	if data := eventData(t, events[5]); data["audio_end_ms"] != float64(600) || data["speaker"] != "B" {
+		t.Fatalf("second end = %v, want 600 ms by speaker B", data)
+	}
+}
+
+// An empty final-flagged transcript completes its turn: the last partial is
+// its final and its end follows.
+func TestTranscribeEmptyFlaggedFinalCompletesTheTurn(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t,
+		`{"type":"speechStart","turnId":1,"audioProcessedMs":100}`,
+		`{"type":"transcript","transcript":"yes","final":false,"audioProcessedMs":300}`,
+		`{"type":"speechEnd","turnId":1,"audioProcessedMs":400}`,
+		`{"type":"transcript","transcript":" ","final":true,"audioProcessedMs":500}`,
+	)
+	stream, ctx := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+	if err := stream.WriteAudio(ctx, []byte("pcm")); err != nil {
+		t.Fatalf("WriteAudio: %v", err)
+	}
+	events := expectEvents(t, stream, ctx, []protocol.EventType{
+		protocol.EventSessionReady, protocol.EventUsageObserved,
+		protocol.EventSpeechStarted, protocol.EventTranscriptDelta,
+		protocol.EventTranscriptFinal, protocol.EventSpeechEnded,
+	})
+	if data := eventData(t, events[4]); data["text"] != "yes" {
+		t.Fatalf("final = %v, want the last partial", data)
+	}
+}
+
+// A turn end Meta announced is not lost when the service hangs up before
+// that turn completes.
+func TestTranscribeReleasesAnEndHeldAtClose(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t)
+	fake.closingReplies = []string{`{"type":"speechEnd","turnId":1,"audioProcessedMs":4000}`}
+	stream, ctx := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+	if err := stream.WriteAudio(ctx, []byte("pcm")); err != nil {
+		t.Fatalf("WriteAudio: %v", err)
+	}
+	expectEvents(t, stream, ctx, []protocol.EventType{protocol.EventSessionReady, protocol.EventUsageObserved})
+	if err := stream.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	events := expectEvents(t, stream, ctx, []protocol.EventType{protocol.EventSpeechEnded})
+	if data := eventData(t, events[0]); data["turn_id"] != float64(1) || data["audio_end_ms"] == nil {
+		t.Fatalf("speech.ended = %v, want turn 1 with its position", data)
 	}
 }
 
