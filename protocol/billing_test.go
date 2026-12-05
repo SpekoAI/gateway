@@ -105,7 +105,7 @@ func TestBillingServedModel(t *testing.T) {
 	if err := served.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{" ", "universal-3-5-pro", strings.Repeat("m", 257)} {
+	for _, bad := range []string{" ", "universal-3-5-pro", strings.Repeat("m", 257), "bad\xff"} {
 		invalid := op.Clone()
 		invalid.ServedModel = bad
 		if invalid.Validate() == nil {

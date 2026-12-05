@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // BillingRevision versions trusted server-side metering, independently of the
@@ -81,7 +82,7 @@ func (o BillingObservation) Validate() error {
 			return errors.New("billing: invalid quantity")
 		}
 	}
-	if o.ServedModel != "" && (strings.TrimSpace(o.ServedModel) == "" || len(o.ServedModel) > 256 || o.Model == "" || o.ServedModel == o.Model) {
+	if o.ServedModel != "" && (strings.TrimSpace(o.ServedModel) == "" || len(o.ServedModel) > 256 || !utf8.ValidString(o.ServedModel) || o.Model == "" || o.ServedModel == o.Model) {
 		return errors.New("billing: invalid served model")
 	}
 	if o.Complete && len(o.Quantities) == 0 {
