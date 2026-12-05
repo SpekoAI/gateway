@@ -519,6 +519,38 @@ func TestTranscribeKeepsOverlappingTurnsApart(t *testing.T) {
 	}
 }
 
+// An empty completion of a turn falls back to that turn's own last partial,
+// even after the next turn has started and sent partials of its own.
+func TestTranscribeFallsBackToTheTurnsOwnPartial(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t,
+		`{"type":"speechStart","turnId":1,"audioProcessedMs":100}`,
+		`{"type":"transcript","transcript":"yes","final":false,"audioProcessedMs":300}`,
+		`{"type":"speechEnd","turnId":1,"audioProcessedMs":400}`,
+		`{"type":"speechStart","turnId":2,"audioProcessedMs":600}`,
+		`{"type":"transcript","transcript":"and","final":false,"audioProcessedMs":700}`,
+		`{"type":"speechComplete","turnId":1,"transcript":"","audioProcessedMs":750}`,
+		`{"type":"speechComplete","turnId":2,"transcript":"","audioProcessedMs":900}`,
+	)
+	stream, ctx := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+	if err := stream.WriteAudio(ctx, []byte("pcm")); err != nil {
+		t.Fatalf("WriteAudio: %v", err)
+	}
+	events := expectEvents(t, stream, ctx, []protocol.EventType{
+		protocol.EventSessionReady, protocol.EventUsageObserved,
+		protocol.EventSpeechStarted, protocol.EventTranscriptDelta,
+		protocol.EventSpeechStarted, protocol.EventTranscriptDelta,
+		protocol.EventTranscriptFinal, protocol.EventSpeechEnded,
+		protocol.EventTranscriptFinal,
+	})
+	if data := eventData(t, events[6]); data["text"] != "yes" || data["turn_id"] != float64(1) {
+		t.Fatalf("first final = %v, want turn 1's own partial", data)
+	}
+	if data := eventData(t, events[8]); data["text"] != "and" || data["turn_id"] != float64(2) {
+		t.Fatalf("second final = %v, want turn 2's own partial", data)
+	}
+}
+
 // Two speechEnds for one turn both go out, in order, after its final; an
 // end keeps the speaker it was announced with.
 func TestTranscribeKeepsEveryEndOfATurn(t *testing.T) {

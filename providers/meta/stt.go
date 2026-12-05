@@ -395,12 +395,13 @@ type sttStream struct {
 	setupOnce sync.Once
 
 	// turn state. CUMULATIVE partials each carry the whole turn so far; the
-	// last one seen is the fallback final for a turn whose speechComplete
+	// last one seen, per turn (Meta may start a turn before completing the
+	// one before), is the fallback final for a turn whose speechComplete
 	// arrives empty, and the speaker label rides every event of its turn.
 	turnMu         sync.Mutex
 	sessionID      string
 	turnID         int64
-	lastPartial    string
+	lastPartials   map[int64]string
 	currentSpeaker string
 	// endedTurns are the turn ends Meta's speechEnd announced, in arrival
 	// order, each held until its own turn's final is out: speechComplete
@@ -774,7 +775,7 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 	case eventSpeechStart:
 		s.turnMu.Lock()
 		s.turnID = message.TurnID
-		s.lastPartial = ""
+		delete(s.lastPartials, message.TurnID)
 		s.turnMu.Unlock()
 		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventSpeechStarted, Data: s.turnData(message, nil), Extensions: extension(raw)})
 	case eventSpeaker:
@@ -811,7 +812,10 @@ func (s *sttStream) handleTranscript(message serverMessage, raw []byte) {
 		return
 	}
 	s.turnMu.Lock()
-	s.lastPartial = text
+	if s.lastPartials == nil {
+		s.lastPartials = map[int64]string{}
+	}
+	s.lastPartials[s.messageTurn(message)] = text
 	s.turnMu.Unlock()
 	s.emit(runtimepkg.ProviderEvent{Type: protocol.EventTranscriptDelta, Data: s.transcriptData(text, false, message), Extensions: extension(raw)})
 }
@@ -830,9 +834,14 @@ func (s *sttStream) flushTurn(message serverMessage, raw []byte) {
 	s.turnMu.Lock()
 	text := strings.TrimSpace(message.Transcript)
 	if text == "" {
-		text = s.lastPartial
+		text = s.lastPartials[turn]
 	}
-	s.lastPartial = ""
+	// This turn is complete, and an earlier one still open never will be.
+	for partialTurn := range s.lastPartials {
+		if partialTurn <= turn {
+			delete(s.lastPartials, partialTurn)
+		}
+	}
 	s.turnMu.Unlock()
 	if text != "" {
 		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventTranscriptFinal, Data: s.transcriptData(text, true, message), Extensions: extension(raw)})
