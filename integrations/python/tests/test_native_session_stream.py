@@ -15,6 +15,7 @@ from livekit import rtc
 from livekit.agents import APIConnectionError, stt, vad
 
 from speko_gateway import RelaySpeechClient
+from speko_gateway._livekit_native_stt import _Decision
 from speko_gateway.livekit import STT
 
 
@@ -692,3 +693,12 @@ async def test_a_late_interim_in_vad_commit_mode_does_not_reopen_speech():
     S = stt.SpeechEventType
     # The local VAD, not a late interim, opens the next speech interval.
     assert [e.type for e in events] == [S.START_OF_SPEECH, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH, S.INTERIM_TRANSCRIPT]
+
+
+async def test_a_filter_answer_done_before_its_callback_ran_counts():
+    loop = asyncio.get_running_loop()
+    verdict = loop.create_future()
+    decision = _Decision(verdict, loop.time())
+    # Resolved, then read with no yield in between: its done callback has not run yet.
+    verdict.set_result(True)
+    assert await decision.dropped() is True

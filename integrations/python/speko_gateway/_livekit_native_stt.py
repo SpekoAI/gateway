@@ -63,11 +63,10 @@ class _Decision:
             return verdict is True
         if not verdict.done() or verdict.cancelled() or verdict.exception() is not None:
             return False
-        return (
-            self.done_at is not None
-            and self.done_at <= self.started + DROP_FINAL_TIMEOUT_S
-            and verdict.result() is True
-        )
+        if self.done_at is None:
+            # Done, but its callback has not run yet (it runs on a later tick): it is answered as of now.
+            self.done_at = asyncio.get_running_loop().time()
+        return self.done_at <= self.started + DROP_FINAL_TIMEOUT_S and verdict.result() is True
 
     async def dropped(self) -> bool:
         """The decision: waits out the deadline at most. Raising, cancellation, no answer in time or any
@@ -463,6 +462,10 @@ class NativeSpeechStream(stt.RecognizeStream):
                 super().aclose(), name="speko.native.stt.close"
             )
         await asyncio.shield(self._close_task)
+        if self._granted_turns:
+            # A provider turn's FINAL may still be on its way through a wrapper or the agent's stt_node after this
+            # stream closes: its batch stays to check it, and goes with the stream.
+            return
         for batch in list(self._final_batches.values()):
             batch.release()
 
