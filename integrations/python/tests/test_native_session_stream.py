@@ -791,4 +791,8 @@ async def test_an_echo_the_filter_drops_whole_opens_no_speech():
     assert [e.type for e in events] == [
         S.INTERIM_TRANSCRIPT, S.START_OF_SPEECH, S.INTERIM_TRANSCRIPT, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH,
     ]
-    assert [e.alternatives[0].text for e in events if e.alternatives] == ["", "yes please", "yes please"]
+    assert [e.alternatives[0].text for e in events if e.type in (S.INTERIM_TRANSCRIPT, S.FINAL_TRANSCRIPT)] == [
+        "",
+        "yes please",
+        "yes please",
+    ]
