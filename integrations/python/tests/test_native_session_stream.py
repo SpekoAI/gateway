@@ -476,7 +476,7 @@ async def test_an_interim_after_a_provider_turn_opens_speech_and_an_empty_close_
     ]
 
 
-async def test_dropped_provider_turn_closes_its_speech_without_a_final():
+async def test_a_dropped_provider_turn_publishes_nothing():
     source = ControlledVAD()
     sent = asyncio.Event()
 
@@ -513,16 +513,16 @@ async def test_dropped_provider_turn_closes_its_speech_without_a_final():
         try:
             await push(stream, source, audio(8000))
             source.emit(vad.VADEventType.START_OF_SPEECH)
-            events = [await next_event(stream) for _ in range(2)]
+            await sent.wait()
             source.emit(vad.VADEventType.END_OF_SPEECH)
             stream.end_input()
-            assert [event async for event in stream] == []
+            events = [event async for event in stream]
         finally:
             await stream.aclose()
             await model.aclose()
             await client.aclose()
-    # The words opened speech; the filter dropped them, so the provider's end closes it with no final.
-    assert [e.type for e in events] == [stt.SpeechEventType.START_OF_SPEECH, stt.SpeechEventType.END_OF_SPEECH]
+    # The filter dropped the words, so they never opened speech: the provider's end has nothing to close.
+    assert events == []
 
 
 async def test_stt_turns_granted_request_without_words_publishes_nothing():
@@ -639,7 +639,7 @@ async def test_dropped_words_and_an_empty_close_publish_no_final():
         try:
             await push(stream, source, audio(8000))
             source.emit(vad.VADEventType.START_OF_SPEECH)
-            first = await next_event(stream)
+            await sent.wait()
             source.emit(vad.VADEventType.END_OF_SPEECH)
             stream.end_input()
             rest = [event async for event in stream]
@@ -647,9 +647,8 @@ async def test_dropped_words_and_an_empty_close_publish_no_final():
             await stream.aclose()
             await model.aclose()
             await client.aclose()
-    S = stt.SpeechEventType
-    # The close ends the open speech; neither the dropped words nor the empty answer become a final.
-    assert [first.type] + [e.type for e in rest] == [S.START_OF_SPEECH, S.END_OF_SPEECH]
+    # Dropped words open no speech, and the empty answer is no final: the close publishes nothing.
+    assert rest == []
 
 
 async def test_a_late_interim_in_vad_commit_mode_does_not_reopen_speech():
@@ -703,10 +702,8 @@ async def test_a_filter_answer_done_before_its_callback_ran_counts():
     verdict.set_result(True)
     assert await decision.dropped() is True
 
-async def test_a_dropped_first_interim_still_opens_speech_before_it():
-    source = ControlledVAD()
-    sent = asyncio.Event()
 
+def _echo_peer(sent: asyncio.Event, frames: list[dict]):
     async def handle(request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
@@ -716,9 +713,8 @@ async def test_a_dropped_first_interim_still_opens_speech_before_it():
             if message.type is aiohttp.WSMsgType.BINARY:
                 if not sent.is_set():
                     sent.set()
-                    await ws.send_json({"type": "transcript.delta", "text": "hello"})
-                    await ws.send_json({"type": "transcript.final", "text": "hello"})
-                    await ws.send_json({"type": "speech.ended", "audio_end_ms": 300})
+                    for frame in frames:
+                        await ws.send_json(frame)
                 continue
             control = json.loads(message.data)
             if control["type"] == "input.commit":
@@ -728,7 +724,20 @@ async def test_a_dropped_first_interim_still_opens_speech_before_it():
                 await ws.close()
         return ws
 
-    async with peer(handle) as origin:
+    return handle
+
+
+async def test_a_dropped_first_interim_opens_no_speech_the_kept_final_does():
+    # The filter's user is the echo guard: words it drops are the agent's own voice, not the caller's. Speech
+    # opens with the first words that are kept, here the final, when its turn is published.
+    source = ControlledVAD()
+    sent = asyncio.Event()
+    frames = [
+        {"type": "transcript.delta", "text": "hello"},
+        {"type": "transcript.final", "text": "hello"},
+        {"type": "speech.ended", "audio_end_ms": 300},
+    ]
+    async with peer(_echo_peer(sent, frames)) as origin:
         client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
         # The interim is dropped, the final kept.
         model = session_stt(client, source, stt_turns=True, drop_final=lambda text, final=True: not final)
@@ -745,5 +754,45 @@ async def test_a_dropped_first_interim_still_opens_speech_before_it():
             await model.aclose()
             await client.aclose()
     S = stt.SpeechEventType
-    assert [e.type for e in events] == [S.START_OF_SPEECH, S.INTERIM_TRANSCRIPT, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH]
-    assert events[1].alternatives[0].text == ""
+    assert [e.type for e in events] == [S.INTERIM_TRANSCRIPT, S.START_OF_SPEECH, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH]
+    assert events[0].alternatives[0].text == ""
+    assert events[2].alternatives[0].text == "hello"
+
+
+async def test_an_echo_the_filter_drops_whole_opens_no_speech():
+    source = ControlledVAD()
+    sent = asyncio.Event()
+    frames = [
+        {"type": "transcript.delta", "text": "okay"},
+        {"type": "transcript.final", "text": "okay"},
+        {"type": "speech.ended", "audio_end_ms": 300},
+        {"type": "transcript.delta", "text": "yes please"},
+        {"type": "transcript.final", "text": "yes please"},
+        {"type": "speech.ended", "audio_end_ms": 900},
+    ]
+    async with peer(_echo_peer(sent, frames)) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        # The echo "okay" is dropped, interim and final; the caller's "yes please" is kept.
+        model = session_stt(client, source, stt_turns=True, drop_final=lambda text, final=True: text == "okay")
+        stream = model.stream(manual_turns=True)
+        try:
+            await push(stream, source, audio(8000))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            events = [await next_event(stream) for _ in range(5)]
+            source.emit(vad.VADEventType.END_OF_SPEECH)
+            stream.end_input()
+            assert [event async for event in stream] == []
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()
+    S = stt.SpeechEventType
+    # The echo's turn tells the framework nothing but an empty interim; the caller's opens speech with its words.
+    assert [e.type for e in events] == [
+        S.INTERIM_TRANSCRIPT, S.START_OF_SPEECH, S.INTERIM_TRANSCRIPT, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH,
+    ]
+    assert [e.alternatives[0].text for e in events if e.type in (S.INTERIM_TRANSCRIPT, S.FINAL_TRANSCRIPT)] == [
+        "",
+        "yes please",
+        "yes please",
+    ]

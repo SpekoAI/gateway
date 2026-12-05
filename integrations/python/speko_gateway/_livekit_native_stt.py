@@ -837,8 +837,14 @@ class NativeSpeechStream(stt.RecognizeStream):
                         if _final_closes(event):
                             self._judge(tuple(self._open_parts))
                             self._open_parts = []
-                    if event.text.strip() and self._provider_turns() and stream is self._gateway_stream:
-                        # Words open speech, as the plugins' first transcript does.
+                    if (
+                        self._drop_final is None
+                        and event.text.strip()
+                        and self._provider_turns()
+                        and stream is self._gateway_stream
+                    ):
+                        # Words open speech, as the plugins' first transcript does. With a filter, its verdict
+                        # may come later: speech opens when the turn publishes kept words (_emit_turn).
                         self._open_speech()
                     answer = self._commit_answer
                     if (
@@ -872,8 +878,6 @@ class NativeSpeechStream(stt.RecognizeStream):
                 elif event.type == "session.closed":
                     self._terminal.set_result(None)
                 elif event.type == "transcript.delta":
-                    # The provider's words open speech even when the filter then hides them.
-                    heard = bool(event.text.strip())
                     # Not while the stream tears down: no guard starts once its session is closing.
                     if (
                         self._drop_final is not None
@@ -883,7 +887,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                         # Never seen by the framework, so it cannot be promoted to a turn; an empty interim
                         # clears what an earlier one showed.
                         event = replace(event, text="")
-                    if heard and self._provider_turns() and stream is self._gateway_stream:
+                    # Only kept words open speech: an interim the filter drops is the agent's own echo.
+                    if event.text.strip() and self._provider_turns() and stream is self._gateway_stream:
                         self._open_speech()
                     self._last_interim = event
                     if event.text.strip():

@@ -588,7 +588,7 @@ The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
   `livekit-plugins-assemblyai` 1.8.8, `stt.py`) under LiveKit's
   `turn_detection="stt"`:
   - the provider's first words (an interim or a final) open
-    `START_OF_SPEECH`;
+    `START_OF_SPEECH`, but only words `drop_final` keeps (see below);
   - `speech.ended` publishes the finals before it, then `END_OF_SPEECH` at
     the provider's `audio_end_ms`;
   - a provider end with no words and no open speech sends nothing.
@@ -599,6 +599,14 @@ The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
 - `drop_final` is applied at `speech.ended`. Frames after it wait, as in
   the plugins' single receive loop. When every final is dropped, the open
   speech still ends.
+- Words `drop_final` drops never open speech. Its user is an echo guard,
+  so dropped words are the agent's own voice, not the caller's; opening
+  speech on them would tell every reader of the caller's state that the
+  caller is talking. An interim opens speech only when kept, and its answer
+  is immediate. With `drop_final` set, a final's answer can come later,
+  so a final opens speech when its turn is published at `speech.ended`
+  with kept words, never on arrival. An echo dropped whole sends only an
+  empty interim, with no `START_OF_SPEECH` and no `END_OF_SPEECH`.
 - When the Router does not grant it for the route, turns end at the VAD as in
   session mode.
 - Limit, as in the plugins: words that follow `END_OF_SPEECH` before the
