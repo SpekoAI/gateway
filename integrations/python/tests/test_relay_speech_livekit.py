@@ -5359,3 +5359,67 @@ async def test_an_all_dropped_request_ends_its_speech_with_no_final() -> None:
         source.emit(vad.VADEventType.END_OF_SPEECH, frames=[audio])
         assert (await asyncio.wait_for(anext(stream), 2)).type is stt.SpeechEventType.END_OF_SPEECH
         assert not model._native_failed
+
+
+async def test_stt_turns_commit_a_bound_turn_while_the_local_vad_still_hears_speech():
+    source, turns = ControlledVAD(), asyncio.Queue()
+    sent = asyncio.Event()
+    segments = [
+        {"text": "你", "start_ms": 0, "end_ms": 150, "speaker": "A"},
+        {"text": "好", "start_ms": 150, "end_ms": 300, "speaker": "B"},
+    ]
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json({
+            "type": "session.ready", "request_id": "owned-livekit", "commit_ids": True, "turn_events": True,
+            "route": {"provider": "fixture", "model": "fixture-model", "region": "owned"},
+        })
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                if not sent.is_set():
+                    sent.set()
+                    await ws.send_json({"type": "transcript.final", "text": "你好", "segments": segments})
+                    await ws.send_json({"type": "speech.ended", "audio_end_ms": 300})
+                continue
+            control = json.loads(message.data)
+            if control["type"] == "input.commit":
+                await ws.send_json({"type": "transcript.final", "text": "", "commit_id": control["commit_id"]})
+            elif control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    class OwnedAgent(Agent):
+        async def on_user_turn_completed(self, turn_ctx, new_message):
+            turns.put_nowait(new_message.text_content)
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = STT(
+            client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=source,
+            diarization=True, auto_reconnect=False, session_stream=True, stt_turns=True,
+        )
+        session = AgentSession(stt=model, llm=None, tts=None, vad=None, turn_detection="stt", min_endpointing_delay=0, max_endpointing_delay=0)
+        audio = OwnedAudioInput()
+        session.input.audio = audio
+        model.bind_session(session)
+        try:
+            options = {"record": False} if "record" in inspect.signature(session.start).parameters else {}
+            await session.start(agent=OwnedAgent(instructions="Provider-ended turn"), **options)
+            value = rtc.AudioFrame(data=b"\xff\x0f" * 9600, sample_rate=16000, num_channels=1, samples_per_channel=9600)
+            await audio.frames.put(value)
+            observed = await asyncio.wait_for(source.frames.get(), 3)
+            source.processed(observed)
+            source.emit(vad.VADEventType.START_OF_SPEECH, frames=[observed])
+            # The local VAD never reports an end: the provider's END_OF_SPEECH commits the turn, and the
+            # diarized final keeps its canonical text.
+            assert await asyncio.wait_for(turns.get(), 3) == "你好"
+            assert not model._native_failed
+        finally:
+            await audio.frames.put(None)
+            await session.aclose()
+            await model.aclose()
+            await client.aclose()

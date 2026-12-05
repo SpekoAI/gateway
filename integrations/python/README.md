@@ -593,8 +593,9 @@ The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
     the provider's `audio_end_ms`;
   - a provider end with no words and no open speech sends nothing.
 - The local VAD only opens the request at the first speech. Its end of speech
-  commits nothing, and the native commit gate is off, so the framework
-  commits on the provider's `END_OF_SPEECH`.
+  commits nothing, and its onset bounds nothing. The native commit gate lets
+  the framework commit on the provider's `END_OF_SPEECH`, and canonical
+  text is kept as in the default mode.
 - `drop_final` is applied at `speech.ended`. Frames after it wait, as in
   the plugins' single receive loop. When every final is dropped, the open
   speech still ends.
@@ -603,9 +604,13 @@ The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
 - Limit, as in the plugins: words that follow `END_OF_SPEECH` before the
   framework commits the turn merge into it.
 - Limit: a mid-call STT change (the worker's `recover_stt`) closes the old
-  stream. The finals it still holds form a turn at its close. The new stream
-  opens a new request at the next speech, and when its route is not granted,
-  turns end at the VAD.
+  stream at once (`aclose`). Finals it holds that no `speech.ended` has
+  published are lost, and its open `START_OF_SPEECH` gets no
+  `END_OF_SPEECH`, as when LiveKit's own plugin stream is closed. The new
+  stream opens a new request at the next speech, and when its route is not
+  granted, turns end at the VAD.
+- Limit: when the route does not grant it, the first `START_OF_SPEECH`
+  waits for `session.ready`.
 - A `speech.ended` the Router did not grant fails the stream.
 - `received_ms` on `speech.ended` is the relay's measurement. Turns are
   timed from `audio_end_ms` only.

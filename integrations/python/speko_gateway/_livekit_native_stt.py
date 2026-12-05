@@ -539,6 +539,12 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._fatal.set_exception(GatewayError("Local speech inference could not drain input", retryable=False))
 
     def _bound_vad_onset(self, *, progress: bool) -> None:
+        if self._provider_turns():
+            # The provider's words and speech.ended bound the turns: an unresolved local onset decides nothing.
+            if self._vad_onset_timer is not None:
+                self._vad_onset_timer.cancel()
+                self._vad_onset_timer = None
+            return
         if progress and self._vad_onset_timer is not None:
             self._vad_onset_timer.cancel()
             self._vad_onset_timer = None
@@ -680,7 +686,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             raise GatewayError(
                 "Local speech detector changed its timeline", retryable=False
             )
-        if self._turn_commit is not None and not self._turn_commit.done():
+        if self._turn_commit is not None and not self._turn_commit.done() and not self._provider_turns():
             onset = self._processed_samples - round(
                 event.speech_duration * self._sample_rate
             )
@@ -718,13 +724,12 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._commit_mark = None
         self._vad_speaking = True
         self._vad_onset_pending = False
-        if not self._stt_turns:
+        if not self._stt_turns or (session_open and not self._provider_turns()):
+            # Without the provider's turns the VAD opens speech. A stt_turns stream's first request opens it in
+            # _open, once session.ready shows whether the route granted them.
             self._open_speech()
         if not session_open:
             await self._send_audio(raw)
-        if self._stt_turns and not self._provider_turns():
-            # Not granted for this route: the VAD opens speech, as in session mode.
-            self._open_speech()
         self._assigned_until = self._processed_samples
 
     async def _vad_end(self, event: vad.VADEvent) -> None:
@@ -794,10 +799,9 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._admission_started = True
         self._gateway_stream = await self._bridge.start(self._frame(raw))
         self._report_open(self._gateway_stream)
-        if self._provider_turns():
-            # The framework commits on the provider's END_OF_SPEECH, as with LiveKit's own plugins: the native
-            # commit gate, which waits for the local VAD, is off for this stream.
-            self._wait_for_turn_commit = False
+        if self._stt_turns and not self._provider_turns():
+            # Not granted for this route: the VAD's onset opens speech, as in session mode, before any interim.
+            self._open_speech()
         self._request_id = self._gateway_stream.request_id or utils.shortuuid()
         self._terminal = asyncio.get_running_loop().create_future()
         self._receiver = asyncio.create_task(
@@ -973,7 +977,9 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._commit_mark is not None and self._processed_samples >= self._commit_mark
         )
         idle = not self._vad_speaking and not self._vad_onset_pending and analysed
-        return not self._wait_for_turn_commit or self._task.done() or (
+        # With the provider's turns the framework commits on its END_OF_SPEECH, as with LiveKit's own plugins:
+        # the gate does not wait for the local VAD. Final batches still keep the canonical text.
+        return not self._wait_for_turn_commit or self._provider_turns() or self._task.done() or (
             not self._pending_transcript
             and not self._classifying_boundary
             and (self._awaiting_new_turn or self._vad_finished or idle)
@@ -1081,7 +1087,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         provider's audio_end_ms. With no finals and no speech open, nothing (the plugins send nothing either)."""
         if not (self._finals or self._open_parts or self._speech_open):
             return
-        speech_end = None
+        # Without the provider's time, the audio processed when the verdict arrived, not after drop_final waits.
+        speech_end = self._processed_samples
         end = event.end_time
         if end is not None and math.isfinite(end) and end >= 0:
             # The provider's time is on the request's timeline; never past the audio actually sent.
@@ -1163,8 +1170,8 @@ class NativeSpeechStream(stt.RecognizeStream):
             if not continues:
                 self._admission_started = False
             self._finals = await self._kept_finals()
-        if self._session_stream and any(event.text.strip() for event in self._finals):
-            # A commit's empty answer only correlates the turn; left last, it would hide the words before it from
+        if self._session_stream and (self._provider_turns() or any(event.text.strip() for event in self._finals)):
+            # A commit's empty answer only correlates the turn (with the provider's turns it is never one); left last, it would hide the words before it from
             # the canonical reconciliation that reads the batch's last member.
             self._finals = [event for event in self._finals if event.text or event.canonical_text]
         owns_open = open_before and self._speech_generation == generation_before
