@@ -318,10 +318,21 @@ func (s *stream) abandonRequest(cancel context.CancelFunc, done chan struct{}) {
 	close(done)
 }
 
-// releaseRequest frees the in-flight slot of the request that owns done. It
-// is idempotent and leaves a newer request alone, so the reader can release
-// its slot before publishing audio.done and still run its deferred cleanup
-// after the caller has started the next utterance.
+// freeSlot lets the next utterance start while the request that owns done
+// still sends its last event. The request's cancel function stays reachable
+// until releaseRequest, so a Cancel that arrives while that send waits on a
+// full event channel still stops the request and its last event.
+func (s *stream) freeSlot(done chan struct{}) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.requestDone == done {
+		s.inFlight = false
+	}
+}
+
+// releaseRequest clears the request that owns done, once its reader has
+// stopped. It is idempotent and leaves a newer request alone, so the deferred
+// cleanup can run after the caller has started the next utterance.
 func (s *stream) releaseRequest(done chan struct{}) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
@@ -347,11 +358,11 @@ func (s *stream) readResponse(requestCtx context.Context, response *http.Respons
 		close(done)
 		s.readers.Done()
 	}()
-	// finish publishes the request's last event. The slot is released first:
+	// finish publishes the request's last event. The slot is freed first:
 	// a caller that reacts to audio.done by starting the next utterance must
 	// not find this one still in flight.
 	finish := func(event runtimepkg.ProviderEvent) {
-		s.releaseRequest(done)
+		s.freeSlot(done)
 		s.emit(requestCtx, event)
 	}
 	requestID := strings.TrimSpace(response.Header.Get("Speechify-Request-Id"))
