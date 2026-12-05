@@ -471,3 +471,46 @@ async def test_an_interim_after_a_provider_turn_opens_speech_and_an_empty_close_
         S.FINAL_TRANSCRIPT,
         S.END_OF_SPEECH,
     ]
+
+
+async def test_a_late_interim_in_vad_commit_mode_does_not_reopen_speech():
+    source = ControlledVAD()
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(ready())
+        commits = 0
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                continue
+            control = json.loads(message.data)
+            if control["type"] == "input.commit":
+                commits += 1
+                await ws.send_json({"type": "transcript.final", "text": "ready" if commits == 1 else "", "commit_id": control["commit_id"]})
+                if commits == 1:
+                    await ws.send_json({"type": "transcript.delta", "text": "uh"})
+            elif control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = session_stt(client, source)
+        stream = model.stream(manual_turns=True)
+        try:
+            await push(stream, source, audio(320))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            source.emit(vad.VADEventType.END_OF_SPEECH)
+            events = [await next_event(stream) for _ in range(4)]
+            stream.end_input()
+            assert [event async for event in stream] == []
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()
+    S = stt.SpeechEventType
+    # The local VAD, not a late interim, opens the next speech interval.
+    assert [e.type for e in events] == [S.START_OF_SPEECH, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH, S.INTERIM_TRANSCRIPT]

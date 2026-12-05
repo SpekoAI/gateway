@@ -271,7 +271,13 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._commit_published: asyncio.Future[None] | None = None
         self._commit_end: int | None = None
         # Whether the framework was told START_OF_SPEECH with no END_OF_SPEECH since: every turn closes one.
+        # `_speech_generation` counts the intervals opened; `_start_deferred`: an interim's START waits for the
+        # framework to accept the turn before it. `_publishing`: the receiver is publishing a turn (awaiting
+        # drop_final), time that no relay deadline counts.
         self._speech_open = False
+        self._speech_generation = 0
+        self._start_deferred = False
+        self._publishing = 0
 
     def push_frame(self, frame: rtc.AudioFrame) -> None:
         self._check_input_not_ended()
@@ -818,14 +824,22 @@ class NativeSpeechStream(stt.RecognizeStream):
                         # connection timeout bounds; publication then waits on the app's drop_final deadline only.
                         published = self._commit_published
                         answer.set_result(None)
-                        await self._emit_turn(self._commit_end, continues=True)
+                        self._publishing += 1
+                        try:
+                            await self._emit_turn(self._commit_end, continues=True)
+                        finally:
+                            self._publishing -= 1
                         if published is not None and not published.done():
                             published.set_result(None)
                 elif event.type == "speech.ended":
                     if self._provider_turns() and stream is self._gateway_stream:
                         # Formed here, in event order: the finals that came before it are this turn's, and none
                         # that come after it are.
-                        await self._provider_turn_end(event)
+                        self._publishing += 1
+                        try:
+                            await self._provider_turn_end(event)
+                        finally:
+                            self._publishing -= 1
                 elif event.type == "session.closed":
                     self._terminal.set_result(None)
                 elif event.type == "transcript.delta":
@@ -841,9 +855,13 @@ class NativeSpeechStream(stt.RecognizeStream):
                     self._last_interim = event
                     if event.text.strip():
                         self._request_interims.add(" ".join(event.text.split()))
-                        if self._session_stream:
-                            # New words after a closed turn: the framework hears speech before their interim.
-                            self._open_speech()
+                        if self._provider_turns() and not self._speech_open:
+                            # New words after a provider-ended turn: the framework hears speech before their
+                            # interim, but only once it accepted that turn, or the START would cancel its commit.
+                            if self._turn_commit is not None and not self._turn_commit.done():
+                                self._start_deferred = True
+                            else:
+                                self._open_speech()
                     self._emit(event, stt.SpeechEventType.INTERIM_TRANSCRIPT)
                 elif event.type == "session.reconnecting":
                     # The dropped session's interim text is void: clear it.
@@ -916,6 +934,9 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._turn_commit.set_result(None)
             self._commit_mark = None
             self._promotable = set()
+            if self._start_deferred:
+                self._start_deferred = False
+                self._open_speech()
 
     def _is_turn(self, transcript: str) -> bool:
         """`transcript` is the pending turn: its text, or its text with one promoted interim of a dropped
@@ -1007,13 +1028,18 @@ class NativeSpeechStream(stt.RecognizeStream):
                 return
             reconnects = counts["session.reconnecting"] if counts is not None else 0
             recovering = getattr(stream, "recovering", False) is True
+            if self._publishing:
+                # The receiver is publishing a turn and waits on drop_final's own deadline, not on the relay.
+                continue
             if not (recovering or was_recovering or reconnects != seen):
                 raise asyncio.TimeoutError
             seen, was_recovering = reconnects, recovering
 
     def _open_speech(self) -> None:
+        self._start_deferred = False
         if not self._speech_open:
             self._speech_open = True
+            self._speech_generation += 1
             self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH))
 
     def _provider_turns(self) -> bool:
@@ -1100,6 +1126,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         # Whether one final covers the request, from all its finals: a dropped sibling's audio is not the
         # survivor's. A session request covers many turns, so its finals never take the request's bounds.
         single = not self._session_stream and len(self._finals) == 1
+        # The speech interval this turn belongs to, before drop_final may wait: the VAD can open a new one meanwhile.
+        open_before, generation_before = self._speech_open, self._speech_generation
         if continues:
             self._dropped_all = False
         if self._drop_final is not None and self._finals:
@@ -1112,16 +1140,18 @@ class NativeSpeechStream(stt.RecognizeStream):
             # A commit's empty answer only correlates the turn; left last, it would hide the words before it from
             # the canonical reconciliation that reads the batch's last member.
             self._finals = [event for event in self._finals if event.text or event.canonical_text]
-        elif self._session_stream and not self._speech_open:
-            # No words (an empty answer, or every final dropped) and no speech interval open: nothing to tell the
-            # framework, so no END_OF_SPEECH without its START.
+        elif self._session_stream and not (open_before and self._speech_generation == generation_before):
+            # No words (an empty answer, or every final dropped) and no speech interval of this turn's open: nothing
+            # to tell the framework. No END_OF_SPEECH without its START, and none for an interval opened since.
             if continues:
                 self._finals = []
                 self._final_chars = 0
                 self._last_interim = None
                 self._request_interims = set()
             return
-        if self._session_stream and self._finals:
+        # The VAD opened a new interval while this turn's words were filtered: they join it, and its END is its own.
+        reopened = self._session_stream and not open_before and self._speech_generation != generation_before
+        if self._session_stream and self._finals and not reopened:
             # A provider turn inside a speech interval the framework already saw close opens a new one.
             self._open_speech()
         if self._wait_for_turn_commit:
@@ -1143,30 +1173,33 @@ class NativeSpeechStream(stt.RecognizeStream):
         if self._dropped_all and self._turn_commit is not None and not self._turn_commit.done():
             # An explicit commit may have promoted one of its interims into the pending turn.
             self._promotable |= self._request_interims
-        self._pending_transcript = False
+        if not reopened:
+            # A reopened interval's own speech is still pending.
+            self._pending_transcript = False
         batch = NativeFinalBatch(self, self._canonical_turn, tuple(event.text for event in self._finals)) if self._wait_for_turn_commit and self._finals else None
         for index, event in enumerate(self._finals):
             capture_end = (self._processed_samples if speech_end is None else speech_end) if single and len(self._finals) == 1 else None
             self._emit(event, stt.SpeechEventType.FINAL_TRANSCRIPT, batch, index, capture_end)
-        self._event_ch.send_nowait(
-            stt.SpeechEvent(
-                type=stt.SpeechEventType.END_OF_SPEECH,
-                request_id=self._request_id,
-                alternatives=[
-                    stt.SpeechData(
-                        language=self._language,
-                        text="",
-                        end_time=self._source_time(Fraction(
-                            self._processed_samples
-                            if speech_end is None
-                            else speech_end,
-                            self._sample_rate,
-                        ), end=True),
-                    )
-                ],
+        if not reopened:
+            self._event_ch.send_nowait(
+                stt.SpeechEvent(
+                    type=stt.SpeechEventType.END_OF_SPEECH,
+                    request_id=self._request_id,
+                    alternatives=[
+                        stt.SpeechData(
+                            language=self._language,
+                            text="",
+                            end_time=self._source_time(Fraction(
+                                self._processed_samples
+                                if speech_end is None
+                                else speech_end,
+                                self._sample_rate,
+                            ), end=True),
+                        )
+                    ],
+                )
             )
-        )
-        self._speech_open = False
+            self._speech_open = False
         if not continues:
             # Only at the request's end: until then a later final may still carry a time in audio already sent.
             keep = max(0, bisect_right(self._input_positions, Fraction(self._assigned_until, self._sample_rate)) - 1)
