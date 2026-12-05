@@ -579,6 +579,51 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
 - The connection is billed for every second it is open, not only speech.
 - Limit: a final the provider sends for a turn's audio after the commit's
   answer joins the next turn.
+
+The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
+
+- Asks the Router for `speech.ended` (`session.configure` `turn_events`).
+  When `session.ready` grants it, the stream behaves as LiveKit's own Soniox
+  and AssemblyAI plugins (`livekit-plugins-soniox` and
+  `livekit-plugins-assemblyai` 1.8.8, `stt.py`) under LiveKit's
+  `turn_detection="stt"`:
+  - the provider's first words (an interim or a final) open
+    `START_OF_SPEECH`;
+  - `speech.ended` publishes the finals before it, then `END_OF_SPEECH` at
+    the provider's `audio_end_ms`;
+  - a provider end with no words and no open speech sends nothing.
+- The local VAD only opens the request at the first speech. Its end of speech
+  commits nothing, and its onset bounds nothing. The native commit gate lets
+  the framework commit on the provider's `END_OF_SPEECH`, and canonical
+  text is kept as in the default mode.
+- `drop_final` is applied at `speech.ended`. Frames after it wait, as in
+  the plugins' single receive loop. When every final is dropped, the open
+  speech still ends.
+- When the Router does not grant it for the route, turns end at the VAD as in
+  session mode.
+- Limit, as in the plugins: words that follow `END_OF_SPEECH` before the
+  framework commits the turn merge into it.
+- A provider turn is one `FINAL_TRANSCRIPT` with its canonical text, as the
+  Soniox plugin sends. Limit: a turn with several speakers has no per-speaker
+  parts and no speaker label. Separate provider finals within a turn are
+  joined with a space, as in the other native modes.
+- Limit: a mid-call STT change (the worker's `recover_stt`) closes the old
+  stream at once (`aclose`). Finals it holds that no `speech.ended` has
+  published are lost, and its open `START_OF_SPEECH` gets no
+  `END_OF_SPEECH`, as when LiveKit's own plugin stream is closed. The new
+  stream opens a new request at the next speech, and when its route is not
+  granted, turns end at the VAD.
+- Limit: when the route does not grant it, the first `START_OF_SPEECH`
+  waits for `session.ready`.
+- A `speech.ended` the Router did not grant fails the stream.
+- Limit: inside LiveKit's single-model `FallbackAdapter`, a FINAL that an
+  agent's `stt_node` still holds when the closed stream is garbage-collected
+  is no longer checked against the provider's text.
+- Limit, in every native mode: audio reaches the Router only after the local
+  VAD has analysed it. A VAD that does not pad idle input can hold its last
+  half window from the provider until more audio arrives.
+- `received_ms` on `speech.ended` is the relay's measurement. Turns are
+  timed from `audio_end_ms` only.
 - The last part of each provider final carries the whole text as
   `canonical_text`.
 - `stt.MultiSpeakerAdapter` and a single-model `stt.FallbackAdapter` may
