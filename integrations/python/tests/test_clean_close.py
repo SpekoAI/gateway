@@ -230,6 +230,10 @@ async def test_a_close_under_a_running_reader_drops_the_trailing_frames(caplog):
                             events.append(event.type)
 
                     reader = asyncio.create_task(read())
+                    # A commit the dropped trailing final answers: no
+                    # synthetic commit failure after the close either.
+                    await session.send_audio(b"\x00" * 3200)
+                    await session.commit_audio()
                     await asyncio.sleep(0.05)
                     await session.aclose()
                     await asyncio.wait_for(reader, 2)
@@ -241,6 +245,33 @@ async def test_a_close_under_a_running_reader_drops_the_trailing_frames(caplog):
             assert "speech.ended" not in events, (case, events)
             assert "session.closed" in events, (case, events)
             assert [outcome for _, outcome, _ in outcomes(caplog)] == ["closed"], case
+
+
+async def test_a_consumer_that_stops_at_session_closed_still_closes_the_socket(
+    caplog,
+):
+    caplog.set_level(logging.INFO, logger="speko_gateway.close")
+    for encoding in ("pcm_s16le", "opus"):
+        caplog.clear()
+        fake = Relay()
+        async with relay(fake) as origin:
+            client = RelaySpeechClient(
+                api_key="sk_speko_agent_fixture", session_id=SESSION, base_url=origin
+            )
+            try:
+                session = await client.open(config(encoding))
+                await session.finish()
+                events = session.events()
+                async for event in events:
+                    if event.type == "session.closed":
+                        break
+                await events.aclose()
+                await asyncio.sleep(0.2)
+                assert fake.closed_after_close == [True], encoding
+            finally:
+                await client.aclose()
+        [(_, outcome, _)] = outcomes(caplog)
+        assert outcome == "closed", encoding
 
 
 async def test_a_consumer_that_closes_inside_its_loop_is_not_kept_waiting(caplog):

@@ -776,7 +776,8 @@ class ContinuingSpeechSession:
         # One settle for every closer: the first decides clean or abandon. An
         # abandon closes first, which cuts a clean settle short; a closer that
         # is cancelled still closes.
-        if self._close_task is None:
+        owner = self._close_task is None
+        if owner:
             self._close_task = asyncio.ensure_future(self._settle(clean))
         task = self._close_task
         if not clean:
@@ -784,13 +785,18 @@ class ContinuingSpeechSession:
         try:
             await asyncio.shield(task)
         finally:
-            await self._shut(task)
+            # A clean closer that only joined and was cancelled leaves the
+            # socket to the closer that started the settle.
+            if owner or task.done() or not clean:
+                await self._shut(task)
 
     async def _shut(self, task: asyncio.Future[None]) -> None:
         if not task.done():
             # Cut short: whatever the settle reads next is not a clean close.
             self._aborted = True
         self._closed = True
+        # Wake a settle waiting on the reader: an abort does not wait.
+        self._reader_done.set()
         self._input.set()
         if self._dialing is not None:
             self._dialing.cancel()
@@ -820,14 +826,18 @@ class ContinuingSpeechSession:
                 and not getattr(self._ws, "closed", False)
             ):
                 # One deadline over the send lock, the send and the drain.
-                ended = await asyncio.wait_for(self._clean(), self._close_timeout)
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + self._close_timeout
+                ended = await asyncio.wait_for(
+                    self._clean(deadline), self._close_timeout
+                )
         except Exception:  # noqa: BLE001 - any failure is an abandoned close
             ended = False
         finally:
             outcome = "closed" if ended and not self._aborted else "abandoned"
             log_close(self.metadata, "stt", started, outcome, reason)
 
-    async def _clean(self) -> bool:
+    async def _clean(self, deadline: float) -> bool:
         async with self._lock:
             if self._finishing or self._closed or not self._live or self._recovering:
                 # finish() got there first, or the session dropped meanwhile.
@@ -838,6 +848,9 @@ class ContinuingSpeechSession:
             self._input.set()
             await self._ws.send_json({"type": "session.close"})
         while not self._terminal:
+            if self._closed:
+                # Aborted meanwhile.
+                return False
             if self._receiving:
                 # The reader is in a receive: it marks the terminal frame, or
                 # wakes this close when it leaves.
@@ -847,7 +860,8 @@ class ContinuingSpeechSession:
             # No reader in a receive (none, or one its consumer holds): this
             # close reads, and a reader that comes back ends quietly.
             self._close_owns_receive = True
-            return await drain_to_terminal(self._ws, self._close_timeout)
+            remaining = deadline - asyncio.get_running_loop().time()
+            return await drain_to_terminal(self._ws, remaining)
         return True
 
     # Events ---------------------------------------------------------------
@@ -888,7 +902,13 @@ class ContinuingSpeechSession:
                             raise GatewayError(
                                 "Relay speech protocol failed", retryable=False
                             )
-                        payload = _payload(message.data)
+                        try:
+                            payload = _payload(message.data)
+                        except GatewayError:
+                            if self._closing:
+                                # A malformed trailing frame: dropped too.
+                                continue
+                            raise
                         kind = payload["type"]
                         if self._closing and kind not in ("error", "session.closed"):
                             # Our own close: a trailing final, speech.ended.
@@ -916,8 +936,12 @@ class ContinuingSpeechSession:
                                 )
                             self._ended = self._terminal = True
                             self._reader_done.set()
-                            for event in self._fail_pending("session_closed"):
-                                yield event
+                            failed = self._fail_pending("session_closed")
+                            if not self._closing:
+                                # After our own close the dropped finals may
+                                # have answered these commits: no false failure.
+                                for event in failed:
+                                    yield event
                             yield CanonicalEvent(
                                 type="usage.reported", data=payload["usage"]
                             )
@@ -976,7 +1000,14 @@ class ContinuingSpeechSession:
             # cancel). A stream that failed is not closed cleanly: the relay or
             # the protocol already ended it. One that ended closes as before.
             error = sys.exc_info()[1]
-            if not isinstance(error, (asyncio.CancelledError, GeneratorExit)):
+            if self._close_task is not None:
+                # A close is under way: its closer owns the socket.
+                pass
+            elif self._terminal:
+                # The relay ended the stream, even if the consumer stopped at
+                # its last event: close, with nothing left to wait for.
+                await self.aclose()
+            elif not isinstance(error, (asyncio.CancelledError, GeneratorExit)):
                 await (self.abandon() if error is not None else self.aclose())
 
     async def _next_message(self, messages: Any) -> aiohttp.WSMessage | None:
@@ -1000,12 +1031,29 @@ class ContinuingSpeechSession:
                     await asyncio.wait({receive}, timeout=self._drain_left)
                 self._drain_left -= loop.time() - started
         except BaseException:
+            if receive.done() and not receive.cancelled():
+                self._hand_over(receive)
             receive.cancel()
             raise
         if not receive.done():
             receive.cancel()
             return None
         return receive.result()
+
+    def _hand_over(self, receive: asyncio.Future[Any]) -> None:
+        """A reader stopped after its receive completed: a terminal frame in
+        it still ends our own close, which no longer reads it."""
+        if not self._closing or receive.exception() is not None:
+            return
+        message = receive.result()
+        if message.type is not aiohttp.WSMsgType.TEXT:
+            return
+        try:
+            kind = json.loads(message.data).get("type")
+        except (ValueError, TypeError, AttributeError):
+            return
+        if kind in ("session.closed", "error"):
+            self._terminal = True
 
     def _on_event(self, kind: str, payload: dict[str, Any]) -> list[CanonicalEvent]:
         # commit_failed is the SDK's own marker, never the relay's: one sent by

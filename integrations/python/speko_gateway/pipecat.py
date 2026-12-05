@@ -68,6 +68,9 @@ from .relay import (
 from .relay_speech import RelaySpeechClient
 
 _INTEGRATION_VERSION = "0.1.0"
+# How long an interrupted utterance's input.cancel may take before the
+# stream is aborted anyway.
+_INTERRUPT_CANCEL_SECONDS = 1.0
 _logger = logging.getLogger(__name__)
 
 
@@ -835,8 +838,9 @@ class SpekoTTSService(PipecatTTSService):
         state.interrupted = interrupted
         state.utterance_done.set()
         try:
-            await state.session.cancel()
-        except (GatewayError, OSError):
+            # Bounded: a relay that stops reading must not hold the abort.
+            await asyncio.wait_for(state.session.cancel(), _INTERRUPT_CANCEL_SECONDS)
+        except (GatewayError, OSError, asyncio.TimeoutError, TimeoutError):
             if isinstance(self._client, RelaySpeechClient):
                 self._native_failed = True
         try:
