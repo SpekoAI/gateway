@@ -175,3 +175,38 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(encoded)
 }
+
+func TestBatchTranscribeReportsTheServedModelOnlyWhenItDiffers(t *testing.T) {
+	t.Parallel()
+	for used, want := range map[any]string{"universal-2": "universal-2", "universal-3-5-pro": "", "": "", strings.Repeat("m", 257): "", "bad\nname": "", float64(7): "", "{": ""} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v2/upload":
+				_, _ = w.Write([]byte(`{"upload_url":"https://cdn.assemblyai.com/upload/x"}`))
+			case "/v2/transcript":
+				_, _ = w.Write([]byte(`{"id":"tr_3","status":"queued"}`))
+			default:
+				body, _ := json.Marshal(map[string]any{"id": "tr_3", "status": "completed", "text": "Namaste.", "language_code": "hi", "audio_duration": 2, "speech_model_used": used})
+				if used == "{" {
+					body = []byte(`{"id":"tr_3","status":"completed","text":"Namaste.","language_code":"hi","audio_duration":2,"speech_model_used":{"name":"x"}}`)
+				}
+				_, _ = w.Write(body)
+			}
+		}))
+		adapter, _ := NewBatch(BatchConfig{HTTPClient: server.Client(), PollInterval: 1, AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true})
+		result, err := adapter.Transcribe(context.Background(), runtimepkg.BatchTranscribeRequest{Plan: batchPlan(server.URL + "/v2/transcript"), Audio: strings.NewReader("x"), AudioBytes: 1})
+		server.Close()
+		if err != nil || result.Billing == nil || len(result.Billing.Operations) != 1 {
+			t.Fatalf("speech_model_used %v: %+v %v", used, result, err)
+		}
+		operation := result.Billing.Operations[0]
+		// The granted model still prices the file; the one that ran rides beside it.
+		// A malformed annotation is dropped: the transcript and its complete, measured report still arrive.
+		if result.Text != "Namaste." || !result.Billing.Complete || result.Billing.Validate() != nil || operation.Quantities["duration_seconds"] != 2000 {
+			t.Fatalf("speech_model_used %v: result = %+v", used, result)
+		}
+		if operation.Model != "universal-3-5-pro" || operation.ServedModel != want || operation.Validate() != nil {
+			t.Fatalf("speech_model_used %v: operation = %+v", used, operation)
+		}
+	}
+}

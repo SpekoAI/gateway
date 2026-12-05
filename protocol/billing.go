@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // BillingRevision versions trusted server-side metering, independently of the
@@ -31,6 +32,11 @@ type BillingObservation struct {
 	Channels             int64            `json:"channels,omitempty"`
 	Language             string           `json:"language,omitempty"`
 	Features             []string         `json:"features,omitempty"`
+	// ServedModel is the model the provider says it ran, only when it differs
+	// from Model (AssemblyAI's speech_model_used). Evidence only: the operation
+	// is priced by Model. Once set, or once the operation completed, it cannot
+	// change (contracts BillingObservation.served_model).
+	ServedModel string `json:"served_model,omitempty"`
 }
 
 // BillingReport is the terminal, normalized evidence for an attempt. Complete
@@ -75,6 +81,9 @@ func (o BillingObservation) Validate() error {
 		if !ValidBillingUnit(u) || q < 0 || (u != "duration_seconds" && u != "credits" && u != "provider_cost_usd" && q%1000 != 0) {
 			return errors.New("billing: invalid quantity")
 		}
+	}
+	if o.ServedModel != "" && (strings.TrimSpace(o.ServedModel) == "" || len(o.ServedModel) > 256 || !utf8.ValidString(o.ServedModel) || o.Model == "" || o.ServedModel == o.Model) {
+		return errors.New("billing: invalid served model")
 	}
 	if o.Complete && len(o.Quantities) == 0 {
 		return errors.New("billing: complete operation requires measured quantities")
@@ -136,6 +145,9 @@ func MergeBillingObservation(previous, next BillingObservation) (BillingObservat
 	}
 	if (previous.Complete && (previous.ProviderRequestID != next.ProviderRequestID || previous.ProviderResponseID != next.ProviderResponseID)) || (previous.ProviderRequestID != "" && previous.ProviderRequestID != next.ProviderRequestID) || (previous.ProviderResponseID != "" && previous.ProviderResponseID != next.ProviderResponseID) {
 		return BillingObservation{}, errors.New("billing: provider identity changed")
+	}
+	if (previous.ServedModel != "" || previous.Complete) && previous.ServedModel != next.ServedModel {
+		return BillingObservation{}, errors.New("billing: served model changed")
 	}
 	if next.ContextTokens < previous.ContextTokens || (previous.Complete && (!next.Complete || next.ContextTokens != previous.ContextTokens || len(next.Quantities) != len(previous.Quantities))) {
 		return BillingObservation{}, errors.New("billing: completed evidence changed")

@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/SpekoAI/gateway/internal/batchhttp"
 	"github.com/SpekoAI/gateway/internal/upstream"
@@ -234,18 +236,25 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 	billing.ProviderRequestID = result.ProviderRequestID
 	billing.Features = billingFeatures(request.Options, true)
 	billing.Complete = billing.Complete && err == nil && final.Status == batchStatusDone
+	// A file whose detected language the granted model lacks can run on another
+	// model (AssemblyAI's fallback). The report keeps the granted model, which
+	// prices it, and names the one that ran.
+	if used := servedModelName(final.SpeechModelUsed); used != "" && used != model {
+		billing.ServedModel = used
+	}
 	result.Billing = metering.Report(billing)
 	return result, err
 }
 
 type batchTranscript struct {
-	ID            string  `json:"id"`
-	Status        string  `json:"status"`
-	Error         string  `json:"error"`
-	Text          *string `json:"text"`
-	LanguageCode  string  `json:"language_code"`
-	AudioDuration *int64  `json:"audio_duration"`
-	Words         []struct {
+	ID              string          `json:"id"`
+	Status          string          `json:"status"`
+	Error           string          `json:"error"`
+	Text            *string         `json:"text"`
+	LanguageCode    string          `json:"language_code"`
+	AudioDuration   *int64          `json:"audio_duration"`
+	SpeechModelUsed json.RawMessage `json:"speech_model_used"`
+	Words           []struct {
 		Text    string  `json:"text"`
 		Start   int64   `json:"start"`
 		End     int64   `json:"end"`
@@ -310,4 +319,20 @@ func baseBatchLanguage(tag string) string {
 		return tag[:i]
 	}
 	return tag
+}
+
+// servedModelName reads AssemblyAI's optional speech_model_used annotation.
+// Anything that is not a usable model name (not a string, blank, over the
+// billing report's 256 bytes, or with control characters) is dropped, so a
+// malformed annotation never costs the caller a finished transcript.
+func servedModelName(raw json.RawMessage) string {
+	var name string
+	if len(raw) == 0 || json.Unmarshal(raw, &name) != nil {
+		return ""
+	}
+	name = strings.TrimSpace(name)
+	if len(name) > 256 || !utf8.ValidString(name) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return ""
+	}
+	return name
 }

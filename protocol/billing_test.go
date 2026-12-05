@@ -1,6 +1,9 @@
 package protocol
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestBillingCumulativeEvidence(t *testing.T) {
 	first := BillingObservation{OperationID: "response-1", Model: "model", Mode: "streaming", Quantities: map[string]int64{"input_audio_tokens": 1000}}
@@ -92,5 +95,44 @@ func TestProviderCostEvidencePreservesExactUSD(t *testing.T) {
 	next.QuantityDenominators["provider_cost_usd"] = 1000000001
 	if next.Validate() == nil {
 		t.Fatal("accepted unbounded USD denominator")
+	}
+}
+
+func TestBillingServedModel(t *testing.T) {
+	op := BillingObservation{OperationID: "op", Model: "universal-3-5-pro", Mode: "batch", Quantities: map[string]int64{"duration_seconds": 1000}}
+	served := op.Clone()
+	served.ServedModel = "universal-2"
+	if err := served.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{" ", "universal-3-5-pro", strings.Repeat("m", 257), "bad\xff"} {
+		invalid := op.Clone()
+		invalid.ServedModel = bad
+		if invalid.Validate() == nil {
+			t.Fatalf("accepted served model %q", bad)
+		}
+	}
+	unnamed := served.Clone()
+	unnamed.Model = ""
+	if unnamed.Validate() == nil {
+		t.Fatal("accepted a served model without a model")
+	}
+	// It may appear on an incomplete operation, then cannot change or disappear.
+	if _, err := MergeBillingObservation(op, served); err != nil {
+		t.Fatal(err)
+	}
+	for _, next := range []string{"", "universal-3"} {
+		changed := served.Clone()
+		changed.ServedModel = next
+		if _, err := MergeBillingObservation(served, changed); err == nil {
+			t.Fatalf("accepted served model change to %q", next)
+		}
+	}
+	complete := op.Clone()
+	complete.Complete = true
+	late := complete.Clone()
+	late.ServedModel = "universal-2"
+	if _, err := MergeBillingObservation(complete, late); err == nil {
+		t.Fatal("accepted a served model after completion")
 	}
 }
