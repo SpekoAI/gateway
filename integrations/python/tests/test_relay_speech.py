@@ -692,3 +692,41 @@ async def test_plain_stt_session_matches_a_commits_answer_by_the_id_it_sent(comm
     assert finals == [{"text": "own"}, {"text": "foreign"}, {"text": "answer", **answered}]
     logged = [record.getMessage().split(" ms")[0].rstrip("0123456789") for record in caplog.records]
     assert logged == ["relay speech final ", "relay speech closed "][0 if commit_ids else 1 :]
+
+
+async def test_turn_events_are_asked_for_and_pass_only_when_granted():
+    configures = []
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        configures.append(await ws.receive_json())
+        await ws.send_json({
+            "type": "session.ready", "request_id": "request-fixture", "commit_ids": True, "turn_events": True,
+            "route": {"provider": "fixture", "model": "fixture-model", "region": "fixture-region"},
+        })
+        async for message in ws:
+            control = json.loads(message.data)
+            if control["type"] == "session.close":
+                await ws.send_json({"type": "speech.ended", "audio_end_ms": 400, "received_ms": 500})
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    cfg = config()
+    cfg = SessionConfig(kind=cfg.kind, execution=cfg.execution, request={**cfg.request, "turn_events": True}, media=cfg.media)
+    async with server(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        try:
+            with pytest.raises(ValueError, match="turn_events needs auto_reconnect=False"):
+                await client.open(cfg, auto_reconnect=True)
+            session = await client.open(cfg, auto_reconnect=False)
+            assert session.metadata["turn_events"] is True
+            await session.finish()
+            events = [event async for event in session.events()]
+        finally:
+            await client.aclose()
+    assert configures[0]["turn_events"] is True
+    assert [(event.type, event.data) for event in events if event.type == "speech.ended"] == [
+        ("speech.ended", {"audio_end_ms": 400, "received_ms": 500})
+    ]

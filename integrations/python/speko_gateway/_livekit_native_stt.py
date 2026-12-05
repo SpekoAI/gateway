@@ -178,7 +178,6 @@ class NativeSpeechStream(stt.RecognizeStream):
         reconsider_turn: Callable[[], None] = lambda: None,
         drop_final: Callable[..., bool | Awaitable[bool]] | None = None,
         session_stream: bool = False,
-        stt_turns: bool = False,
     ) -> None:
         super().__init__(
             stt=stt_instance, conn_options=conn_options, sample_rate=sample_rate
@@ -260,10 +259,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._final_batches: dict[str, NativeFinalBatch] = {}
         self._fatal: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         # Session mode: one relay request for the stream's life. A VAD end commits instead of ending the request,
-        # and the turn forms from the commit's answer; with stt_turns and the relay's grant, the provider's own
-        # speech.ended forms it instead.
+        # and the turn forms from the commit's answer.
         self._session_stream = session_stream
-        self._stt_turns = stt_turns
         # The outstanding input.commit: `_commit_answer` resolves when the final that answers it (its last part)
         # arrives, `_commit_published` once the receiver has published that turn, in wire order; `_commit_end`
         # is that turn's end.
@@ -271,15 +268,10 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._commit_published: asyncio.Future[None] | None = None
         self._commit_end: int | None = None
         # Whether the framework was told START_OF_SPEECH with no END_OF_SPEECH since: every turn closes one.
-        # `_speech_generation` counts the intervals opened; `_start_deferred`: an interim's START waits for the
-        # framework to accept the turn before it. `_publishing`: the receiver is publishing a turn (awaiting
-        # drop_final), time that no relay deadline counts.
+        # `_speech_generation` counts the intervals opened. `_publishing`: the receiver is publishing a turn
+        # (awaiting drop_final), time that no relay deadline counts.
         self._speech_open = False
         self._speech_generation = 0
-        self._start_deferred = False
-        self._held_interim: LiveKitSpeechEvent | None = None
-        # Whether the open interval was opened by a deferred START, which belongs to the provider turn after it.
-        self._opened_by_deferral = False
         self._publishing = 0
         # Monotonic seconds the receiver spent publishing turns, closed spans, and the open span's start.
         self._published_seconds = 0.0
@@ -752,11 +744,6 @@ class NativeSpeechStream(stt.RecognizeStream):
                     retryable=False,
                 )
             previous_end, self._last_speech_end = self._last_speech_end, speech_end
-            if self._provider_turns():
-                # The provider's own speech.ended ends this turn (_provider_turn_end), not the local VAD. The local
-                # end may be what a deferred framework commit waits for.
-                self._reconsider_turn()
-                return
             await self._finish_turn(speech_end)
             if self._dropped_all:
                 # Nothing of this request joined the turn: the turn still ends where its own words did.
@@ -837,15 +824,6 @@ class NativeSpeechStream(stt.RecognizeStream):
                             self._publish_exit()
                         if published is not None and not published.done():
                             published.set_result(None)
-                elif event.type == "speech.ended":
-                    if self._provider_turns() and stream is self._gateway_stream:
-                        # Formed here, in event order: the finals that came before it are this turn's, and none
-                        # that come after it are.
-                        self._publish_enter()
-                        try:
-                            await self._provider_turn_end(event)
-                        finally:
-                            self._publish_exit()
                 elif event.type == "session.closed":
                     self._terminal.set_result(None)
                 elif event.type == "transcript.delta":
@@ -858,22 +836,6 @@ class NativeSpeechStream(stt.RecognizeStream):
                         # Never seen by the framework, so it cannot be promoted to a turn; an empty interim
                         # clears what an earlier one showed.
                         event = replace(event, text="")
-                    if self._start_deferred and not self._speech_open:
-                        # Every replacement, an empty one included, updates the held caption.
-                        if event.text.strip():
-                            self._request_interims.add(" ".join(event.text.split()))
-                        self._held_interim = event if event.text.strip() else None
-                        continue
-                    if event.text.strip() and self._provider_turns() and not self._speech_open:
-                        # New words after a provider-ended turn: the framework hears speech before their interim,
-                        # but only once it accepted that turn, or the START would cancel its commit. Until then
-                        # the interim is held, and shown after the START.
-                        self._request_interims.add(" ".join(event.text.split()))
-                        if self._turn_commit is not None and not self._turn_commit.done():
-                            self._start_deferred = True
-                            self._held_interim = event
-                            continue
-                        self._open_speech()
                     self._last_interim = event
                     if event.text.strip():
                         self._request_interims.add(" ".join(event.text.split()))
@@ -949,8 +911,6 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._turn_commit.set_result(None)
             self._commit_mark = None
             self._promotable = set()
-            if self._start_deferred:
-                self._open_speech(deferred=True)
 
     def _is_turn(self, transcript: str) -> bool:
         """`transcript` is the pending turn: its text, or its text with one promoted interim of a dropped
@@ -1056,22 +1016,11 @@ class NativeSpeechStream(stt.RecognizeStream):
             seen, was_recovering = reconnects, recovering
             period_start, credit_start = loop.time(), self._publish_credit()
 
-    def _open_speech(self, *, deferred: bool = False) -> None:
-        self._start_deferred = False
-        held, self._held_interim = self._held_interim, None
+    def _open_speech(self) -> None:
         if not self._speech_open:
             self._speech_open = True
             self._speech_generation += 1
-            self._opened_by_deferral = deferred
             self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH))
-        if held is not None:
-            self._last_interim = held
-            self._emit(held, stt.SpeechEventType.INTERIM_TRANSCRIPT)
-
-    def _retire_deferred_start(self) -> None:
-        """A provider turn that ended with no words takes its deferred START and held interim with it."""
-        self._start_deferred = False
-        self._held_interim = None
 
     def _publish_credit(self) -> float:
         """Seconds the receiver has spent publishing turns so far, the open span included."""
@@ -1090,27 +1039,6 @@ class NativeSpeechStream(stt.RecognizeStream):
         if self._publishing == 0 and self._publish_started is not None:
             self._published_seconds += asyncio.get_running_loop().time() - self._publish_started
             self._publish_started = None
-
-    def _provider_turns(self) -> bool:
-        """The provider's own end of turn ends turns: asked for (stt_turns) and granted by the relay."""
-        stream = self._gateway_stream
-        return self._stt_turns and stream is not None and getattr(stream, "turn_events", False) is True
-
-    async def _provider_turn_end(self, event: LiveKitSpeechEvent) -> None:
-        """The relay's speech.ended, in wire order up to the terminal frame (a close forms only what is left after
-        it): the finals since the last turn form one. With none, an open speech interval still ends."""
-        if not (self._finals or self._open_parts or self._speech_open):
-            self._retire_deferred_start()
-            return
-        speech_end = None
-        end = event.end_time
-        if end is not None and math.isfinite(end) and end >= 0:
-            # The provider's time is on the request's timeline; never past the audio actually sent.
-            speech_end = min(
-                self._request_start_sample + round(end * self._sample_rate), self._processed_samples
-            )
-        await self._emit_turn(speech_end, continues=True)
-        self._reconsider_turn()
 
     async def _commit(self, stream: LiveKitSTTStream, receiver: asyncio.Task[None], speech_end: int | None) -> None:
         """Session mode at a VAD end: commit the audio so far and wait until the receiver has published the turn
@@ -1160,8 +1088,6 @@ class NativeSpeechStream(stt.RecognizeStream):
             # A session request that heard nothing since its last turn (its closing commit answered empty) ends
             # without another.
             await self._emit_turn(speech_end, continues=False)
-        # Nothing follows the close: a START still waiting for the previous turn's acceptance never comes.
-        self._retire_deferred_start()
         self._gateway_stream = None
         self._receiver = None
         # The request has ended at the relay: a cancel while its socket closes
@@ -1180,7 +1106,6 @@ class NativeSpeechStream(stt.RecognizeStream):
         single = not self._session_stream and len(self._finals) == 1
         # The speech interval this turn belongs to, before drop_final may wait: the VAD can open a new one meanwhile.
         open_before, generation_before = self._speech_open, self._speech_generation
-        deferred_before = self._start_deferred
         if continues:
             self._dropped_all = False
         if self._drop_final is not None and self._finals:
@@ -1193,15 +1118,10 @@ class NativeSpeechStream(stt.RecognizeStream):
             # A commit's empty answer only correlates the turn; left last, it would hide the words before it from
             # the canonical reconciliation that reads the batch's last member.
             self._finals = [event for event in self._finals if event.text or event.canonical_text]
-        # An interval opened during the filter by this turn's own deferred START is this turn's.
-        opened_by_this = (
-            deferred_before and self._speech_generation != generation_before and self._opened_by_deferral
-        )
-        owns_open = (open_before and self._speech_generation == generation_before) or opened_by_this
+        owns_open = open_before and self._speech_generation == generation_before
         if self._session_stream and not owns_open and not any(event.text.strip() for event in self._finals):
             # No words (an empty answer, or every final dropped) and no speech interval of this turn's open: nothing
             # to tell the framework. No END_OF_SPEECH without its START, and none for an interval opened since.
-            self._retire_deferred_start()
             if continues:
                 self._finals = []
                 self._final_chars = 0
@@ -1213,10 +1133,9 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._session_stream
             and not open_before
             and self._speech_generation != generation_before
-            and not opened_by_this
         )
         if self._session_stream and self._finals and not reopened:
-            # A provider turn inside a speech interval the framework already saw close opens a new one.
+            # Words for a speech interval the framework already saw close open a new one.
             self._open_speech()
         if self._wait_for_turn_commit:
             # Some SDK versions retain this stream across Agent handoffs.
@@ -1301,8 +1220,6 @@ class NativeSpeechStream(stt.RecognizeStream):
         """A dropped final's words may still be the framework's interim, which it can promote to a turn on an
         explicit commit: cleared in event order, as soon as the final is known dropped, unless a newer
         interim has replaced it."""
-        # A held caption is older than the dropped final: it goes too.
-        self._held_interim = None
         shown = self._last_interim
         if shown is superseded and shown is not None and shown.text.strip() and self._gateway_stream is not None:
             self._last_interim = replace(shown, text="")

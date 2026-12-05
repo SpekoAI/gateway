@@ -229,7 +229,6 @@ class STT(stt.STT):
         agent_text: bool | None = None,
         drop_final: Callable[..., bool | Awaitable[bool]] | None = None,
         session_stream: bool = False,
-        stt_turns: bool = False,
     ) -> None:
         # session_stream (native relay STT, streaming only): one relay request
         # for the stream's life, opened at the first speech, instead of one per
@@ -237,10 +236,6 @@ class STT(stt.STT):
         # a VAD end of speech sends input.commit and the turn forms from that
         # commit's answer. Speaker labels keep one scope for the request. Needs
         # auto_reconnect=False: a dropped request is not replayed.
-        # stt_turns (needs session_stream): the provider's own end of turn
-        # (the relay's speech.ended) ends the turn instead of the VAD, for
-        # LiveKit's turn_detection="stt". When the relay does not grant it for
-        # the route, turns end at the VAD as with session_stream alone.
         # drop_final (native relay STT, streaming only): called as
         # drop_final(text, final=True) when each provider final arrives, and
         # applied when its request ends, before the turn is formed. True drops
@@ -266,14 +261,11 @@ class STT(stt.STT):
             raise ValueError(
                 "Native relay STT requires a local turn_vad for speech boundaries"
             )
-        if (session_stream or stt_turns) and not isinstance(client, RelaySpeechClient):
-            raise ValueError("session_stream and stt_turns need the native relay (RelaySpeechClient)")
-        if stt_turns and not session_stream:
-            raise ValueError("stt_turns needs session_stream=True")
+        if session_stream and not isinstance(client, RelaySpeechClient):
+            raise ValueError("session_stream needs the native relay (RelaySpeechClient)")
         if session_stream and auto_reconnect is not False:
             raise ValueError("session_stream needs auto_reconnect=False: a session-long request is never replayed")
         self._session_stream = session_stream
-        self._stt_turns = stt_turns
         self._turn_vad = turn_vad if isinstance(client, RelaySpeechClient) else None
         self._native_failed = False
         # Options are declared here and enforced at session create: a provider
@@ -733,7 +725,6 @@ class STT(stt.STT):
             stt_options=self._stt_options,
             auto_reconnect=self._auto_reconnect,
             on_continuation=self._on_continuation,
-            turn_events=self._stt_turns and not recognize,
         )
         if isinstance(self._client, RelaySpeechClient):
             def prepare_native_turn() -> None:
@@ -759,7 +750,6 @@ class STT(stt.STT):
                 drop_final=None if recognize else self._drop_final,
                 input_timeline=native_input_timeline(self._native_input_binding) if not recognize and not manual_turns else None,
                 session_stream=self._session_stream and not recognize,
-                stt_turns=self._stt_turns and not recognize,
             )
         else:
             bind_local_transcript(self)

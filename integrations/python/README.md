@@ -579,26 +579,6 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
 - The connection is billed for every second it is open, not only speech.
 - Limit: a final the provider sends for a turn's audio after the commit's
   answer joins the next turn.
-
-The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
-
-- Asks the Router for `speech.ended` (`session.configure` `turn_events`).
-  When `session.ready` grants it (`turn_events: true`), the provider's
-  verdict ends the turn: the finals before it form the turn, then
-  `END_OF_SPEECH` at the provider's `audio_end_ms`. A VAD end of speech
-  then commits nothing. This is what LiveKit's `turn_detection="stt"`
-  needs.
-- When the Router does not grant it for the route, turns end at the VAD as
-  in session mode.
-- Until LiveKit has accepted a provider-ended turn, the next words' interim
-  is held, and `START_OF_SPEECH` with that interim follows the acceptance.
-- Limit: when the VAD opens new speech while a provider turn's finals are
-  still waiting on `drop_final`, and the filter keeps them, they join the
-  new speech's turn instead of ending at the provider's end of turn.
-- A `speech.ended` the Router did not grant fails the stream.
-- With `AgentSession.bind_session`, the framework's commit still waits for
-  the local VAD to hear no speech, so the turn commits at the later of the
-  provider's end of turn and the VAD's.
 - The last part of each provider final carries the whole text as
   `canonical_text`.
 - `stt.MultiSpeakerAdapter` and a single-model `stt.FallbackAdapter` may
