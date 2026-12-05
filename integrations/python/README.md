@@ -602,8 +602,10 @@ The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
   session mode.
 - Limit, as in the plugins: words that follow `END_OF_SPEECH` before the
   framework commits the turn merge into it.
-- Limit: a mid-call STT change (a new stream) starts a new request. A turn
-  in flight then ends with the old stream.
+- Limit: a mid-call STT change (the worker's `recover_stt`) closes the old
+  stream. The finals it still holds form a turn at its close. The new stream
+  opens a new request at the next speech, and when its route is not granted,
+  turns end at the VAD.
 - A `speech.ended` the Router did not grant fails the stream.
 - `received_ms` on `speech.ended` is the relay's measurement. Turns are
   timed from `audio_end_ms` only.
