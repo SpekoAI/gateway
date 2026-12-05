@@ -872,6 +872,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                 elif event.type == "session.closed":
                     self._terminal.set_result(None)
                 elif event.type == "transcript.delta":
+                    # The provider's words open speech even when the filter then hides them.
+                    heard = bool(event.text.strip())
                     # Not while the stream tears down: no guard starts once its session is closing.
                     if (
                         self._drop_final is not None
@@ -881,7 +883,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                         # Never seen by the framework, so it cannot be promoted to a turn; an empty interim
                         # clears what an earlier one showed.
                         event = replace(event, text="")
-                    if event.text.strip() and self._provider_turns() and stream is self._gateway_stream:
+                    if heard and self._provider_turns() and stream is self._gateway_stream:
                         self._open_speech()
                     self._last_interim = event
                     if event.text.strip():

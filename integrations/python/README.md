@@ -616,6 +616,9 @@ The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
 - Limit: when the route does not grant it, the first `START_OF_SPEECH`
   waits for `session.ready`.
 - A `speech.ended` the Router did not grant fails the stream.
+- Limit: inside LiveKit's single-model `FallbackAdapter`, a FINAL that an
+  agent's `stt_node` still holds when the closed stream is garbage-collected
+  is no longer checked against the provider's text.
 - Limit, in every native mode: audio reaches the Router only after the local
   VAD has analysed it. A VAD that does not pad idle input can hold its last
   half window from the provider until more audio arrives.

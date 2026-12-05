@@ -702,3 +702,48 @@ async def test_a_filter_answer_done_before_its_callback_ran_counts():
     # Resolved, then read with no yield in between: its done callback has not run yet.
     verdict.set_result(True)
     assert await decision.dropped() is True
+
+async def test_a_dropped_first_interim_still_opens_speech_before_it():
+    source = ControlledVAD()
+    sent = asyncio.Event()
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(ready(turn_events=True))
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                if not sent.is_set():
+                    sent.set()
+                    await ws.send_json({"type": "transcript.delta", "text": "hello"})
+                    await ws.send_json({"type": "transcript.final", "text": "hello"})
+                    await ws.send_json({"type": "speech.ended", "audio_end_ms": 300})
+                continue
+            control = json.loads(message.data)
+            if control["type"] == "input.commit":
+                await ws.send_json({"type": "transcript.final", "text": "", "commit_id": control["commit_id"]})
+            elif control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        # The interim is dropped, the final kept.
+        model = session_stt(client, source, stt_turns=True, drop_final=lambda text, final=True: not final)
+        stream = model.stream(manual_turns=True)
+        try:
+            await push(stream, source, audio(8000))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            events = [await next_event(stream) for _ in range(4)]
+            source.emit(vad.VADEventType.END_OF_SPEECH)
+            stream.end_input()
+            assert [event async for event in stream] == []
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()
+    S = stt.SpeechEventType
+    assert [e.type for e in events] == [S.START_OF_SPEECH, S.INTERIM_TRANSCRIPT, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH]
+    assert events[1].alternatives[0].text == ""
