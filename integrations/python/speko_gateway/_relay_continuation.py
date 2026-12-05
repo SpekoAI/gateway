@@ -760,19 +760,19 @@ class ContinuingSpeechSession:
         session.close on the live session and wait, up to the close bound, for
         the relay's terminal frame before closing the socket. Trailing frames
         (a final, speech.ended) are read and dropped."""
-        await self._close(clean=True)
+        await self._end(clean=True)
 
     async def abandon(self) -> None:
         """Close at once, with no session.close: for a stream this client no
         longer owns (a takeover's seal)."""
-        await self._close(clean=False)
+        await self._end(clean=False)
 
-    async def _close(self, *, clean: bool) -> None:
+    async def _end(self, *, clean: bool) -> None:
         if self._close_task is None:
-            self._close_task = asyncio.ensure_future(self._closing(clean))
+            self._close_task = asyncio.ensure_future(self._ending(clean))
         await asyncio.shield(self._close_task)
 
-    async def _closing(self, clean: bool) -> None:
+    async def _ending(self, clean: bool) -> None:
         started = time.monotonic()
         outcome = "closed" if self._terminal else "abandoned"
         if (
