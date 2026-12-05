@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -995,6 +996,72 @@ func TestTranscribeKeepsAnEndInterruptedByTheCloseDrain(t *testing.T) {
 	}
 	if !ended {
 		t.Fatal("the turn's end was lost to the close drain")
+	}
+}
+
+// sendEnds keeps the end a cancellation interrupts, with those after it, and
+// the terminal drain sends them first, each once, before ends of turns that
+// never completed.
+func TestSendEndsKeepsWhatCancellationInterrupts(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := &sttStream{ctx: ctx, events: make(chan runtimepkg.ProviderEvent, 3)}
+	for range 3 {
+		s.events <- runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved}
+	}
+	end := func(n int) pendingEnd { return pendingEnd{data: json.RawMessage(fmt.Sprintf(`{"n":%d}`, n))} }
+	s.sendEnds([]pendingEnd{end(1), end(2)})
+	if len(s.unsentEnds) != 2 {
+		t.Fatalf("unsent = %d, want both ends kept", len(s.unsentEnds))
+	}
+	s.openTurns = []*openTurn{{id: 3, named: true, ends: []pendingEnd{end(3)}}}
+	for range 3 {
+		<-s.events
+	}
+	s.releaseHeldEnds(true)
+	if len(s.unsentEnds) != 0 || len(s.openTurns[0].ends) != 0 {
+		t.Fatal("ends still held after the terminal drain")
+	}
+	for want := 1; want <= 3; want++ {
+		event := <-s.events
+		if event.Type != protocol.EventSpeechEnded || string(event.Data) != fmt.Sprintf(`{"n":%d}`, want) {
+			t.Fatalf("event %d = %s %s, want end %d", want, event.Type, event.Data, want)
+		}
+	}
+	if len(s.events) != 0 {
+		t.Fatal("an end was sent twice")
+	}
+}
+
+// An end the error frame's first send loses to cancellation still reaches the
+// reader before the error: the reader stops reading at the error.
+func TestAnErrorFrameWaitsForAnInterruptedEnd(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := &sttStream{ctx: ctx, events: make(chan runtimepkg.ProviderEvent, 1), setupDone: make(chan error, 1)}
+	s.events <- runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved}
+	s.openTurns = []*openTurn{{id: 1, named: true, ends: []pendingEnd{{data: json.RawMessage(`{"n":1}`)}}}}
+	second := make(chan runtimepkg.ProviderEvent, 1)
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		<-s.events
+		second <- <-s.events
+	}()
+	raw := []byte(`{"type":"error","message":"audio too quiet"}`)
+	var message serverMessage
+	if err := json.Unmarshal(raw, &message); err != nil {
+		t.Fatal(err)
+	}
+	s.handle(message, raw)
+	select {
+	case event := <-second:
+		if event.Type != protocol.EventSpeechEnded {
+			t.Fatalf("event after the filler = %+v, want the held end before the error", event)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held end never reached the reader")
 	}
 }
 

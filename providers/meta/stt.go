@@ -738,8 +738,6 @@ func (s *sttStream) readLoop() {
 		// out the setup timeout, which is how the Gemini socket behaved.
 		_, payload, err := s.conn.Read(s.ctx)
 		if err != nil {
-			// A turn end Meta announced is not lost with the socket.
-			s.releaseHeldEnds(true)
 			s.finish(err)
 			return
 		}
@@ -772,8 +770,11 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 	}
 	switch message.Type {
 	case eventError:
-		// The ends Meta announced come before the error that ends the stream.
+		// The ends Meta announced come before the error that ends the stream;
+		// one the stream's cancellation interrupts gets the bounded retry
+		// before the error is visible, since the reader stops at the error.
 		s.releaseHeldEnds(false)
+		s.releaseHeldEnds(true)
 		s.billingInvalid = true
 		err := &runtimepkg.ProviderError{
 			Code: "provider_rejected_request", Message: "Meta transcribe reported an error",
@@ -1114,6 +1115,10 @@ func (s *sttStream) finish(err error) {
 	// evidence partial.
 	cleanClose := websocket.CloseStatus(err) == websocket.StatusNormalClosure && s.inputClosed.Load() && !s.closed.Load()
 	covered := s.endStreamSent.Load() && !s.aborted.Load() && !providerFailed && s.processedCoversForwarded()
+	// A turn end Meta announced is not lost with the socket. It goes out
+	// after the close is classified, so a wait to deliver it cannot change
+	// the billing verdict.
+	s.releaseHeldEnds(true)
 	s.emitFinalBilling(cleanClose || covered)
 	if !providerFailed {
 		return
