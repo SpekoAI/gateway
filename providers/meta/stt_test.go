@@ -214,14 +214,16 @@ func eventData(t *testing.T, event runtimepkg.ProviderEvent) map[string]any {
 }
 
 // Cumulative partials are published as deltas and speechComplete as the
-// turn's final, with the VAD boundaries around them.
+// turn's final. Meta's speechEnd comes before speechComplete on the wire, but
+// speech.ended follows the turn's final, still at speechEnd's position: a
+// client that ends its turn on speech.ended takes the finals before it.
 func TestTranscribeStreamsPartialsThenTurnFinal(t *testing.T) {
 	t.Parallel()
 	fake := newFakeRealtime(t,
 		`{"type":"speechStart","turnId":1,"audioProcessedMs":1200}`,
 		`{"type":"transcript","transcript":"how is","final":false,"audioProcessedMs":2000}`,
 		`{"type":"transcript","transcript":"how is the weather","final":false,"audioProcessedMs":2400}`,
-		`{"type":"speechEnd","turnId":1,"audioProcessedMs":3600}`,
+		`{"type":"speechEnd","turnId":1,"audioProcessedMs":3400}`,
 		`{"type":"speechComplete","turnId":1,"transcript":"How is the weather?","audioProcessedMs":3600}`,
 	)
 	request := realtimeRequest(fake.endpoint())
@@ -244,8 +246,8 @@ func TestTranscribeStreamsPartialsThenTurnFinal(t *testing.T) {
 		protocol.EventSessionReady, protocol.EventUsageObserved,
 		protocol.EventSpeechStarted,
 		protocol.EventTranscriptDelta, protocol.EventTranscriptDelta,
-		protocol.EventSpeechEnded,
 		protocol.EventTranscriptFinal,
+		protocol.EventSpeechEnded,
 	})
 	if data := eventData(t, events[0]); data["provider_request_id"] != "sess-1" {
 		t.Fatalf("session.ready = %v, want the acknowledged sessionId", data)
@@ -259,17 +261,17 @@ func TestTranscribeStreamsPartialsThenTurnFinal(t *testing.T) {
 	if data := eventData(t, events[4]); data["text"] != "how is the weather" {
 		t.Fatalf("second delta = %v, want the cumulative partial as sent", data)
 	}
-	if data := eventData(t, events[5]); data["reason"] != "end_of_turn" || data["turn_id"] != float64(1) {
-		t.Fatalf("speech.ended = %v", data)
+	if data := eventData(t, events[6]); data["reason"] != "end_of_turn" || data["turn_id"] != float64(1) || data["audio_end_ms"] != float64(3400) {
+		t.Fatalf("speech.ended = %v, want turn 1 at speechEnd's position", data)
 	}
-	final := eventData(t, events[6])
+	final := eventData(t, events[5])
 	if final["speech_final"] != true || final["text"] != "How is the weather?" || final["is_final"] != true || final["turn_id"] != float64(1) || final["provider_request_id"] != "sess-1" {
 		t.Fatalf("final = %v, want the cleaned speechComplete text", final)
 	}
 	if _, present := final["speaker"]; present {
 		t.Fatalf("final = %v, want no speaker outside diarization", final)
 	}
-	if _, present := events[6].Extensions[extensionID]; !present {
+	if _, present := events[5].Extensions[extensionID]; !present {
 		t.Fatal("final carries no raw vendor frame under the extension id")
 	}
 
@@ -423,11 +425,45 @@ func TestTranscribeFallsBackToTheLastPartialAndSuppressesEmptyTurns(t *testing.T
 		protocol.EventSpeechStarted, protocol.EventTranscriptDelta, protocol.EventTranscriptFinal,
 		protocol.EventTranscriptFinal,
 	})
+	// The silent turn's end still comes once, after its (empty) completion.
+	if data := eventData(t, events[3]); data["turn_id"] != float64(1) || data["audio_end_ms"] != float64(300) {
+		t.Fatalf("speech.ended = %v, want turn 1 at 300 ms", data)
+	}
 	if data := eventData(t, events[6]); data["text"] != "okay then" {
 		t.Fatalf("final = %v, want the last cumulative partial", data)
 	}
 	if data := eventData(t, events[7]); data["text"] != "pushed" || data["is_final"] != true {
 		t.Fatalf("final-flagged transcript = %v, want honored as a final", data)
+	}
+}
+
+// A speechEnd whose turn never completes still ends its turn: its
+// speech.ended comes once, before the next turn starts, and the next turn's
+// final has no end of its own unless Meta sends one.
+func TestTranscribeEndsAnUncompletedTurnBeforeTheNext(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t,
+		`{"type":"speechStart","turnId":1,"audioProcessedMs":100}`,
+		`{"type":"transcript","transcript":"wait","final":false,"audioProcessedMs":300}`,
+		`{"type":"speechEnd","turnId":1,"audioProcessedMs":500}`,
+		`{"type":"speechStart","turnId":2,"audioProcessedMs":900}`,
+		`{"type":"speechComplete","turnId":2,"transcript":"Go on.","audioProcessedMs":1300}`,
+	)
+	stream, ctx := openRealtime(t, fake, realtimeRequest(fake.endpoint()))
+	if err := stream.WriteAudio(ctx, []byte("pcm")); err != nil {
+		t.Fatalf("WriteAudio: %v", err)
+	}
+	events := expectEvents(t, stream, ctx, []protocol.EventType{
+		protocol.EventSessionReady, protocol.EventUsageObserved,
+		protocol.EventSpeechStarted, protocol.EventTranscriptDelta,
+		protocol.EventSpeechEnded, protocol.EventSpeechStarted,
+		protocol.EventTranscriptFinal,
+	})
+	if data := eventData(t, events[4]); data["turn_id"] != float64(1) || data["audio_end_ms"] != float64(500) {
+		t.Fatalf("speech.ended = %v, want turn 1 at 500 ms", data)
+	}
+	if data := eventData(t, events[6]); data["turn_id"] != float64(2) || data["text"] != "Go on." {
+		t.Fatalf("final = %v", data)
 	}
 }
 
