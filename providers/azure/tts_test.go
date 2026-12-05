@@ -345,3 +345,80 @@ func TestTTSReportsAResponseCutMidSample(t *testing.T) {
 	}
 	_ = stream.Close(context.Background())
 }
+
+// A caller that sends its next text as soon as it reads audio.done must not
+// find the finished utterance still in flight. Holding the body's Close keeps
+// the reader's deferred cleanup from running, so the test fails if the slot is
+// freed only there, after audio.done.
+func TestTTSTextAppendedRightAfterAudioDoneIsAccepted(t *testing.T) {
+	t.Parallel()
+	server, _ := newFakeSynthesis(t, http.StatusOK, "audio/basic", []byte{1, 2, 3, 4})
+	release := make(chan struct{})
+	endpoint, _ := url.Parse(server.URL)
+	adapter, err := NewTTS(TTSConfig{
+		AllowedEndpointHosts: []string{endpoint.Hostname()}, AllowInsecureEndpoint: true, GracefulCloseIdleTimeout: time.Second,
+		HTTPClient: &http.Client{Transport: heldCloseTransport{release: release}},
+	})
+	if err != nil {
+		t.Fatalf("NewTTS: %v", err)
+	}
+	stream, err := adapter.Open(context.Background(), ttsRequest(server.URL, TTSModelMAIVoice21Flash, "en-GB-Emily"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = stream.Close(context.Background()) }()
+	defer close(release)
+	if err := stream.AppendText(context.Background(), "hello"); err != nil {
+		t.Fatalf("AppendText: %v", err)
+	}
+	if err := stream.CommitText(context.Background()); err != nil {
+		t.Fatalf("CommitText: %v", err)
+	}
+	for {
+		select {
+		case event, ok := <-stream.Events():
+			if !ok {
+				t.Fatal("events closed before audio.done")
+			}
+			if event.Err != nil {
+				t.Fatalf("event error: %v", event.Err)
+			}
+			if event.Type != protocol.EventAudioDone {
+				continue
+			}
+			// The reader's deferred cleanup is still blocked in Close, so the
+			// slot must already be free when audio.done arrives.
+			if err := stream.AppendText(context.Background(), "next"); err != nil {
+				t.Fatalf("AppendText right after audio.done: %v", err)
+			}
+			return
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for audio.done")
+		}
+	}
+}
+
+// heldCloseTransport hands out response bodies whose Close blocks until
+// release is closed. The reader closes the body in its deferred cleanup, so
+// while the test holds Close, a slot that is only freed by that cleanup stays
+// taken.
+type heldCloseTransport struct{ release <-chan struct{} }
+
+func (h heldCloseTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := http.DefaultTransport.RoundTrip(request)
+	if err != nil {
+		return nil, err
+	}
+	response.Body = heldCloseBody{ReadCloser: response.Body, release: h.release}
+	return response, nil
+}
+
+type heldCloseBody struct {
+	io.ReadCloser
+	release <-chan struct{}
+}
+
+func (b heldCloseBody) Close() error {
+	<-b.release
+	return b.ReadCloser.Close()
+}

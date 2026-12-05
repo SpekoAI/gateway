@@ -338,3 +338,83 @@ func speechifyEventWithin(t *testing.T, events <-chan runtimepkg.ProviderEvent) 
 		return runtimepkg.ProviderEvent{}
 	}
 }
+
+// A caller that sends its next text as soon as it reads audio.done must not
+// find the finished utterance still in flight. Holding the body's Close keeps
+// the reader's deferred cleanup from running, so the test fails if the slot is
+// freed only there, after audio.done.
+func TestTextAppendedRightAfterAudioDoneIsAccepted(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "audio/L16;rate=24000;channels=1")
+		_, _ = w.Write([]byte{0, 1, 2, 3})
+	}))
+	defer server.Close()
+	release := make(chan struct{})
+	parsed, _ := url.Parse(server.URL)
+	adapter, err := New(Config{
+		AllowedEndpointHosts: []string{parsed.Hostname()}, AllowInsecureEndpoint: true,
+		HTTPClient: &http.Client{Transport: heldCloseTransport{release: release}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := adapter.Open(context.Background(), adapterRequest(server.URL+streamPath, "simba-3.2"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = stream.Close(context.Background()) }()
+	defer close(release)
+	if err := stream.AppendText(context.Background(), "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CommitText(context.Background()); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	for {
+		select {
+		case event, ok := <-stream.Events():
+			if !ok {
+				t.Fatal("events closed before audio.done")
+			}
+			if event.Err != nil {
+				t.Fatalf("event error: %v", event.Err)
+			}
+			if event.Type != protocol.EventAudioDone {
+				continue
+			}
+			// The reader's deferred cleanup is still blocked in Close, so the
+			// slot must already be free when audio.done arrives.
+			if err := stream.AppendText(context.Background(), "next"); err != nil {
+				t.Fatalf("AppendText right after audio.done: %v", err)
+			}
+			return
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for audio.done")
+		}
+	}
+}
+
+// heldCloseTransport hands out response bodies whose Close blocks until
+// release is closed. The reader closes the body in its deferred cleanup, so
+// while the test holds Close, a slot that is only freed by that cleanup stays
+// taken.
+type heldCloseTransport struct{ release <-chan struct{} }
+
+func (h heldCloseTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := http.DefaultTransport.RoundTrip(request)
+	if err != nil {
+		return nil, err
+	}
+	response.Body = heldCloseBody{ReadCloser: response.Body, release: h.release}
+	return response, nil
+}
+
+type heldCloseBody struct {
+	io.ReadCloser
+	release <-chan struct{}
+}
+
+func (b heldCloseBody) Close() error {
+	<-b.release
+	return b.ReadCloser.Close()
+}

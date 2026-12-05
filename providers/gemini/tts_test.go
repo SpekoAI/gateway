@@ -700,3 +700,96 @@ func TestTTSPCMRejectsAnExtensibleContainer(t *testing.T) {
 		t.Fatal("a WAVE_FORMAT_EXTENSIBLE container was accepted as plain PCM")
 	}
 }
+
+// A caller that sends its next text as soon as it reads audio.done must not
+// find the finished utterance still in flight. Holding the body's Close keeps
+// the reader's deferred cleanup from running, so the test fails if the slot is
+// freed only there, after audio.done.
+func TestTextAppendedRightAfterAudioDoneIsAccepted(t *testing.T) {
+	for name, text := range map[string]string{
+		"streaming":     "hello",
+		"non-streaming": strings.Repeat("a long sentence. ", ttsStreamMaxChars/16+1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			audio := []byte{1, 2, 3, 4}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, streamGenerateContentSuffix) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, sseFrame(t, audio, finishReasonStop))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(blobResponse(t, "audio/L16;rate=24000", audio))
+			}))
+			defer server.Close()
+			release := make(chan struct{})
+			parsed, _ := url.Parse(server.URL)
+			adapter, err := NewTTS(TTSConfig{
+				AllowedEndpointHosts: []string{parsed.Hostname()}, AllowInsecureEndpoint: true,
+				HTTPClient: &http.Client{Transport: heldCloseTransport{release: release}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, err := adapter.Open(context.Background(), ttsAdapterRequest(server.URL+"/v1beta/models", TTSModel, ""))
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer func() { _ = stream.Close(context.Background()) }()
+			defer close(release)
+			if err := stream.AppendText(context.Background(), text); err != nil {
+				t.Fatal(err)
+			}
+			if err := stream.CommitText(context.Background()); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			for {
+				select {
+				case event, ok := <-stream.Events():
+					if !ok {
+						t.Fatal("events closed before audio.done")
+					}
+					if event.Err != nil {
+						t.Fatalf("event error: %v", event.Err)
+					}
+					if event.Type != protocol.EventAudioDone {
+						continue
+					}
+					// The reader's deferred cleanup is still blocked in Close, so the
+					// slot must already be free when audio.done arrives.
+					if err := stream.AppendText(context.Background(), "next"); err != nil {
+						t.Fatalf("AppendText right after audio.done: %v", err)
+					}
+					return
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for audio.done")
+				}
+			}
+		})
+	}
+}
+
+// heldCloseTransport hands out response bodies whose Close blocks until
+// release is closed. The reader closes the body in its deferred cleanup, so
+// while the test holds Close, a slot that is only freed by that cleanup stays
+// taken.
+type heldCloseTransport struct{ release <-chan struct{} }
+
+func (h heldCloseTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := http.DefaultTransport.RoundTrip(request)
+	if err != nil {
+		return nil, err
+	}
+	response.Body = heldCloseBody{ReadCloser: response.Body, release: h.release}
+	return response, nil
+}
+
+type heldCloseBody struct {
+	io.ReadCloser
+	release <-chan struct{}
+}
+
+func (b heldCloseBody) Close() error {
+	<-b.release
+	return b.ReadCloser.Close()
+}
