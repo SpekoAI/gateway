@@ -940,13 +940,15 @@ func TestProviderCloseStatusDuringLocalCloseIsAFailure(t *testing.T) {
 func TestTranscribeKeepsAnEndInterruptedByTheCloseDrain(t *testing.T) {
 	t.Parallel()
 	fake := newFakeRealtime(t,
-		`{"type":"speechStart","turnId":1,"audioProcessedMs":10}`,
-		`{"type":"speechEnd","turnId":1,"audioProcessedMs":50}`,
-		`{"type":"speechComplete","turnId":1,"transcript":"Bye.","audioProcessedMs":90}`,
+		// No audioProcessedMs: each would add a usage event to the buffer.
+		`{"type":"speechStart","turnId":1}`,
+		`{"type":"speechEnd","turnId":1}`,
+		`{"type":"speechComplete","turnId":1,"transcript":"Bye."}`,
 	)
-	// Three slots hold the ack's usage event and Open's two events, so the
-	// read loop blocks delivering the turn's events.
-	adapter, err := NewSTT(STTConfig{AllowedEndpointHosts: []string{fake.host()}, AllowInsecureEndpoint: true, SetupTimeout: 5 * time.Second, CloseDrainTimeout: 5 * time.Second, EventBuffer: 3})
+	// Three slots hold the ack's usage event and Open's two events, the
+	// fourth speech.started; the end is held, so the read loop blocks
+	// delivering the turn's final.
+	adapter, err := NewSTT(STTConfig{AllowedEndpointHosts: []string{fake.host()}, AllowInsecureEndpoint: true, SetupTimeout: 5 * time.Second, CloseDrainTimeout: 5 * time.Second, EventBuffer: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -962,6 +964,21 @@ func TestTranscribeKeepsAnEndInterruptedByTheCloseDrain(t *testing.T) {
 	t.Cleanup(func() { _ = s.Abort(context.Background()) })
 	if err := stream.WriteAudio(ctx, make([]byte, bytesPerSecond24k/10)); err != nil {
 		t.Fatal(err)
+	}
+	// Wait until the read loop has taken the completion: the turn is named
+	// and no longer open, and its final is blocked on the full buffer.
+	for {
+		s.turnMu.Lock()
+		completed := s.turnNamed && len(s.openTurns) == 0
+		s.turnMu.Unlock()
+		if completed {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the read loop never took the completion")
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 	if err := stream.Close(ctx); err != nil {
 		t.Fatal(err)
