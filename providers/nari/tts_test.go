@@ -436,6 +436,7 @@ func TestCancelWhileAudioDoneWaitsStopsTheUtterance(t *testing.T) {
 	if err := stream.CommitText(context.Background()); err != nil {
 		t.Fatalf("CommitText: %v", err)
 	}
+	first := requestDoneOf(stream)
 	// With a one-event buffer, reading up to audio.started lets the audio
 	// frame fill the buffer, so audio.done then waits behind it.
 	for {
@@ -455,6 +456,13 @@ func TestCancelWhileAudioDoneWaitsStopsTheUtterance(t *testing.T) {
 	}
 	if err := stream.Cancel(context.Background()); err != nil {
 		t.Fatalf("Cancel while audio.done waits: %v", err)
+	}
+	// Cancel must stop the first reader before it returns. A Cancel that missed
+	// it returns at once, while that reader still waits to send audio.done.
+	select {
+	case <-first:
+	default:
+		t.Fatal("Cancel returned while the cancelled utterance's reader still ran")
 	}
 	// Cancel returned once the reader stopped, so all it sent is buffered.
 drain:
@@ -505,4 +513,12 @@ func blockedSendEvent(t *testing.T, stream runtimepkg.ProviderStream) runtimepkg
 		t.Fatal("timed out waiting for an event")
 		return runtimepkg.ProviderEvent{}
 	}
+}
+
+// requestDoneOf is the done channel of the stream's request in flight.
+func requestDoneOf(provider runtimepkg.ProviderStream) chan struct{} {
+	tts := provider.(*ttsStream)
+	tts.stateMu.Lock()
+	defer tts.stateMu.Unlock()
+	return tts.requestDone
 }
