@@ -925,13 +925,13 @@ class ContinuingSpeechSession:
             # Before the close: a close already waiting on this reader returns.
             self._receiving = False
             self._reader_done.set()
-            # A stream that failed is not closed cleanly: the relay or the
-            # protocol already ended it. A reader the consumer stopped (a
-            # hang-up cancels it) is, unless a close already decided.
-            failed = sys.exc_info()[0] is not None and not isinstance(
-                sys.exc_info()[1], (asyncio.CancelledError, GeneratorExit)
-            )
-            await (self.abandon() if failed else self.aclose())
+            # A reader its consumer stopped leaves the close to the stream's
+            # owner, which decides clean (aclose, a hang-up) or abort (abandon,
+            # cancel). A stream that failed is not closed cleanly: the relay or
+            # the protocol already ended it. One that ended closes as before.
+            error = sys.exc_info()[1]
+            if not isinstance(error, (asyncio.CancelledError, GeneratorExit)):
+                await (self.abandon() if error is not None else self.aclose())
 
     async def _next_message(self, messages: Any) -> aiohttp.WSMessage | None:
         """The next message; None once a write on this socket timed out and
