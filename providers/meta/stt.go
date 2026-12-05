@@ -393,13 +393,19 @@ type sttStream struct {
 
 	setupOnce sync.Once
 
-	// turn state. CUMULATIVE partials each carry the whole turn so far; the
-	// last one seen is the fallback final for a turn whose speechComplete
-	// arrives empty, and the speaker label rides every event of its turn.
-	turnMu         sync.Mutex
-	sessionID      string
-	turnID         int64
-	lastPartial    string
+	// turn state. turnID is the latest speechStart's id (turnNamed: one was
+	// given), for frames that name none. openTurns are the turns started and
+	// not yet completed, in start order: Meta may start a turn before it
+	// completes the one before, and frames name their turn by id equality.
+	// The speaker label rides every event of its turn.
+	turnMu    sync.Mutex
+	sessionID string
+	turnID    int64
+	turnNamed bool
+	openTurns []*openTurn
+	// unsentEnds are ends of completed turns whose send the stream's
+	// cancellation interrupted; the terminal drain sends them first.
+	unsentEnds     []pendingEnd
 	currentSpeaker string
 
 	terminalMu  sync.Mutex
@@ -694,10 +700,28 @@ func (s *sttStream) session() string {
 
 // serverMessage is the union of every frame the socket sends: the
 // acknowledgement (sessionId alone) and the typed events.
+// openTurn is a turn Meta started and has not completed. Its last
+// CUMULATIVE partial is the fallback final for a completion that arrives
+// empty; its ends (speechEnd) are held until its own final is out, since
+// speechComplete follows speechEnd on the wire.
+type openTurn struct {
+	id      int64
+	named   bool
+	partial string
+	ends    []pendingEnd
+}
+
+// pendingEnd is a held speechEnd: its event data, built on arrival
+// (position, speaker), and its raw frame.
+type pendingEnd struct {
+	data json.RawMessage
+	raw  []byte
+}
+
 type serverMessage struct {
 	SessionID        string `json:"sessionId"`
 	Type             string `json:"type"`
-	TurnID           int64  `json:"turnId"`
+	TurnID           *int64 `json:"turnId"`
 	Transcript       string `json:"transcript"`
 	Final            bool   `json:"final"`
 	Label            string `json:"label"`
@@ -746,6 +770,11 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 	}
 	switch message.Type {
 	case eventError:
+		// The ends Meta announced come before the error that ends the stream;
+		// one the stream's cancellation interrupts gets the bounded retry
+		// before the error is visible, since the reader stops at the error.
+		s.releaseHeldEnds(false)
+		s.releaseHeldEnds(true)
 		s.billingInvalid = true
 		err := &runtimepkg.ProviderError{
 			Code: "provider_rejected_request", Message: "Meta transcribe reported an error",
@@ -758,8 +787,10 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 		s.emit(runtimepkg.ProviderEvent{Err: err})
 	case eventSpeechStart:
 		s.turnMu.Lock()
-		s.turnID = message.TurnID
-		s.lastPartial = ""
+		if message.TurnID != nil {
+			s.turnID, s.turnNamed = *message.TurnID, true
+		}
+		s.openTurns = append(s.openTurns, &openTurn{id: s.turnID, named: s.turnNamed})
 		s.turnMu.Unlock()
 		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventSpeechStarted, Data: s.turnData(message, nil), Extensions: extension(raw)})
 	case eventSpeaker:
@@ -769,7 +800,13 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 	case eventTranscript:
 		s.handleTranscript(message, raw)
 	case eventSpeechEnd:
-		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventSpeechEnded, Data: s.turnData(message, map[string]any{"reason": "end_of_turn"}), Extensions: extension(raw)})
+		// Held until the turn's final: a client that ends its turn on
+		// speech.ended takes the finals that came before it.
+		data := s.turnData(message, map[string]any{"reason": "end_of_turn"})
+		s.turnMu.Lock()
+		turn := s.turnFor(message)
+		turn.ends = append(turn.ends, pendingEnd{data: data, raw: append([]byte(nil), raw...)})
+		s.turnMu.Unlock()
 	case eventSpeechComplete:
 		s.flushTurn(message, raw)
 	case eventAudioProgress:
@@ -782,16 +819,16 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 // a service that sends one anyway is marking the turn's end and is honored
 // as such rather than dropped.
 func (s *sttStream) handleTranscript(message serverMessage, raw []byte) {
-	text := strings.TrimSpace(message.Transcript)
-	if text == "" {
-		return
-	}
 	if message.Final {
 		s.flushTurn(message, raw)
 		return
 	}
+	text := strings.TrimSpace(message.Transcript)
+	if text == "" {
+		return
+	}
 	s.turnMu.Lock()
-	s.lastPartial = text
+	s.turnFor(message).partial = text
 	s.turnMu.Unlock()
 	s.emit(runtimepkg.ProviderEvent{Type: protocol.EventTranscriptDelta, Data: s.transcriptData(text, false, message), Extensions: extension(raw)})
 }
@@ -803,20 +840,103 @@ func (s *sttStream) handleTranscript(message serverMessage, raw []byte) {
 // caller.
 func (s *sttStream) flushTurn(message serverMessage, raw []byte) {
 	s.turnMu.Lock()
+	turn := s.turnFor(message)
+	s.closeTurn(turn)
 	text := strings.TrimSpace(message.Transcript)
 	if text == "" {
-		text = s.lastPartial
+		text = turn.partial
 	}
-	s.lastPartial = ""
 	s.turnMu.Unlock()
 	if text != "" {
 		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventTranscriptFinal, Data: s.transcriptData(text, true, message), Extensions: extension(raw)})
 	}
+	// The turn's own ends follow its final; another turn's wait for theirs.
+	s.sendEnds(turn.ends)
 	// The speaker label belongs to the turn that just ended, whether or not it
 	// carried text: a silent diarized turn must not lend its label to the next.
 	s.turnMu.Lock()
 	s.currentSpeaker = ""
 	s.turnMu.Unlock()
+}
+
+// turnFor is the open turn a frame belongs to: the latest one started with
+// the id it names, else, for a frame that names none, the latest one with
+// the current id. A frame naming a turn that is not open opens it. turnMu
+// held.
+func (s *sttStream) turnFor(message serverMessage) *openTurn {
+	id, named := s.turnID, s.turnNamed
+	if message.TurnID != nil {
+		id, named = *message.TurnID, true
+	}
+	for index := len(s.openTurns) - 1; index >= 0; index-- {
+		if turn := s.openTurns[index]; turn.named == named && turn.id == id {
+			return turn
+		}
+	}
+	turn := &openTurn{id: id, named: named}
+	s.openTurns = append(s.openTurns, turn)
+	return turn
+}
+
+// closeTurn removes a completed turn from the open ones. turnMu held.
+func (s *sttStream) closeTurn(done *openTurn) {
+	open := make([]*openTurn, 0, len(s.openTurns))
+	for _, turn := range s.openTurns {
+		if turn != done {
+			open = append(open, turn)
+		}
+	}
+	s.openTurns = open
+}
+
+// sendEnds publishes ends in order while the stream runs. An end the
+// stream's cancellation interrupts is kept, with the ones after it, for the
+// terminal drain.
+func (s *sttStream) sendEnds(ends []pendingEnd) {
+	for index, ended := range ends {
+		select {
+		case s.events <- endedEvent(ended):
+		case <-s.ctx.Done():
+			s.turnMu.Lock()
+			s.unsentEnds = append(s.unsentEnds, ends[index:]...)
+			s.turnMu.Unlock()
+			return
+		}
+	}
+}
+
+func endedEvent(ended pendingEnd) runtimepkg.ProviderEvent {
+	return runtimepkg.ProviderEvent{Type: protocol.EventSpeechEnded, Data: ended.data, Extensions: extension(ended.raw)}
+}
+
+// releaseHeldEnds publishes every end not yet delivered: first the ones a
+// cancellation interrupted, then those of turns never completed, in turn
+// start order. A turn end Meta announced is not lost because its completion
+// never came. Before an error frame the stream still runs; at the socket's
+// end its context may already be cancelled, so the batch gets one bounded
+// chance to reach the reader, as the final usage does.
+func (s *sttStream) releaseHeldEnds(ending bool) {
+	s.turnMu.Lock()
+	held := s.unsentEnds
+	s.unsentEnds = nil
+	for _, turn := range s.openTurns {
+		held = append(held, turn.ends...)
+		turn.ends = nil
+	}
+	s.turnMu.Unlock()
+	if !ending {
+		s.sendEnds(held)
+		return
+	}
+	timer := time.NewTimer(finalUsageTimeout)
+	defer timer.Stop()
+	for _, ended := range held {
+		select {
+		case s.events <- endedEvent(ended):
+		case <-timer.C:
+			return
+		}
+	}
 }
 
 func (s *sttStream) transcriptData(text string, isFinal bool, message serverMessage) json.RawMessage {
@@ -829,11 +949,11 @@ func (s *sttStream) transcriptData(text string, isFinal bool, message serverMess
 func (s *sttStream) turnData(message serverMessage, fields map[string]any) json.RawMessage {
 	s.turnMu.Lock()
 	data := map[string]any{"provider_request_id": s.sessionID}
-	turnID := message.TurnID
-	if turnID == 0 {
-		turnID = s.turnID
+	turnID, named := s.turnID, s.turnNamed
+	if message.TurnID != nil {
+		turnID, named = *message.TurnID, true
 	}
-	if turnID != 0 {
+	if named {
 		data["turn_id"] = turnID
 	}
 	if s.currentSpeaker != "" {
@@ -995,6 +1115,10 @@ func (s *sttStream) finish(err error) {
 	// evidence partial.
 	cleanClose := websocket.CloseStatus(err) == websocket.StatusNormalClosure && s.inputClosed.Load() && !s.closed.Load()
 	covered := s.endStreamSent.Load() && !s.aborted.Load() && !providerFailed && s.processedCoversForwarded()
+	// A turn end Meta announced is not lost with the socket. It goes out
+	// after the close is classified, so a wait to deliver it cannot change
+	// the billing verdict.
+	s.releaseHeldEnds(true)
 	s.emitFinalBilling(cleanClose || covered)
 	if !providerFailed {
 		return
