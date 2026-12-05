@@ -393,6 +393,10 @@ class NativeSpeechStream(stt.RecognizeStream):
     async def _run(self) -> None:
         tasks: list[asyncio.Task[Any]] = []
         work: asyncio.Future[Any] | None = None
+        # The stream failed (a timeout, a protocol or relay error): its relay
+        # stream is aborted, not closed cleanly, so a failure surfaces as soon
+        # as before instead of after the SDK's clean-close bound.
+        failed = False
         try:
             if self._turn_vad is not None:
                 self._vad_stream = self._turn_vad.stream()
@@ -419,6 +423,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._mark_failed()
             raise
         except Exception:  # noqa: BLE001 -- supplied VAD/provider errors may contain content
+            failed = True
             self._mark_failed()
             raise APIConnectionError(
                 "Native Speko STT requires a control-plane recovery decision",
@@ -440,7 +445,9 @@ class NativeSpeechStream(stt.RecognizeStream):
             if self._receiver is not None:
                 await utils.aio.cancel_and_wait(self._receiver)
             if self._gateway_stream is not None:
-                await self._gateway_stream.aclose()
+                stream = self._gateway_stream
+                abandon = getattr(stream, "abandon", None) if failed else None
+                await (abandon() if abandon is not None else stream.aclose())
             if self._vad_stream is not None:
                 await self._vad_stream.aclose()
             if self._fatal.done() and not self._fatal.cancelled():

@@ -537,6 +537,47 @@ Stream continuation (STT):
   the old one. The LiveKit and Pipecat classes pass no key, so they send the
   continuation ask and continue exact streams by default.
 
+How a relay speech stream closes:
+
+This covers a plain relay STT or TTS session, which is what an agent worker
+opens (`auto_reconnect=False`). A continuing STT stream (`auto_reconnect`)
+still closes its socket at once, as before.
+
+- `aclose()` ends the stream cleanly. Unless `finish()` already sent
+  `session.close`, it sends it, keeps reading what still arrives (a
+  trailing final, `speech.ended`, audio) and drops it, and closes the
+  socket once the relay sends `session.closed`, an error frame or a normal
+  close (1000). The edge settles a report-billed stream from its connector's
+  report, and a socket closed before that report loses it.
+- The wait is bounded by `RelaySpeechClient(close_timeout=3.5)`, one
+  deadline over the send and the read. Past it the socket is closed anyway
+  and the stream's receipt may stay pending. The socket close itself is
+  bounded at 1 s, so one stream's close takes at most 3.5 + 1 = 4.5 s,
+  inside an agent worker's 5 s call teardown.
+- A running `events()` reader drops what arrives after the close (it
+  never yields a trailing final).
+- A closer that is cancelled still closes the socket, and the outcome is
+  `abandoned`. So is a connection that drops (1006) before the terminal
+  frame.
+- After `finish()`, `aclose()` never sends a second `session.close`. If
+  the terminal frame has not been read yet (a hang-up cancelled the reader
+  that was waiting for it), it reads to it within the same bound.
+- `abandon()` closes the socket at once with no `session.close`, for a
+  stream this client no longer owns (a takeover's seal). It cuts short a
+  clean close already under way. `cancel()` on STT abandons too. The
+  LiveKit native TTS stream abandons once its own 2 s close grace is spent,
+  so its teardown never stacks a second clean close on the grace.
+- Each close logs one line on the `speko_gateway.close` logger, with
+  `provider`, `kind`, `close_wait_ms` and `outcome` (`closed` or
+  `abandoned`).
+- Closing or cancelling the `events()` iterator before the terminal frame
+  no longer closes the session: call `aclose()` or `abandon()`, for example
+  in an outer `try/finally` around the reader.
+- Do not call `aclose()` from inside the stream's own `events()` loop.
+  Stop the reader first, as the LiveKit native STT stream does: it cancels
+  its receiver before it closes the relay stream
+  (`_livekit_native_stt.py`, pinned by a test).
+
 How LiveKit STT behaves:
 
 - The LiveKit stream stays open across turns. Each VAD turn is its own

@@ -170,6 +170,56 @@ async def test_session_stream_keeps_one_request_and_forms_each_turn_from_its_com
     assert sum(sent) == 3 * 320 * 2
 
 
+async def test_closing_the_stream_stops_its_receiver_before_the_relay_stream_closes():
+    # The SDK's clean close must not run from inside the relay stream's own
+    # consumer loop (README, "How a relay speech stream closes"). The native
+    # stream cancels its receiver first; this pins that order.
+    source = ControlledVAD()
+    opened = asyncio.Event()
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(ready())
+        opened.set()
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.TEXT and json.loads(message.data)["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    order = []
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        # As the agent worker opens it: a plain session, one request per stream.
+        model = session_stt(client, source)
+        stream = model.stream(manual_turns=True)
+        try:
+            await push(stream, source, audio(320))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            assert (await next_event(stream)).type is stt.SpeechEventType.START_OF_SPEECH
+            await asyncio.wait_for(opened.wait(), 2)
+            for _ in range(100):
+                if stream._gateway_stream is not None and stream._receiver is not None:
+                    break
+                await asyncio.sleep(0.01)
+            gateway, receiver = stream._gateway_stream, stream._receiver
+            assert gateway is not None and receiver is not None
+            close = gateway.aclose
+
+            async def recorded():
+                order.append(receiver.done())
+                await close()
+
+            gateway.aclose = recorded
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()
+    assert order and order[0] is True, "the relay stream was closed while its receiver still ran"
+
+
 async def test_stt_turns_end_the_turn_at_the_providers_speech_ended_not_the_vad():
     source = ControlledVAD()
     configures, controls = [], []

@@ -650,6 +650,68 @@ async def test_actual_pipecat_services_use_native_speech_admission_and_audio(kin
     assert controls[-1] == {"type": "session.close"}
 
 
+async def test_a_pipecat_tts_interrupt_aborts_its_stream_without_a_close_wait():
+    # The plain session's aclose() now waits for the relay's terminal frame;
+    # an interrupted utterance must not: it is abandoned, with no
+    # session.close, and its reader stops at once.
+    pytest.importorskip("pipecat")
+    from unittest.mock import AsyncMock
+
+    from speko_gateway.pipecat import SpekoTTSService
+
+    pcm = b"\xff\x0f" * 160
+    controls = []
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ready(ws)
+        async for message in ws:
+            if message.type is not aiohttp.WSMsgType.TEXT:
+                continue
+            value = json.loads(message.data)
+            controls.append(value["type"])
+            if value["type"] == "input.commit":
+                await ws.send_json({"type": "utterance.started", "sequence": 1})
+                await ws.send_bytes(pcm)
+            # Never answers session.close.
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        service = SpekoTTSService(
+            client,
+            provider="fixture",
+            model="fixture-model",
+            credential_source="managed",
+            sample_rate=24000,
+        )
+        service._sample_rate = 24000
+        service.push_error = AsyncMock()
+        context_id = "interrupted-turn"
+        try:
+            await service._ensure_ready()
+            await service.create_audio_context(context_id)
+            assert [
+                item async for item in service.run_tts("synthetic", context_id)
+            ] == [None]
+            state = service._contexts[context_id]
+            await asyncio.wait_for(service._audio_contexts[context_id].get(), 2)
+            started = asyncio.get_running_loop().time()
+            await service.on_audio_context_interrupted(context_id)
+            assert asyncio.get_running_loop().time() - started < 1.5
+            assert state.task is None or state.task.done()
+            assert "session.close" not in controls
+        finally:
+            await service._finish_all(interrupted=True)
+            await client.aclose()
+
+
 @pytest.mark.parametrize("commit_ids", [True, False])
 async def test_plain_stt_session_matches_a_commits_answer_by_the_id_it_sent(commit_ids, caplog):
     caplog.set_level(logging.INFO, logger="speko_gateway.relay_speech")
