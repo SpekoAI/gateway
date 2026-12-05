@@ -590,6 +590,11 @@ The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
   needs.
 - When the Router does not grant it for the route, turns end at the VAD as
   in session mode.
+- Until LiveKit has accepted a provider-ended turn, the next words' interim
+  is held, and `START_OF_SPEECH` with that interim follows the acceptance.
+- Limit: when the VAD opens new speech while a provider turn's finals are
+  still waiting on `drop_final`, and the filter keeps them, they join the
+  new speech's turn instead of ending at the provider's end of turn.
 - A `speech.ended` the Router did not grant fails the stream.
 - With `AgentSession.bind_session`, the framework's commit still waits for
   the local VAD to hear no speech, so the turn commits at the later of the
