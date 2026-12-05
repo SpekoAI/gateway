@@ -1,5 +1,6 @@
-"""A continuing relay STT stream's own close: session.close, the relay's
-terminal frame, then the socket, within the close bound (_clean_close.py)."""
+"""A plain relay stream's own close (the worker opens every relay stream with
+auto_reconnect=False): session.close, the relay's terminal frame, then the
+socket, within the close bound (_clean_close.py)."""
 
 from __future__ import annotations
 
@@ -14,8 +15,8 @@ import aiohttp
 from aiohttp import web
 
 from speko_gateway import RelaySpeechClient
-from speko_gateway._relay_continuation import ContinuingSpeechSession
 from speko_gateway.client import SessionConfig
+from speko_gateway.relay_speech import RelaySpeechSession
 
 RATE = 16_000
 SESSION = "00000000-0000-4000-8000-000000000000"
@@ -109,7 +110,6 @@ async def relay(fake: Relay):
 
 
 def config(encoding: str = "pcm_s16le") -> SessionConfig:
-    # 16-bit PCM STT: a continuing stream.
     return SessionConfig(
         kind="stt",
         execution={
@@ -139,8 +139,8 @@ async def close_on(fake: Relay, *, abandon: bool = False, close_timeout: float =
             close_timeout=close_timeout,
         )
         try:
-            session = await client.open(config())
-            assert isinstance(session, ContinuingSpeechSession)
+            session = await client.open(config(), auto_reconnect=False)
+            assert isinstance(session, RelaySpeechSession)
             await session.send_audio(b"\x00" * 3200)
             started = time.monotonic()
             if abandon:
@@ -211,7 +211,7 @@ async def test_a_caller_that_finished_owns_its_wait(caplog):
     async with relay(fake) as origin:
         client = client_for(origin)
         try:
-            session = await client.open(config())
+            session = await client.open(config(), auto_reconnect=False)
             await session.finish()
             started = time.monotonic()
             await session.aclose()
@@ -236,7 +236,7 @@ async def test_a_close_under_a_running_reader_drops_the_trailing_frames(caplog):
         async with relay(fake) as origin:
             client = client_for(origin)
             try:
-                session = await client.open(config())
+                session = await client.open(config(), auto_reconnect=False)
 
                 async def read(session=session, events=events) -> None:
                     async for event in session.events():
@@ -263,12 +263,11 @@ async def test_a_consumer_that_stops_at_session_closed_still_closes_the_socket(
     caplog,
 ):
     caplog.set_level(logging.INFO, logger="speko_gateway.close")
-    # No speech.ended: a continuing stream has no turn events.
     fake = Relay(mode="final_only")
     async with relay(fake) as origin:
         client = client_for(origin)
         try:
-            session = await client.open(config())
+            session = await client.open(config(), auto_reconnect=False)
             await session.finish()
             events = session.events()
             async for event in events:
@@ -289,7 +288,7 @@ async def test_a_cancelled_close_still_closes_the_socket(caplog):
     async with relay(fake) as origin:
         client = client_for(origin, close_timeout=3)
         try:
-            session = await client.open(config())
+            session = await client.open(config(), auto_reconnect=False)
             closing = asyncio.create_task(session.aclose())
             await asyncio.sleep(0.2)
             closing.cancel()
@@ -308,7 +307,7 @@ async def test_abandon_cuts_a_clean_close_short(caplog):
     async with relay(fake) as origin:
         client = client_for(origin, close_timeout=3)
         try:
-            session = await client.open(config())
+            session = await client.open(config(), auto_reconnect=False)
             closing = asyncio.create_task(session.aclose())
             await asyncio.sleep(0.2)
             started = time.monotonic()
@@ -322,30 +321,6 @@ async def test_abandon_cuts_a_clean_close_short(caplog):
     assert outcome == "abandoned"
 
 
-async def test_a_socket_dropped_during_our_close_does_not_reconnect():
-    fake = Relay(mode="drop")
-    async with relay(fake) as origin:
-        client = client_for(origin)
-        try:
-            session = await client.open(config(), auto_reconnect=True)
-            assert isinstance(session, ContinuingSpeechSession)
-            await session.send_audio(b"\x00" * 3200)
-
-            async def read(session=session) -> None:
-                async for _ in session.events():
-                    pass
-
-            reader = asyncio.create_task(read())
-            await asyncio.sleep(0.05)
-            await session.send_audio(b"\x00" * 3200)
-            await session.aclose()
-            await asyncio.wait_for(reader, 2)
-            await asyncio.sleep(0.2)
-        finally:
-            await client.aclose()
-    assert fake.connections == 1
-
-
 async def test_a_malformed_trailing_frame_does_not_stop_the_close(caplog):
     caplog.set_level(logging.INFO, logger="speko_gateway.close")
     fake = Relay(mode="bad_type")
@@ -355,16 +330,30 @@ async def test_a_malformed_trailing_frame_does_not_stop_the_close(caplog):
     assert outcome == "closed" and took < 2
 
 
-def test_a_close_during_a_replay_is_logged_with_its_reason(caplog):
-    from speko_gateway._clean_close import log_close
+async def test_a_cancelled_finish_is_not_followed_by_a_second_session_close():
+    # finish()'s write was cancelled after its frame may have reached the
+    # transport: a later aclose() must not send session.close again.
+    fake = Relay(mode="silent")
+    async with relay(fake) as origin:
+        client = client_for(origin, close_timeout=0.5)
+        try:
+            session = await client.open(config(), auto_reconnect=False)
+            sent: list[str] = []
+            held = asyncio.Event()
 
-    caplog.set_level(logging.INFO, logger="speko_gateway.close")
-    log_close(
-        {"route": {"provider": "p"}}, "stt", time.monotonic(), "abandoned", "replay"
-    )
-    [record] = [r for r in caplog.records if r.name == "speko_gateway.close"]
-    assert record.reason == "replay"
-    assert record.getMessage().endswith("outcome=abandoned reason=replay")
+            async def stalled(value) -> None:
+                sent.append(value["type"])
+                await held.wait()
+
+            session._websocket.send_json = stalled
+            finishing = asyncio.create_task(session.finish())
+            await asyncio.sleep(0.05)
+            finishing.cancel()
+            await asyncio.gather(finishing, return_exceptions=True)
+            await asyncio.wait_for(session.aclose(), 2)
+            assert sent == ["session.close"]
+        finally:
+            await client.aclose()
 
 
 async def test_the_close_bound_must_be_positive():

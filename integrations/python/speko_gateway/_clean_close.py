@@ -7,16 +7,13 @@ takes, but a socket closed before the terminal frame loses it, and a socket
 closed with no ``session.close`` leaves the report a 2 s race. So a stream
 that ends its own session sends ``session.close`` and keeps reading, dropping
 what still arrives (a trailing final, ``speech.ended``), until
-``session.closed``, an error frame or the relay's own close, for at most the
+``session.closed``, an error frame or the relay's normal close (1000), for at most the
 close bound. Past the bound the socket is closed anyway: the stream is
 abandoned and its receipt may stay pending.
 
 Each close logs one line, with ``provider``, ``kind``, ``close_wait_ms`` and
 ``outcome`` (``closed`` or ``abandoned``), so the real drain can be measured
-and abandoned closes counted. A continuing STT stream closed while it is
-reconnecting (before its replay has caught up) is abandoned with
-``reason=replay``: its replacement socket is closed with no ``session.close``,
-so that receipt is left to the edge's 2 s departure wait. A known limit.
+and abandoned closes counted.
 """
 
 from __future__ import annotations
@@ -94,26 +91,23 @@ def log_close(
     kind: str,
     started: float,
     outcome: str,
-    reason: str = "",
 ) -> None:
     route = metadata.get("route")
     route = route if isinstance(route, dict) else {}
     provider = str(route.get("provider", ""))
     wait_ms = int((time.monotonic() - started) * 1000)
     _log.info(
-        "relay stream close provider=%s kind=%s close_wait_ms=%d outcome=%s%s",
+        "relay stream close provider=%s kind=%s close_wait_ms=%d outcome=%s",
         provider,
         kind,
         wait_ms,
         outcome,
-        f" reason={reason}" if reason else "",
         extra={
             "provider": provider,
             "model": str(route.get("model", "")),
             "kind": kind,
             "close_wait_ms": wait_ms,
             "outcome": outcome,
-            "reason": reason,
             "request_id": str(metadata.get("request_id", "")),
         },
     )

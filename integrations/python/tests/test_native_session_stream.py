@@ -192,15 +192,8 @@ async def test_closing_the_stream_stops_its_receiver_before_the_relay_stream_clo
     order = []
     async with peer(handle) as origin:
         client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
-        # The worker's default: a continuing stream on 16-bit PCM.
-        model = STT(
-            client,
-            provider="soniox",
-            model="stt-rt-v6",
-            credential_source="managed",
-            turn_vad=source,
-            session_stream=True,
-        )
+        # As the agent worker opens it: a plain session, one request per stream.
+        model = session_stt(client, source)
         stream = model.stream(manual_turns=True)
         try:
             await push(stream, source, audio(320))

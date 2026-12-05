@@ -313,6 +313,30 @@ async def test_a_close_the_relay_never_answers_ends_within_the_grace(
         ]
 
 
+async def test_a_finish_stuck_past_the_grace_is_aborted_not_closed_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The grace expires before finish() could send session.close (a write held
+    # by backpressure): teardown aborts the stream instead of starting the
+    # SDK's own 3.5 s clean close, so it never takes longer than the grace
+    # plus the 1 s socket bound.
+    monkeypatch.setattr(native_tts, "_CLOSE_GRACE", 0.2)
+    relay = Relay(ignore_close=True)
+    async with model_on(relay) as model:
+        await speak(model)
+        conn = model._native._conn
+        stuck = asyncio.Event()
+
+        async def finish() -> None:
+            await stuck.wait()
+
+        monkeypatch.setattr(conn.stream, "finish", finish)
+        started = asyncio.get_running_loop().time()
+        await asyncio.wait_for(model.aclose(), 3)
+        assert asyncio.get_running_loop().time() - started < 0.2 + 1.0 + 0.3
+        assert "session.close" not in relay.controls[0]
+
+
 @pytest.mark.parametrize("ending", ["\n", " ", ".  \n"])
 async def test_a_reply_ending_in_whitespace_sends_no_cancel(ending: str) -> None:
     relay = Relay()

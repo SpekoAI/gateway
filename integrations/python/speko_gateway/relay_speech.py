@@ -12,6 +12,7 @@ import ipaddress
 import json
 import logging
 import re
+import sys
 import time
 import uuid
 import weakref
@@ -21,7 +22,16 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from ._clean_close import CLOSE_TIMEOUT_SECONDS, check_close_timeout
+from ._clean_close import (
+    CLOSE_TIMEOUT_SECONDS,
+    SOCKET_CLOSE_SECONDS,
+    check_close_timeout,
+    drain_to_terminal,
+    log_close,
+)
+from ._clean_close import (
+    TIMEOUTS as _TIMEOUTS,
+)
 from ._relay_continuation import (
     _RELAY_CODES,
     ContinuingSpeechSession,
@@ -99,11 +109,12 @@ class RelaySpeechClient:
     the compiled voice override. Caller-provided voices are forwarded unchanged
     and remain subject to the cell's policy.
 
-    ``close_timeout`` (default 3.5 s) bounds a continuing STT stream's own
-    clean close: the session.close and the read to the relay's terminal frame
+    ``close_timeout`` (default 3.5 s) bounds a plain relay stream's own clean
+    close: the session.close and the read to the relay's terminal frame
     (``_clean_close.py``). The socket close after it is bounded at 1 s, so one
     stream's close takes at most 3.5 + 1 = 4.5 s, inside an agent worker's 5 s
-    call teardown. Plain sessions close as before.
+    call teardown. A continuing STT stream (``auto_reconnect``) closes as
+    before.
     """
 
     def __init__(
@@ -117,8 +128,7 @@ class RelaySpeechClient:
         local_auth_token: str | None = None,
         close_timeout: float = CLOSE_TIMEOUT_SECONDS,
     ) -> None:
-        # How long a continuing stream's own close waits for the relay's
-        # terminal frame.
+        # How long a stream's own close waits for the relay's terminal frame.
         self._close_timeout = check_close_timeout(close_timeout)
         if not api_key.startswith("sk_speko_") or any(
             ord(char) < 33 or ord(char) > 126 for char in api_key
@@ -373,6 +383,7 @@ class RelaySpeechClient:
                 },
                 text_limit=text_limit,
                 commit_ids=ready.get("commit_ids") is True,
+                close_timeout=self._close_timeout,
             )
 
         try:
@@ -444,7 +455,6 @@ class RelaySpeechClient:
             sample_rate=media["sample_rate_hz"],
             channels=media["channels"],
             exact_only=exact_only,
-            close_timeout=self._close_timeout,
         )
         self._continuing.add(session)
         if self._closing:
@@ -553,8 +563,22 @@ class RelaySpeechSession:
         *,
         text_limit: int | None = None,
         commit_ids: bool = False,
+        close_timeout: float = CLOSE_TIMEOUT_SECONDS,
     ) -> None:
         self._websocket, self._kind, self.metadata = websocket, kind, metadata
+        self._close_timeout = check_close_timeout(close_timeout)
+        self._close_task: asyncio.Future[None] | None = None
+        # A reader is iterating the socket now: a close waits for it to see the
+        # end instead of reading under it.
+        self._receiving = False
+        self._ended = asyncio.Event()
+        # An owner's clean close is under way (the reader drops trailing
+        # frames); the close reads the socket itself; the close was cut short.
+        self._closing = self._close_owns_receive = self._aborted = False
+        # The relay failed the stream (an error frame): never a clean close.
+        self._failed = False
+        # The one socket close every closer joins.
+        self._shut_task: asyncio.Future[None] | None = None
         self._lock = asyncio.Lock()
         self._finishing = self._closed = self._reading = self._terminal = False
         self._commit_sent_at: float | None = None
@@ -583,10 +607,13 @@ class RelaySpeechSession:
                     raise GatewayError(
                         "Relay speech input limit exceeded", retryable=False
                     )
+                if value["type"] == "session.close":
+                    # Before the write: a write that is cancelled after its
+                    # frame reached the transport must not let a later close
+                    # send a second session.close.
+                    self._finishing = True
                 await self._websocket.send_json(value)
                 self._text_characters += characters
-                if value["type"] == "session.close":
-                    self._finishing = True
 
     async def send_audio(self, data: bytes | bytearray | memoryview) -> None:
         if self._kind != "stt":
@@ -618,7 +645,7 @@ class RelaySpeechSession:
         if self._kind == "stt":
             # Native STT has no cancel control. Disconnect aborts that stream;
             # its durable receipt and settlement lifecycle remains on the relay.
-            await self.aclose()
+            await self.abandon()
             return
         await self._send({"type": "input.cancel"})
 
@@ -626,8 +653,100 @@ class RelaySpeechSession:
         await self._send({"type": "session.close"})
 
     async def aclose(self) -> None:
+        """End the stream cleanly: unless the caller already finished it,
+        send session.close and wait, up to the close bound, for the relay's
+        terminal frame before closing the socket (_clean_close.py)."""
+        await self._end(clean=True)
+
+    async def abandon(self) -> None:
+        """Close the socket at once, with no session.close: for a stream this
+        client no longer owns (a takeover's seal)."""
+        await self._end(clean=False)
+
+    async def _end(self, *, clean: bool) -> None:
+        # One settle for every closer: the first decides clean or abandon. An
+        # abandon closes the socket first, which cuts a clean settle short;
+        # a closer that is cancelled still closes it.
+        owner = self._close_task is None
+        if owner:
+            self._close_task = asyncio.ensure_future(self._settle(clean))
+        task = self._close_task
+        if not clean:
+            await self._shut(task)
+        try:
+            await asyncio.shield(task)
+        finally:
+            # A clean closer that only joined and was cancelled leaves the
+            # socket to the closer that started the settle.
+            if owner or task.done() or not clean:
+                await self._shut(task)
+
+    async def _shut(self, task: asyncio.Future[None]) -> None:
+        if not task.done():
+            # Cut short: whatever the settle reads next is not a clean close.
+            self._aborted = True
         self._closed = True
-        await self._websocket.close()
+        # Wake a settle waiting on the reader: an abort does not wait.
+        self._ended.set()
+        # One socket close, which a cancelled closer does not cut short.
+        if self._shut_task is None:
+            self._shut_task = asyncio.ensure_future(self._close_socket())
+        await asyncio.shield(self._shut_task)
+
+    async def _close_socket(self) -> None:
+        try:
+            await asyncio.wait_for(self._websocket.close(), SOCKET_CLOSE_SECONDS)
+        except (*_TIMEOUTS, ConnectionError, aiohttp.ClientError, RuntimeError):
+            pass
+
+    async def _settle(self, clean: bool) -> None:
+        started = time.monotonic()
+        ended = self._terminal
+        try:
+            if (
+                clean
+                and not self._terminal
+                and not self._finishing
+                and not self._closed
+                and not getattr(self._websocket, "closed", False)
+            ):
+                # One deadline over the send lock, the send and the drain.
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + self._close_timeout
+                ended = await asyncio.wait_for(
+                    self._clean(deadline), self._close_timeout
+                )
+        except Exception:  # noqa: BLE001 - any failure is an abandoned close
+            ended = False
+        finally:
+            outcome = "closed" if ended and not self._aborted else "abandoned"
+            log_close(self.metadata, self._kind, started, outcome)
+
+    async def _clean(self, deadline: float) -> bool:
+        async with self._lock:
+            if self._finishing or self._closed:
+                # finish() got there first: its caller owns the wait.
+                return self._terminal
+            # From here the reader drops what still arrives; set before the
+            # write, as in _send, so no second session.close can follow.
+            self._closing = self._finishing = True
+            await self._websocket.send_json({"type": "session.close"})
+        while not self._terminal:
+            if self._closed:
+                # Aborted meanwhile.
+                return False
+            if self._receiving:
+                # The reader is in a receive: it marks the terminal frame, or
+                # wakes this close when it leaves.
+                self._ended.clear()
+                await self._ended.wait()
+                continue
+            # No reader in a receive (none, or one its consumer holds): this
+            # close reads, and a reader that comes back ends quietly.
+            self._close_owns_receive = True
+            remaining = deadline - asyncio.get_running_loop().time()
+            return await drain_to_terminal(self._websocket, remaining)
+        return True
 
     async def events(self) -> AsyncIterator[CanonicalEvent]:
         if self._reading:
@@ -636,18 +755,43 @@ class RelaySpeechSession:
             )
         self._reading = True
         try:
-            async for message in self._websocket:
+            messages = self._websocket.__aiter__()
+            while True:
+                if self._close_owns_receive:
+                    return
+                self._receiving = True
+                try:
+                    message = await messages.__anext__()
+                except StopAsyncIteration:
+                    break
+                finally:
+                    self._receiving = False
                 if message.type is aiohttp.WSMsgType.BINARY:
+                    if self._closing:
+                        continue
                     if self._kind != "tts":
                         raise GatewayError(
                             "Relay speech protocol failed", retryable=False
                         )
                     yield CanonicalEvent(type="audio.frame", audio=bytes(message.data))
                     continue
-                payload = _json(message)
+                try:
+                    payload = _json(message)
+                except GatewayError:
+                    if self._closing:
+                        # A malformed trailing frame: dropped like the rest.
+                        continue
+                    raise
                 event = payload["type"]
+                if self._closing and event not in ("error", "session.closed"):
+                    # Our own close: a trailing final, speech.ended, audio.
+                    continue
                 if event == "error":
                     self._terminal = True
+                    self._ended.set()
+                    if self._closing:
+                        return
+                    self._failed = True
                     raise _error(payload)
                 if event == "session.closed":
                     if not isinstance(payload.get("usage"), dict):
@@ -655,6 +799,7 @@ class RelaySpeechSession:
                             "Relay speech ended without final usage", retryable=False
                         )
                     self._terminal = True
+                    self._ended.set()
                     if self._commit_sent_at is not None:
                         _log.info("relay speech closed %.0f ms after commit", (time.monotonic() - self._commit_sent_at) * 1000)
                     yield CanonicalEvent(
@@ -696,9 +841,26 @@ class RelaySpeechSession:
                     data["audio_start_ms"] = segments[0].get("start_ms")
                     data["audio_end_ms"] = segments[-1].get("end_ms")
                 yield CanonicalEvent(type=_EVENT_NAMES.get(event, event), data=data)
-            if not self._terminal and not self._closed:
+            if not self._terminal and not self._closed and not self._closing:
                 raise GatewayError(
                     "Relay speech ended without final usage", retryable=False
                 )
         finally:
-            await self.aclose()
+            # Before the close: a close already waiting on this reader returns.
+            self._receiving = False
+            self._ended.set()
+            # A reader its consumer stopped leaves the close to the stream's
+            # owner, which decides clean (aclose, a hang-up) or abort (abandon,
+            # cancel). A stream that failed is not closed cleanly: the relay or
+            # the protocol already ended it. One that ended closes as before.
+            error = sys.exc_info()[1]
+            stopped = isinstance(error, (asyncio.CancelledError, GeneratorExit))
+            if self._close_task is not None:
+                # A close is under way: its closer owns the socket.
+                pass
+            elif self._failed or (error is not None and not stopped):
+                await self.abandon()
+            elif self._terminal or error is None:
+                # The relay ended the stream, even if the consumer stopped at
+                # its last event: close, with nothing left to wait for.
+                await self.aclose()
