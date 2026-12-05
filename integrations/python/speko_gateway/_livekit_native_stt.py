@@ -264,9 +264,11 @@ class NativeSpeechStream(stt.RecognizeStream):
         # speech.ended forms it instead.
         self._session_stream = session_stream
         self._stt_turns = stt_turns
-        # The outstanding input.commit's answer: resolved once its turn is published, which the receiver does in
-        # wire order when the final that answers it (its last part) arrives; `_commit_end` is that turn's end.
+        # The outstanding input.commit: `_commit_answer` resolves when the final that answers it (its last part)
+        # arrives, `_commit_published` once the receiver has published that turn, in wire order; `_commit_end`
+        # is that turn's end.
         self._commit_answer: asyncio.Future[None] | None = None
+        self._commit_published: asyncio.Future[None] | None = None
         self._commit_end: int | None = None
         # Whether the framework was told START_OF_SPEECH with no END_OF_SPEECH since: every turn closes one.
         self._speech_open = False
@@ -812,9 +814,13 @@ class NativeSpeechStream(stt.RecognizeStream):
                         and stream is self._gateway_stream
                     ):
                         # The whole final that answers the outstanding commit has arrived: publish its turn before
-                        # reading the next frame, so a later final belongs to the next turn.
-                        await self._emit_turn(self._commit_end, continues=True)
+                        # reading the next frame, so a later final belongs to the next turn. Receipt is what the
+                        # connection timeout bounds; publication then waits on the app's drop_final deadline only.
+                        published = self._commit_published
                         answer.set_result(None)
+                        await self._emit_turn(self._commit_end, continues=True)
+                        if published is not None and not published.done():
+                            published.set_result(None)
                 elif event.type == "speech.ended":
                     if self._provider_turns() and stream is self._gateway_stream:
                         # Formed here, in event order: the finals that came before it are this turn's, and none
@@ -835,6 +841,9 @@ class NativeSpeechStream(stt.RecognizeStream):
                     self._last_interim = event
                     if event.text.strip():
                         self._request_interims.add(" ".join(event.text.split()))
+                        if self._session_stream:
+                            # New words after a closed turn: the framework hears speech before their interim.
+                            self._open_speech()
                     self._emit(event, stt.SpeechEventType.INTERIM_TRANSCRIPT)
                 elif event.type == "session.reconnecting":
                     # The dropped session's interim text is void: clear it.
@@ -1032,19 +1041,24 @@ class NativeSpeechStream(stt.RecognizeStream):
         that the commit's answer closes."""
         if getattr(stream, "commit_ids", False) is not True:
             raise GatewayError("Native session STT needs the relay's commit ids", retryable=False)
-        answer = asyncio.get_running_loop().create_future()
-        self._commit_answer, self._commit_end = answer, speech_end
+        loop = asyncio.get_running_loop()
+        answer, published = loop.create_future(), loop.create_future()
+        self._commit_answer, self._commit_published, self._commit_end = answer, published, speech_end
         try:
             await stream.flush()
             done, _ = await asyncio.wait(
                 {answer, receiver}, timeout=self._conn_options.timeout, return_when=asyncio.FIRST_COMPLETED
             )
+            if answer in done:
+                # Publication waits only on the app's drop_final, whose own deadline bounds it.
+                done, _ = await asyncio.wait({published, receiver}, return_when=asyncio.FIRST_COMPLETED)
+                if published in done:
+                    return
         finally:
-            self._commit_answer = None
-            if not answer.done():
-                answer.cancel()
-        if answer in done:
-            return
+            self._commit_answer = self._commit_published = None
+            for future in (answer, published):
+                if not future.done():
+                    future.cancel()
         if receiver in done:
             receiver.result()
             raise GatewayError("Native speech ended before its input boundary", retryable=False)
@@ -1098,6 +1112,15 @@ class NativeSpeechStream(stt.RecognizeStream):
             # A commit's empty answer only correlates the turn; left last, it would hide the words before it from
             # the canonical reconciliation that reads the batch's last member.
             self._finals = [event for event in self._finals if event.text or event.canonical_text]
+        elif self._session_stream and not self._speech_open:
+            # No words (an empty answer, or every final dropped) and no speech interval open: nothing to tell the
+            # framework, so no END_OF_SPEECH without its START.
+            if continues:
+                self._finals = []
+                self._final_chars = 0
+                self._last_interim = None
+                self._request_interims = set()
+            return
         if self._session_stream and self._finals:
             # A provider turn inside a speech interval the framework already saw close opens a new one.
             self._open_speech()
