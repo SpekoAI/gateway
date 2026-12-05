@@ -314,16 +314,34 @@ func (s *stream) beginRequest() (string, context.Context, context.CancelFunc, ch
 
 func (s *stream) abandonRequest(cancel context.CancelFunc, done chan struct{}) {
 	cancel()
-	s.finishRequest()
+	s.releaseRequest(done)
 	close(done)
 }
 
-func (s *stream) finishRequest() {
+// freeSlot lets the next utterance start while the request that owns done
+// still sends its last event. The request's cancel function stays reachable
+// until releaseRequest, so a Cancel that arrives while that send waits on a
+// full event channel still stops the request and its last event.
+func (s *stream) freeSlot(done chan struct{}) {
 	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.requestDone == done {
+		s.inFlight = false
+	}
+}
+
+// releaseRequest clears the request that owns done, once its reader has
+// stopped. It is idempotent and leaves a newer request alone, so the deferred
+// cleanup can run after the caller has started the next utterance.
+func (s *stream) releaseRequest(done chan struct{}) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.requestDone != done {
+		return
+	}
 	s.inFlight = false
 	s.requestCancel = nil
 	s.requestDone = nil
-	s.stateMu.Unlock()
 }
 
 func (s *stream) wasCanceled() bool {
@@ -336,10 +354,17 @@ func (s *stream) readResponse(requestCtx context.Context, response *http.Respons
 	defer func() {
 		requestCancel()
 		_ = response.Body.Close()
-		s.finishRequest()
+		s.releaseRequest(done)
 		close(done)
 		s.readers.Done()
 	}()
+	// finish publishes the request's last event. The slot is freed first:
+	// a caller that reacts to audio.done by starting the next utterance must
+	// not find this one still in flight.
+	finish := func(event runtimepkg.ProviderEvent) {
+		s.freeSlot(done)
+		s.emit(requestCtx, event)
+	}
 	requestID := strings.TrimSpace(response.Header.Get("Speechify-Request-Id"))
 	if requestID == "" {
 		requestID = strings.TrimSpace(response.Header.Get("X-Request-ID"))
@@ -359,7 +384,7 @@ func (s *stream) readResponse(requestCtx context.Context, response *http.Respons
 			s.reportResponseProgress()
 			total += int64(count)
 			if total > s.maxResponseBytes {
-				s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Speechify TTS response exceeded the configured limit", Retryable: true}})
+				finish(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Speechify TTS response exceeded the configured limit", Retryable: true}})
 				return
 			}
 			if !started {
@@ -379,14 +404,14 @@ func (s *stream) readResponse(requestCtx context.Context, response *http.Respons
 					return
 				}
 				if !started {
-					s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Speechify TTS completed without returning audio", Retryable: true}})
+					finish(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Speechify TTS completed without returning audio", Retryable: true}})
 					return
 				}
-				s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: marshalData(map[string]any{"provider_request_id": requestID})})
+				finish(runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: marshalData(map[string]any{"provider_request_id": requestID})})
 				return
 			}
 			if !s.wasCanceled() && s.ctx.Err() == nil {
-				s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Speechify TTS response stream failed", Retryable: true, Cause: err}})
+				finish(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Speechify TTS response stream failed", Retryable: true, Cause: err}})
 			}
 			return
 		}
@@ -456,16 +481,21 @@ func (s *stream) shutdown(ctx context.Context, graceful bool) error {
 		s.stateMu.Lock()
 		s.closed = true
 		s.pending.Reset()
-		done := s.requestDone
 		s.stateMu.Unlock()
-		if !graceful {
-			s.cancel()
-		}
-		if graceful && done != nil {
-			s.closeErr = s.waitForRequest(ctx, done)
+		// Wait on the readers rather than the in-flight slot, which a reader
+		// frees just before its last event. CommitText refuses once closed is
+		// set, and the runtime never runs it beside Close, so no reader is
+		// added while this waits.
+		idle := make(chan struct{})
+		go func() {
+			s.readers.Wait()
+			close(idle)
+		}()
+		if graceful {
+			s.closeErr = s.waitForRequest(ctx, idle)
 		}
 		s.cancel()
-		s.readers.Wait()
+		<-idle
 		close(s.events)
 	})
 	return s.closeErr

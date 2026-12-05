@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -344,4 +345,194 @@ func TestTTSReportsAResponseCutMidSample(t *testing.T) {
 		}
 	}
 	_ = stream.Close(context.Background())
+}
+
+// A caller that sends its next text as soon as it reads audio.done must not
+// find the finished utterance still in flight. Holding the body's Close keeps
+// the reader's deferred cleanup from running, so the test fails if the slot is
+// freed only there, after audio.done.
+func TestTTSTextAppendedRightAfterAudioDoneIsAccepted(t *testing.T) {
+	t.Parallel()
+	server, _ := newFakeSynthesis(t, http.StatusOK, "audio/basic", []byte{1, 2, 3, 4})
+	release := make(chan struct{})
+	endpoint, _ := url.Parse(server.URL)
+	adapter, err := NewTTS(TTSConfig{
+		AllowedEndpointHosts: []string{endpoint.Hostname()}, AllowInsecureEndpoint: true, GracefulCloseIdleTimeout: time.Second,
+		HTTPClient: &http.Client{Transport: heldCloseTransport{release: release}},
+	})
+	if err != nil {
+		t.Fatalf("NewTTS: %v", err)
+	}
+	stream, err := adapter.Open(context.Background(), ttsRequest(server.URL, TTSModelMAIVoice21Flash, "en-GB-Emily"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = stream.Close(context.Background()) }()
+	defer close(release)
+	if err := stream.AppendText(context.Background(), "hello"); err != nil {
+		t.Fatalf("AppendText: %v", err)
+	}
+	if err := stream.CommitText(context.Background()); err != nil {
+		t.Fatalf("CommitText: %v", err)
+	}
+	for {
+		select {
+		case event, ok := <-stream.Events():
+			if !ok {
+				t.Fatal("events closed before audio.done")
+			}
+			if event.Err != nil {
+				t.Fatalf("event error: %v", event.Err)
+			}
+			if event.Type != protocol.EventAudioDone {
+				continue
+			}
+			// The reader's deferred cleanup is still blocked in Close, so the
+			// slot must already be free when audio.done arrives.
+			if err := stream.AppendText(context.Background(), "next"); err != nil {
+				t.Fatalf("AppendText right after audio.done: %v", err)
+			}
+			return
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for audio.done")
+		}
+	}
+}
+
+// heldCloseTransport hands out response bodies whose Close blocks until
+// release is closed. The reader closes the body in its deferred cleanup, so
+// while the test holds Close, a slot that is only freed by that cleanup stays
+// taken.
+type heldCloseTransport struct{ release <-chan struct{} }
+
+func (h heldCloseTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := http.DefaultTransport.RoundTrip(request)
+	if err != nil {
+		return nil, err
+	}
+	response.Body = heldCloseBody{ReadCloser: response.Body, release: h.release}
+	return response, nil
+}
+
+type heldCloseBody struct {
+	io.ReadCloser
+	release <-chan struct{}
+}
+
+func (b heldCloseBody) Close() error {
+	<-b.release
+	return b.ReadCloser.Close()
+}
+
+// A reader that has freed its slot can still be blocked sending audio.done on
+// a full event channel. A Cancel then must stop that request: it must not
+// fail, the old audio.done must never arrive, and the next utterance must run.
+func TestTTSCancelWhileAudioDoneWaitsStopsTheUtterance(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "audio/basic")
+		_, _ = w.Write([]byte{1, 2, 3, 4})
+	}))
+	t.Cleanup(server.Close)
+	endpoint, _ := url.Parse(server.URL)
+	adapter, err := NewTTS(TTSConfig{AllowedEndpointHosts: []string{endpoint.Hostname()}, AllowInsecureEndpoint: true, GracefulCloseIdleTimeout: time.Second, EventBuffer: 1})
+	if err != nil {
+		t.Fatalf("NewTTS: %v", err)
+	}
+	stream, err := adapter.Open(context.Background(), ttsRequest(server.URL, TTSModelMAIVoice21Flash, "en-GB-Emily"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = stream.Close(context.Background()) }()
+	if err := stream.AppendText(context.Background(), "hello"); err != nil {
+		t.Fatalf("AppendText: %v", err)
+	}
+	if err := stream.CommitText(context.Background()); err != nil {
+		t.Fatalf("CommitText: %v", err)
+	}
+	first := requestDoneOf(stream)
+	// With a one-event buffer, reading up to audio.started lets the audio
+	// frame fill the buffer, so audio.done then waits behind it.
+	for {
+		event := blockedSendEvent(t, stream)
+		if event.Type == protocol.EventAudioStarted {
+			break
+		}
+	}
+	// The slot is freed just before audio.done is sent, so this append
+	// succeeds only once the reader is in, or about to enter, that send.
+	deadline := time.Now().Add(2 * time.Second)
+	for stream.AppendText(context.Background(), "next") != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the slot was never freed")
+		}
+		goruntime.Gosched()
+	}
+	if err := stream.Cancel(context.Background()); err != nil {
+		t.Fatalf("Cancel while audio.done waits: %v", err)
+	}
+	// Cancel must stop the first reader before it returns. A Cancel that missed
+	// it returns at once, while that reader still waits to send audio.done.
+	select {
+	case <-first:
+	default:
+		t.Fatal("Cancel returned while the cancelled utterance's reader still ran")
+	}
+	// Cancel returned once the reader stopped, so all it sent is buffered.
+drain:
+	for {
+		select {
+		case event := <-stream.Events():
+			if event.Err != nil || event.Type == protocol.EventAudioDone {
+				t.Fatalf("cancelled utterance sent %s %v", event.Type, event.Err)
+			}
+		default:
+			break drain
+		}
+	}
+	if err := stream.AppendText(context.Background(), "again"); err != nil {
+		t.Fatalf("AppendText after Cancel: %v", err)
+	}
+	if err := stream.CommitText(context.Background()); err != nil {
+		t.Fatalf("CommitText after Cancel: %v", err)
+	}
+	started := false
+	for {
+		event := blockedSendEvent(t, stream)
+		switch event.Type {
+		case protocol.EventAudioStarted:
+			started = true
+		case protocol.EventAudioDone:
+			if !started {
+				t.Fatal("the cancelled utterance's audio.done arrived")
+			}
+			return
+		}
+	}
+}
+
+// blockedSendEvent reads one event, failing on an error or a stall.
+func blockedSendEvent(t *testing.T, stream runtimepkg.ProviderStream) runtimepkg.ProviderEvent {
+	t.Helper()
+	select {
+	case event, ok := <-stream.Events():
+		if !ok {
+			t.Fatal("events closed")
+		}
+		if event.Err != nil {
+			t.Fatalf("event error: %v", event.Err)
+		}
+		return event
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for an event")
+		return runtimepkg.ProviderEvent{}
+	}
+}
+
+// requestDoneOf is the done channel of the stream's request in flight.
+func requestDoneOf(provider runtimepkg.ProviderStream) chan struct{} {
+	tts := provider.(*ttsStream)
+	tts.stateMu.Lock()
+	defer tts.stateMu.Unlock()
+	return tts.requestDone
 }

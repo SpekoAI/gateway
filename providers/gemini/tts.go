@@ -400,16 +400,34 @@ func (s *ttsStream) beginRequest() (string, context.Context, context.CancelFunc,
 
 func (s *ttsStream) abandonRequest(cancel context.CancelFunc, done chan struct{}) {
 	cancel()
-	s.finishRequest()
+	s.releaseRequest(done)
 	close(done)
 }
 
-func (s *ttsStream) finishRequest() {
+// freeSlot lets the next utterance start while the request that owns done
+// still sends its last event. The request's cancel function stays reachable
+// until releaseRequest, so a Cancel that arrives while that send waits on a
+// full event channel still stops the request and its last event.
+func (s *ttsStream) freeSlot(done chan struct{}) {
 	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.requestDone == done {
+		s.inFlight = false
+	}
+}
+
+// releaseRequest clears the request that owns done, once its reader has
+// stopped. It is idempotent and leaves a newer request alone, so the deferred
+// cleanup can run after the caller has started the next utterance.
+func (s *ttsStream) releaseRequest(done chan struct{}) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.requestDone != done {
+		return
+	}
 	s.inFlight = false
 	s.requestCancel = nil
 	s.requestDone = nil
-	s.stateMu.Unlock()
 }
 
 func (s *ttsStream) wasCanceled() bool {
@@ -441,15 +459,15 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 	defer func() {
 		requestCancel()
 		_ = response.Body.Close()
-		s.finishRequest()
+		s.releaseRequest(done)
 		close(done)
 		s.readers.Done()
 	}()
 	if streaming {
-		s.readSSE(requestCtx, response.Body)
+		s.readSSE(requestCtx, done, response.Body)
 		return
 	}
-	s.readBlob(requestCtx, response.Body)
+	s.readBlob(requestCtx, done, response.Body)
 }
 
 // readSSE decodes each `data:` frame's inline PCM and emits it as its own
@@ -457,7 +475,7 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 // on a 200 stream; whatever audio arrived is kept and the utterance completes,
 // with the reason recorded on the AudioDone event so the runtime can see the
 // clip may be cut short.
-func (s *ttsStream) readSSE(requestCtx context.Context, body io.Reader) {
+func (s *ttsStream) readSSE(requestCtx context.Context, done chan struct{}, body io.Reader) {
 	limited := &io.LimitedReader{R: body, N: s.maxResponseBytes + 1}
 	reader := bufio.NewReaderSize(limited, 64<<10)
 	started := false
@@ -467,7 +485,7 @@ func (s *ttsStream) readSSE(requestCtx context.Context, body io.Reader) {
 		if line != "" {
 			s.reportResponseProgress()
 			if limited.N <= 0 {
-				s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS response exceeded the configured limit", Retryable: true}})
+				s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS response exceeded the configured limit", Retryable: true}})
 				return
 			}
 			trimmed := strings.TrimSpace(line)
@@ -476,17 +494,17 @@ func (s *ttsStream) readSSE(requestCtx context.Context, body io.Reader) {
 				if frame != "" && frame != "[DONE]" {
 					var payload ttsPayload
 					if decodeErr := json.Unmarshal([]byte(frame), &payload); decodeErr != nil {
-						s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned an undecodable stream frame", Retryable: true, Cause: decodeErr}})
+						s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned an undecodable stream frame", Retryable: true, Cause: decodeErr}})
 						return
 					}
 					s.observeTTSBilling(requestCtx, []byte(frame))
 					if payload.Error != nil {
-						s.emit(requestCtx, runtimepkg.ProviderEvent{Err: payloadError(payload, []byte(frame))})
+						s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: payloadError(payload, []byte(frame))})
 						return
 					}
 					audio, finish, decodeErr := payloadAudio(payload)
 					if decodeErr != nil {
-						s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned undecodable audio", Retryable: true, Cause: decodeErr}})
+						s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned undecodable audio", Retryable: true, Cause: decodeErr}})
 						return
 					}
 					if finish != "" {
@@ -512,14 +530,14 @@ func (s *ttsStream) readSSE(requestCtx context.Context, body io.Reader) {
 					return
 				}
 				if !started {
-					s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned no audio", Retryable: true}})
+					s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned no audio", Retryable: true}})
 					return
 				}
-				s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: doneData(finishReason), Billing: s.billingSnapshot(finishReason != "")})
+				s.finish(requestCtx, done, runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: doneData(finishReason), Billing: s.billingSnapshot(finishReason != "")})
 				return
 			}
 			if !s.wasCanceled() && s.ctx.Err() == nil {
-				s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS response stream failed", Retryable: true, Cause: err}})
+				s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS response stream failed", Retryable: true, Cause: err}})
 			}
 			return
 		}
@@ -528,36 +546,36 @@ func (s *ttsStream) readSSE(requestCtx context.Context, body io.Reader) {
 
 // readBlob decodes the non-streaming arm's single JSON body and emits its
 // whole clip as one audio frame.
-func (s *ttsStream) readBlob(requestCtx context.Context, body io.Reader) {
+func (s *ttsStream) readBlob(requestCtx context.Context, done chan struct{}, body io.Reader) {
 	raw, err := io.ReadAll(io.LimitReader(body, s.maxResponseBytes+1))
 	if err != nil {
 		if !s.wasCanceled() && s.ctx.Err() == nil {
-			s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS response could not be read", Retryable: true, Cause: err}})
+			s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS response could not be read", Retryable: true, Cause: err}})
 		}
 		return
 	}
 	s.reportResponseProgress()
 	if int64(len(raw)) > s.maxResponseBytes {
-		s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS response exceeded the configured limit", Retryable: true}})
+		s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS response exceeded the configured limit", Retryable: true}})
 		return
 	}
 	var payload ttsPayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned an undecodable response", Retryable: true, Cause: err}})
+		s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned an undecodable response", Retryable: true, Cause: err}})
 		return
 	}
 	s.observeTTSBilling(requestCtx, raw)
 	if payload.Error != nil {
-		s.emit(requestCtx, runtimepkg.ProviderEvent{Err: payloadError(payload, raw)})
+		s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: payloadError(payload, raw)})
 		return
 	}
 	audio, finishReason, decodeErr := payloadAudio(payload)
 	if decodeErr != nil {
-		s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned undecodable audio", Retryable: true, Cause: decodeErr}})
+		s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned undecodable audio", Retryable: true, Cause: decodeErr}})
 		return
 	}
 	if len(audio) == 0 {
-		s.emit(requestCtx, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned no audio", Retryable: true}})
+		s.finish(requestCtx, done, runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS returned no audio", Retryable: true}})
 		return
 	}
 	if !s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioStarted}) {
@@ -566,7 +584,7 @@ func (s *ttsStream) readBlob(requestCtx context.Context, body io.Reader) {
 	if !s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioFrame, Audio: audio}) {
 		return
 	}
-	s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: doneData(finishReason)})
+	s.finish(requestCtx, done, runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: doneData(finishReason)})
 }
 
 // payloadAudio concatenates every inline part's PCM and reports the last
@@ -681,6 +699,18 @@ func payloadError(payload ttsPayload, raw []byte) *runtimepkg.ProviderError {
 	}
 }
 
+// finish publishes the request's last event. The slot is freed first: a
+// caller that reacts to audio.done by starting the next utterance must not
+// find this one still in flight. The billing snapshot is taken before the
+// release, while the observation is still this request's.
+func (s *ttsStream) finish(requestCtx context.Context, done chan struct{}, event runtimepkg.ProviderEvent) {
+	if event.Billing == nil {
+		event.Billing = s.billingSnapshot(event.Type == protocol.EventAudioDone)
+	}
+	s.freeSlot(done)
+	s.emit(requestCtx, event)
+}
+
 func (s *ttsStream) reportResponseProgress() {
 	select {
 	case s.responseProgress <- struct{}{}:
@@ -747,16 +777,21 @@ func (s *ttsStream) shutdown(ctx context.Context, graceful bool) error {
 		s.stateMu.Lock()
 		s.closed = true
 		s.pending.Reset()
-		done := s.requestDone
 		s.stateMu.Unlock()
-		if !graceful {
-			s.cancel()
-		}
-		if graceful && done != nil {
-			s.closeErr = s.waitForRequest(ctx, done)
+		// Wait on the readers rather than the in-flight slot, which a reader
+		// frees just before its last event. CommitText refuses once closed is
+		// set, and the runtime never runs it beside Close, so no reader is
+		// added while this waits.
+		idle := make(chan struct{})
+		go func() {
+			s.readers.Wait()
+			close(idle)
+		}()
+		if graceful {
+			s.closeErr = s.waitForRequest(ctx, idle)
 		}
 		s.cancel()
-		s.readers.Wait()
+		<-idle
 		close(s.events)
 	})
 	return s.closeErr
