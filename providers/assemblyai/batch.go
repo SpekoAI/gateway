@@ -234,18 +234,25 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 	billing.ProviderRequestID = result.ProviderRequestID
 	billing.Features = billingFeatures(request.Options, true)
 	billing.Complete = billing.Complete && err == nil && final.Status == batchStatusDone
+	// A file whose detected language the granted model lacks can run on another
+	// model (AssemblyAI's fallback). The report keeps the granted model, which
+	// prices it, and names the one that ran.
+	if used := strings.TrimSpace(final.SpeechModelUsed); used != "" && used != model {
+		billing.ServedModel = used
+	}
 	result.Billing = metering.Report(billing)
 	return result, err
 }
 
 type batchTranscript struct {
-	ID            string  `json:"id"`
-	Status        string  `json:"status"`
-	Error         string  `json:"error"`
-	Text          *string `json:"text"`
-	LanguageCode  string  `json:"language_code"`
-	AudioDuration *int64  `json:"audio_duration"`
-	Words         []struct {
+	ID              string  `json:"id"`
+	Status          string  `json:"status"`
+	Error           string  `json:"error"`
+	Text            *string `json:"text"`
+	LanguageCode    string  `json:"language_code"`
+	AudioDuration   *int64  `json:"audio_duration"`
+	SpeechModelUsed string  `json:"speech_model_used"`
+	Words           []struct {
 		Text    string  `json:"text"`
 		Start   int64   `json:"start"`
 		End     int64   `json:"end"`
