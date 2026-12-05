@@ -182,6 +182,10 @@ const (
 	STTEventUsageUpdated    STTEventType = "usage.updated"
 	STTEventSessionClosed   STTEventType = "session.closed"
 	STTEventError           STTEventType = "error"
+	// STTEventSpeechEnded is the provider's own end of the speaker's turn.
+	// Sent only to a session that asked for turn_events and whose
+	// session.ready granted them.
+	STTEventSpeechEnded STTEventType = "speech.ended"
 )
 
 // STTSessionConfigure opens a streaming transcription. Audio describes the
@@ -196,6 +200,10 @@ type STTSessionConfigure struct {
 	// Continuation is nil on a session that does not take part in stream
 	// continuation; see STTContinuation.
 	Continuation *STTContinuation `json:"continuation,omitempty"`
+	// TurnEvents asks for a speech.ended frame each time the provider itself
+	// ends the speaker's turn. Absent or false: none is sent, and the frame
+	// bytes are what they were before the field.
+	TurnEvents bool `json:"turn_events,omitempty"`
 }
 
 // Validate checks the frame tag, routing, declared audio format, and option
@@ -441,6 +449,10 @@ type STTSessionReady struct {
 	// timestamp and may send covered_ms on finals. Absent means the client
 	// must treat a reconnect as a plain new session.
 	Continuation bool `json:"continuation,omitempty"`
+	// TurnEvents is true when the session asked for turn_events and the
+	// routed provider ends turns itself, so speech.ended frames follow.
+	// Absent means none will: the client must end turns some other way.
+	TurnEvents bool `json:"turn_events,omitempty"`
 }
 
 // Validate checks the frame tag, request id, and route.
@@ -580,6 +592,37 @@ func (e STTSessionClosed) Validate() error {
 	}
 	if err := e.Usage.Validate(); err != nil {
 		return fmt.Errorf("usage: %w", err)
+	}
+	return nil
+}
+
+// STTSpeechEnded is the provider's verdict that the speaker finished a turn
+// (AssemblyAI's end_of_turn, Soniox's <end>, Meta's turn end). The finals of
+// that turn were sent before it. It answers no commit and is never terminal.
+type STTSpeechEnded struct {
+	Type STTEventType `json:"type"`
+	// AudioEndMS is where the provider says the speech ended, on the
+	// session's audio timeline. Absent when the provider gives no time.
+	AudioEndMS *int64 `json:"audio_end_ms,omitempty"`
+	// ReceivedMS is how much of the session's audio the server had sent to
+	// the provider when the verdict arrived, on the same timeline. Its
+	// difference from audio_end_ms is how long the provider took to decide.
+	ReceivedMS *int64 `json:"received_ms,omitempty"`
+}
+
+// Validate checks the frame tag and that both positions, when present, are
+// on the session timeline.
+func (e STTSpeechEnded) Validate() error {
+	if e.Type != STTEventSpeechEnded {
+		return fmt.Errorf("type: got %q, want %q", e.Type, STTEventSpeechEnded)
+	}
+	for _, position := range []struct {
+		name  string
+		value *int64
+	}{{"audio_end_ms", e.AudioEndMS}, {"received_ms", e.ReceivedMS}} {
+		if position.value != nil && (*position.value < 0 || *position.value > MaxCoveredMS) {
+			return fmt.Errorf("%s: want 0 to %d", position.name, MaxCoveredMS)
+		}
 	}
 	return nil
 }

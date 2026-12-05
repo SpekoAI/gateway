@@ -35,7 +35,7 @@ from .client import CanonicalEvent, GatewayError, SessionConfig
 _log = logging.getLogger(__name__)
 
 _EVENTS = {
-    "stt": {"transcript.delta", "transcript.final", "usage.updated"},
+    "stt": {"transcript.delta", "transcript.final", "usage.updated", "speech.ended"},
     "tts": {
         "utterance.started",
         "utterance.done",
@@ -297,6 +297,13 @@ class RelaySpeechClient:
         exact_only = auto_reconnect is None
         if auto_reconnect is None:
             auto_reconnect = idempotency_key is None
+        turn_events = config.kind == "stt" and request.get("turn_events") is True
+        if turn_events:
+            # The provider's own end of turn rides plain sessions only: a
+            # continued session would replay audio its verdicts already covered.
+            if auto_reconnect:
+                raise ValueError("turn_events needs auto_reconnect=False")
+            configure["turn_events"] = True
         media = config.media or {}
         if (
             auto_reconnect
@@ -350,6 +357,8 @@ class RelaySpeechClient:
                     "session_id": self._platform_session_id,
                     "request_id": ready["request_id"],
                     "route": dict(route),
+                    "commit_ids": ready.get("commit_ids") is True,
+                    "turn_events": turn_events and ready.get("turn_events") is True,
                 },
                 text_limit=text_limit,
                 commit_ids=ready.get("commit_ids") is True,
@@ -641,6 +650,9 @@ class RelaySpeechSession:
                     )
                     yield CanonicalEvent(type="session.closed")
                     return
+                if event == "speech.ended" and self.metadata.get("turn_events") is not True:
+                    # Only a session whose session.ready granted turn_events gets them.
+                    raise GatewayError("Relay speech protocol failed", retryable=False)
                 if event not in _EVENTS[self._kind]:
                     raise GatewayError("Relay speech protocol failed", retryable=False)
                 data = {key: value for key, value in payload.items() if key != "type"}

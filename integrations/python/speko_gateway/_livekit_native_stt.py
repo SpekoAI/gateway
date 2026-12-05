@@ -177,6 +177,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         continuation_delay: Callable[[str, float], Awaitable[float | None]] | None = None,
         reconsider_turn: Callable[[], None] = lambda: None,
         drop_final: Callable[..., bool | Awaitable[bool]] | None = None,
+        session_stream: bool = False,
+        stt_turns: bool = False,
     ) -> None:
         super().__init__(
             stt=stt_instance, conn_options=conn_options, sample_rate=sample_rate
@@ -257,6 +259,13 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._canonical_turn: NativeTranscript | None = None
         self._final_batches: dict[str, NativeFinalBatch] = {}
         self._fatal: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        # Session mode: one relay request for the stream's life. A VAD end commits instead of ending the request,
+        # and the turn forms from the commit's answer; with stt_turns and the relay's grant, the provider's own
+        # speech.ended forms it instead.
+        self._session_stream = session_stream
+        self._stt_turns = stt_turns
+        # The outstanding input.commit's answer: set when its final (the last part) arrives.
+        self._commit_answer: asyncio.Future[None] | None = None
 
     def push_frame(self, frame: rtc.AudioFrame) -> None:
         self._check_input_not_ended()
@@ -474,7 +483,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         if self._vad_stream is not None:
             self._vad_stream.end_input()
         elif self._gateway_stream is not None:
-            await self._finish_turn()
+            await self._finish_turn(close=True)
 
     def _push_vad_audio(self, frame: rtc.AudioFrame, *, padding: bool = False) -> None:
         raw = frame.data.cast("B")
@@ -617,7 +626,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._available_samples -= samples
                 self._assigned_until = self._processed_samples
                 self._unprocessed.clear()
-            await self._finish_turn()
+            await self._finish_turn(close=True)
         self._vad_finished = self._probability_vad is not None and not self._vad_audio.real_pending
         self._reconsider_turn()
         if self._turn_commit is not None:
@@ -627,8 +636,10 @@ class NativeSpeechStream(stt.RecognizeStream):
 
     async def _vad_start(self, event: vad.VADEvent) -> None:
         raw = self._audio(event.frames)
+        # In session mode the request outlives the turn: this speech's audio, prefix included, already went to it.
+        session_open = self._session_stream and self._gateway_stream is not None
         if (
-            self._gateway_stream is not None
+            (self._gateway_stream is not None and not session_open)
             or not raw
             or not self._history.endswith(raw)
             or event.samples_index != self._last_vad_index
@@ -637,15 +648,16 @@ class NativeSpeechStream(stt.RecognizeStream):
                 "Local speech boundary did not match processed input",
                 retryable=False,
             )
-        stride = 2 * self._channels
-        prefix_start = self._processed_samples - len(raw) // stride
-        request_start = max(prefix_start, self._assigned_until)
-        raw = raw[(request_start - prefix_start) * stride :]
-        if not raw:
-            raise GatewayError(
-                "Local speech boundary reused completed audio", retryable=False
-            )
-        self._request_start_sample = request_start
+        if not session_open:
+            stride = 2 * self._channels
+            prefix_start = self._processed_samples - len(raw) // stride
+            request_start = max(prefix_start, self._assigned_until)
+            raw = raw[(request_start - prefix_start) * stride :]
+            if not raw:
+                raise GatewayError(
+                    "Local speech boundary reused completed audio", retryable=False
+                )
+            self._request_start_sample = request_start
         if (
             not math.isfinite(event.speech_duration)
             or event.speech_duration < 0
@@ -694,7 +706,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._event_ch.send_nowait(
             stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
         )
-        await self._send_audio(raw)
+        if not session_open:
+            await self._send_audio(raw)
         self._assigned_until = self._processed_samples
 
     async def _vad_end(self, event: vad.VADEvent) -> None:
@@ -723,6 +736,9 @@ class NativeSpeechStream(stt.RecognizeStream):
                     retryable=False,
                 )
             previous_end, self._last_speech_end = self._last_speech_end, speech_end
+            if self._provider_turns():
+                # The provider's own speech.ended ends this turn (_provider_turn_end), not the local VAD.
+                return
             await self._finish_turn(speech_end)
             if self._dropped_all:
                 # Nothing of this request joined the turn: the turn still ends where its own words did.
@@ -783,6 +799,15 @@ class NativeSpeechStream(stt.RecognizeStream):
                         if _final_closes(event):
                             self._judge(tuple(self._open_parts))
                             self._open_parts = []
+                    answer = self._commit_answer
+                    if event.commit_id and answer is not None and not answer.done() and _final_closes(event):
+                        # The whole final that answers the outstanding commit has arrived.
+                        answer.set_result(None)
+                elif event.type == "speech.ended":
+                    if self._provider_turns() and stream is self._gateway_stream:
+                        # Formed here, in event order: the finals that came before it are this turn's, and none
+                        # that come after it are.
+                        await self._provider_turn_end(event)
                 elif event.type == "session.closed":
                     self._terminal.set_result(None)
                 elif event.type == "transcript.delta":
@@ -965,20 +990,92 @@ class NativeSpeechStream(stt.RecognizeStream):
                 raise asyncio.TimeoutError
             seen, was_recovering = reconnects, recovering
 
-    async def _finish_turn(self, speech_end: int | None = None) -> None:
+    def _provider_turns(self) -> bool:
+        """The provider's own end of turn ends turns: asked for (stt_turns) and granted by the relay."""
+        stream = self._gateway_stream
+        return self._stt_turns and stream is not None and getattr(stream, "turn_events", False) is True
+
+    async def _provider_turn_end(self, event: LiveKitSpeechEvent) -> None:
+        """The relay's speech.ended: the finals since the last turn form one. Nothing heard since then, or a
+        request already finishing (its close forms what is left), forms nothing."""
+        if self._finishing or not (self._finals or self._open_parts):
+            return
+        speech_end = None
+        end = event.end_time
+        if end is not None and math.isfinite(end) and end >= 0:
+            # The provider's time is on the request's timeline; never past the audio actually sent.
+            speech_end = min(
+                self._request_start_sample + round(end * self._sample_rate), self._processed_samples
+            )
+        await self._emit_turn(speech_end, continues=True)
+        self._reconsider_turn()
+
+    async def _commit(self, stream: LiveKitSTTStream, receiver: asyncio.Task[None]) -> None:
+        """Session mode at a VAD end: commit the audio so far and wait for the final that answers it."""
+        if getattr(stream, "commit_ids", False) is not True:
+            raise GatewayError("Native session STT needs the relay's commit ids", retryable=False)
+        answer = asyncio.get_running_loop().create_future()
+        self._commit_answer = answer
+        try:
+            await stream.flush()
+            done, _ = await asyncio.wait(
+                {answer, receiver}, timeout=self._conn_options.timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            self._commit_answer = None
+            if not answer.done():
+                answer.cancel()
+        if answer in done:
+            return
+        if receiver in done:
+            receiver.result()
+            raise GatewayError("Native speech ended before its input boundary", retryable=False)
+        raise asyncio.TimeoutError
+
+    async def _finish_turn(self, speech_end: int | None = None, *, close: bool = False) -> None:
         assert self._gateway_stream is not None and self._receiver is not None
         stream, receiver = self._gateway_stream, self._receiver
+        if self._session_stream and not close:
+            # The request stays open for the next turn.
+            await self._commit(stream, receiver)
+            await self._emit_turn(speech_end, continues=True)
+            self._reconsider_turn()
+            return
         self._finishing = True
         await stream.flush()
         await stream.finish()
         await self._wait_for_receiver(stream, receiver, self._terminal)
+        if not (
+            self._session_stream
+            and not self._pending_transcript
+            and not any(event.text.strip() for event in self._finals)
+        ):
+            # A session request that heard nothing since its last turn (its closing commit answered empty) ends
+            # without another.
+            await self._emit_turn(speech_end, continues=False)
+        self._gateway_stream = None
+        self._receiver = None
+        # The request has ended at the relay: a cancel while its socket closes
+        # leaves nothing to fence.
+        self._admission_started = False
+        self._closing = asyncio.create_task(
+            self._close(stream, receiver), name="speko.native.stt.close_request"
+        )
+        self._reconsider_turn()
+
+    async def _emit_turn(self, speech_end: int | None, *, continues: bool) -> None:
+        """Publish the finals gathered since the last turn as one, then END_OF_SPEECH at `speech_end`.
+        `continues`: the relay request stays open after this turn (session mode)."""
         # Whether one final covers the request, from all its finals: a dropped sibling's audio is not the
-        # survivor's.
-        single = len(self._finals) == 1
+        # survivor's. A session request covers many turns, so its finals never take the request's bounds.
+        single = not self._session_stream and len(self._finals) == 1
+        if continues:
+            self._dropped_all = False
         if self._drop_final is not None and self._finals:
-            # Before the turn exists: a dropped final never enters it. The relay request is settled here, so
-            # a cancel while the app's decisions are awaited has nothing to fence.
-            self._admission_started = False
+            # Before the turn exists: a dropped final never enters it. A per-turn request is settled here, so
+            # a cancel while the app's decisions are awaited has nothing to fence; a session request is not.
+            if not continues:
+                self._admission_started = False
             self._finals = await self._kept_finals()
         if self._wait_for_turn_commit:
             # Some SDK versions retain this stream across Agent handoffs.
@@ -1022,20 +1119,17 @@ class NativeSpeechStream(stt.RecognizeStream):
                 ],
             )
         )
-        self._gateway_stream = None
-        self._receiver = None
-        # The request has ended at the relay: a cancel while its socket closes
-        # leaves nothing to fence.
-        self._admission_started = False
         keep = max(0, bisect_right(self._input_positions, Fraction(self._assigned_until, self._sample_rate)) - 1)
         if keep:
             del self._input_positions[:keep]
             del self._input_sources[:keep]
             del self._input_synthetic[:keep]
-        self._closing = asyncio.create_task(
-            self._close(stream, receiver), name="speko.native.stt.close_request"
-        )
-        self._reconsider_turn()
+        if continues:
+            # The next turn starts from nothing; the request, its speaker scope and its timeline go on.
+            self._finals = []
+            self._final_chars = 0
+            self._last_interim = None
+            self._request_interims = set()
 
     def _judge(self, parts: tuple[LiveKitSpeechEvent, ...]) -> None:
         assert self._drop_final is not None

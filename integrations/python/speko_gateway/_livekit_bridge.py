@@ -44,6 +44,9 @@ class LiveKitSpeechEvent:
     # Empty strings mark earlier parts; None preserves standalone event fakes.
     canonical_text: str | None = None
     speaker_segments: tuple[LiveKitSpeechEvent, ...] = ()
+    # The input.commit a relay final answers, "" on a final the provider sent
+    # on its own (and on every other event).
+    commit_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -67,9 +70,12 @@ class LiveKitSTTBridge:
         stt_options: dict[str, Any] | None = None,
         auto_reconnect: bool | None = None,
         on_continuation: Callable[[CanonicalEvent], None] | None = None,
+        turn_events: bool = False,
     ) -> None:
         self._client = client
         self._on_continuation = on_continuation
+        # Ask the relay for the provider's own end of turn (speech.ended).
+        self._turn_events = turn_events
         self._language = language
         self._model = model
         self._provider = provider
@@ -85,6 +91,8 @@ class LiveKitSTTBridge:
         }
         if self._stt_options:
             request["stt"] = self._stt_options
+        if self._turn_events:
+            request["turn_events"] = True
         # Only a RelaySpeechClient takes the flag; other clients keep their
         # own signature.
         reconnect = (
@@ -256,6 +264,16 @@ class LiveKitSTTStream:
         return str(self._session.metadata.get("request_id", ""))
 
     @property
+    def commit_ids(self) -> bool:
+        """True when the relay echoes each commit's id on the final that answers it."""
+        return self._session.metadata.get("commit_ids") is True
+
+    @property
+    def turn_events(self) -> bool:
+        """True when the relay granted the provider's own end of turn (speech.ended)."""
+        return self._session.metadata.get("turn_events") is True
+
+    @property
     def session_id(self) -> str:
         """Gateway session identifier, exposed for profiler leg attachment."""
 
@@ -400,6 +418,9 @@ def _speech_events(
         canonical_text=str(data.get("text", ""))
         if event.type == "transcript.final"
         else None,
+        commit_id=data["commit_id"]
+        if event.type == "transcript.final" and isinstance(data.get("commit_id"), str)
+        else "",
     )
     segments = data.get("segments")
     if (

@@ -174,6 +174,7 @@ func TestWSMessageSamplesMatchAsyncAPISchemas(t *testing.T) {
 		string(relayapi.STTEventTranscriptFinal):    "STTTranscriptFinal",
 		string(relayapi.STTEventUsageUpdated):       "STTUsageUpdated",
 		string(relayapi.STTEventSessionClosed):      "STTSessionClosed",
+		string(relayapi.STTEventSpeechEnded):        "STTSpeechEnded",
 		relayapi.ErrorEventType:                     "ErrorEvent",
 	}
 	ttsSchemaByType := map[string]string{
@@ -411,6 +412,7 @@ func wireSchemaTable() []struct {
 		{relayapi.STTTranscriptFinal{}, asyncapi("STTTranscriptFinal")},
 		{relayapi.STTUsageUpdated{}, asyncapi("STTUsageUpdated")},
 		{relayapi.STTSessionClosed{}, asyncapi("STTSessionClosed")},
+		{relayapi.STTSpeechEnded{}, asyncapi("STTSpeechEnded")},
 		{relayapi.TTSSessionConfigure{}, asyncapi("TTSSessionConfigure")},
 		{relayapi.TTSInputAppend{}, asyncapi("TTSInputAppend")},
 		{relayapi.TTSInputCommit{}, asyncapi("TTSInputCommit")},

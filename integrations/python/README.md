@@ -558,6 +558,42 @@ How LiveKit STT behaves:
 - `speaker_id` values are valid within one request only. The vendor's label
   is in `provider_speaker_id`. The same vendor label in a later request is
   not the same person.
+
+Session mode (`STT(session_stream=True)`, native relay STT, streaming):
+
+- One Router request for the stream's life instead of one per VAD turn. It
+  opens at the first speech, and every frame after that goes to the provider,
+  silence included, so the provider's own endpointer and speaker labels see
+  the whole call. `recognize()` keeps one request per buffer.
+- At a VAD end of speech the stream sends `input.commit` and waits for the
+  final that answers it (`commit_id`); that commit's finals, with any the
+  provider sent on its own since the last turn, form the turn, then
+  `END_OF_SPEECH`. The request stays open. The relay must echo commit ids
+  (`session.ready` `commit_ids: true`); the Speko Router always does.
+- `speaker_id` keeps one scope for the whole request, so the same vendor
+  label is the same person across turns.
+- Needs `auto_reconnect=False`: a dropped request is not replayed, and the
+  stream fails as a per-turn request does.
+- The stream's close sends a last `input.commit` and `session.close`; when
+  nothing was heard since the last turn, no turn is formed.
+- The connection is billed for every second it is open, not only speech.
+- Limit: a final the provider sends for a turn's audio after the commit's
+  answer joins the next turn.
+
+The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
+
+- Asks the Router for `speech.ended` (`session.configure` `turn_events`).
+  When `session.ready` grants it (`turn_events: true`), the provider's
+  verdict ends the turn: the finals before it form the turn, then
+  `END_OF_SPEECH` at the provider's `audio_end_ms`. A VAD end of speech
+  then commits nothing. This is what LiveKit's `turn_detection="stt"`
+  needs.
+- When the Router does not grant it for the route, turns end at the VAD as
+  in session mode.
+- A `speech.ended` the Router did not grant fails the stream.
+- With `AgentSession.bind_session`, the framework's commit still waits for
+  the local VAD to hear no speech, so the turn commits at the later of the
+  provider's end of turn and the VAD's.
 - The last part of each provider final carries the whole text as
   `canonical_text`.
 - `stt.MultiSpeakerAdapter` and a single-model `stt.FallbackAdapter` may
