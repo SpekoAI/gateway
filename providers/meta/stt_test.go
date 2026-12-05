@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SpekoAI/gateway/protocol"
@@ -1035,34 +1036,40 @@ func TestSendEndsKeepsWhatCancellationInterrupts(t *testing.T) {
 }
 
 // An end the error frame's first send loses to cancellation still reaches the
-// reader before the error: the reader stops reading at the error.
+// reader before the error: the reader stops reading at the error. In a
+// synctest bubble the handler is started with the queue full; once every
+// goroutine is blocked it must still be waiting (the bounded retry), and the
+// freed slot then carries the end.
 func TestAnErrorFrameWaitsForAnInterruptedEnd(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	s := &sttStream{ctx: ctx, events: make(chan runtimepkg.ProviderEvent, 1), setupDone: make(chan error, 1)}
-	s.events <- runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved}
-	s.openTurns = []*openTurn{{id: 1, named: true, ends: []pendingEnd{{data: json.RawMessage(`{"n":1}`)}}}}
-	second := make(chan runtimepkg.ProviderEvent, 1)
-	go func() {
-		time.Sleep(50 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		s := &sttStream{ctx: ctx, events: make(chan runtimepkg.ProviderEvent, 1), setupDone: make(chan error, 1)}
+		s.events <- runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved}
+		s.openTurns = []*openTurn{{id: 1, named: true, ends: []pendingEnd{{data: json.RawMessage(`{"n":1}`)}}}}
+		raw := []byte(`{"type":"error","message":"audio too quiet"}`)
+		var message serverMessage
+		if err := json.Unmarshal(raw, &message); err != nil {
+			t.Fatal(err)
+		}
+		handled := make(chan struct{})
+		go func() {
+			s.handle(message, raw)
+			close(handled)
+		}()
+		synctest.Wait()
+		select {
+		case <-handled:
+			t.Fatal("the error frame was handled without waiting for the interrupted end")
+		default:
+		}
 		<-s.events
-		second <- <-s.events
-	}()
-	raw := []byte(`{"type":"error","message":"audio too quiet"}`)
-	var message serverMessage
-	if err := json.Unmarshal(raw, &message); err != nil {
-		t.Fatal(err)
-	}
-	s.handle(message, raw)
-	select {
-	case event := <-second:
-		if event.Type != protocol.EventSpeechEnded {
+		if event := <-s.events; event.Type != protocol.EventSpeechEnded {
 			t.Fatalf("event after the filler = %+v, want the held end before the error", event)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the held end never reached the reader")
-	}
+		<-handled
+	})
 }
 
 // The provider's 1011 can reach our close handshake instead of the read loop.
