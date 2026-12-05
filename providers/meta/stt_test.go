@@ -935,6 +935,52 @@ func TestProviderCloseStatusDuringLocalCloseIsAFailure(t *testing.T) {
 	}
 }
 
+// A turn end whose final is being delivered when the close drain cancels the
+// stream is kept and sent by the terminal drain: the reader still sees it.
+func TestTranscribeKeepsAnEndInterruptedByTheCloseDrain(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t,
+		`{"type":"speechStart","turnId":1,"audioProcessedMs":10}`,
+		`{"type":"speechEnd","turnId":1,"audioProcessedMs":50}`,
+		`{"type":"speechComplete","turnId":1,"transcript":"Bye.","audioProcessedMs":90}`,
+	)
+	// Three slots hold the ack's usage event and Open's two events, so the
+	// read loop blocks delivering the turn's events.
+	adapter, err := NewSTT(STTConfig{AllowedEndpointHosts: []string{fake.host()}, AllowInsecureEndpoint: true, SetupTimeout: 5 * time.Second, CloseDrainTimeout: 5 * time.Second, EventBuffer: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain := make(chan time.Time)
+	adapter.newTimer = func(time.Duration) (<-chan time.Time, func()) { return drain, func() {} }
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	stream, err := adapter.Open(ctx, realtimeRequest(fake.endpoint()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := stream.(*sttStream)
+	t.Cleanup(func() { _ = s.Abort(context.Background()) })
+	if err := stream.WriteAudio(ctx, make([]byte, bytesPerSecond24k/10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	close(drain)
+	ended := false
+	for event := range stream.Events() {
+		if event.Type == protocol.EventSpeechEnded {
+			if data := eventData(t, event); data["turn_id"] != float64(1) {
+				t.Fatalf("speech.ended = %v, want turn 1", data)
+			}
+			ended = true
+		}
+	}
+	if !ended {
+		t.Fatal("the turn's end was lost to the close drain")
+	}
+}
+
 // The provider's 1011 can reach our close handshake instead of the read loop.
 // Here the read loop is held in emit behind the reply that precedes the 1011
 // (the event buffer is full), so the handshake must read it. The 1011 still

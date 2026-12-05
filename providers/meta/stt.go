@@ -398,11 +398,14 @@ type sttStream struct {
 	// not yet completed, in start order: Meta may start a turn before it
 	// completes the one before, and frames name their turn by id equality.
 	// The speaker label rides every event of its turn.
-	turnMu         sync.Mutex
-	sessionID      string
-	turnID         int64
-	turnNamed      bool
-	openTurns      []*openTurn
+	turnMu    sync.Mutex
+	sessionID string
+	turnID    int64
+	turnNamed bool
+	openTurns []*openTurn
+	// unsentEnds are ends of completed turns whose send the stream's
+	// cancellation interrupted; the terminal drain sends them first.
+	unsentEnds     []pendingEnd
 	currentSpeaker string
 
 	terminalMu  sync.Mutex
@@ -847,9 +850,7 @@ func (s *sttStream) flushTurn(message serverMessage, raw []byte) {
 		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventTranscriptFinal, Data: s.transcriptData(text, true, message), Extensions: extension(raw)})
 	}
 	// The turn's own ends follow its final; another turn's wait for theirs.
-	for _, ended := range turn.ends {
-		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventSpeechEnded, Data: ended.data, Extensions: extension(ended.raw)})
-	}
+	s.sendEnds(turn.ends)
 	// The speaker label belongs to the turn that just ended, whether or not it
 	// carried text: a silent diarized turn must not lend its label to the next.
 	s.turnMu.Lock()
@@ -887,31 +888,53 @@ func (s *sttStream) closeTurn(done *openTurn) {
 	s.openTurns = open
 }
 
-// releaseHeldEnds publishes every end still held, in turn start order, when
-// the stream is ending: a turn end Meta announced is not lost because its
-// completion never came. At the socket's end the stream context may already
-// be cancelled, so each end gets a bounded chance to reach the reader, as the
-// final usage does.
+// sendEnds publishes ends in order while the stream runs. An end the
+// stream's cancellation interrupts is kept, with the ones after it, for the
+// terminal drain.
+func (s *sttStream) sendEnds(ends []pendingEnd) {
+	for index, ended := range ends {
+		select {
+		case s.events <- endedEvent(ended):
+		case <-s.ctx.Done():
+			s.turnMu.Lock()
+			s.unsentEnds = append(s.unsentEnds, ends[index:]...)
+			s.turnMu.Unlock()
+			return
+		}
+	}
+}
+
+func endedEvent(ended pendingEnd) runtimepkg.ProviderEvent {
+	return runtimepkg.ProviderEvent{Type: protocol.EventSpeechEnded, Data: ended.data, Extensions: extension(ended.raw)}
+}
+
+// releaseHeldEnds publishes every end not yet delivered: first the ones a
+// cancellation interrupted, then those of turns never completed, in turn
+// start order. A turn end Meta announced is not lost because its completion
+// never came. Before an error frame the stream still runs; at the socket's
+// end its context may already be cancelled, so the batch gets one bounded
+// chance to reach the reader, as the final usage does.
 func (s *sttStream) releaseHeldEnds(ending bool) {
 	s.turnMu.Lock()
-	var held []pendingEnd
+	held := s.unsentEnds
+	s.unsentEnds = nil
 	for _, turn := range s.openTurns {
 		held = append(held, turn.ends...)
 		turn.ends = nil
 	}
 	s.turnMu.Unlock()
+	if !ending {
+		s.sendEnds(held)
+		return
+	}
+	timer := time.NewTimer(finalUsageTimeout)
+	defer timer.Stop()
 	for _, ended := range held {
-		event := runtimepkg.ProviderEvent{Type: protocol.EventSpeechEnded, Data: ended.data, Extensions: extension(ended.raw)}
-		if !ending {
-			s.emit(event)
-			continue
-		}
-		timer := time.NewTimer(finalUsageTimeout)
 		select {
-		case s.events <- event:
+		case s.events <- endedEvent(ended):
 		case <-timer.C:
+			return
 		}
-		timer.Stop()
 	}
 }
 
