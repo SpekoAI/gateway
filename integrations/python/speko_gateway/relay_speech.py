@@ -673,6 +673,10 @@ class RelaySpeechSession:
         task = self._close_task
         if not clean:
             await self._shut(task)
+            if not owner and not task.done():
+                # A clean settle still waiting (on the send lock, say): an
+                # abort does not wait it out.
+                task.cancel()
         try:
             await asyncio.shield(task)
         finally:
@@ -706,7 +710,6 @@ class RelaySpeechSession:
             if (
                 clean
                 and not self._terminal
-                and not self._finishing
                 and not self._closed
                 and not getattr(self._websocket, "closed", False)
             ):
@@ -716,7 +719,9 @@ class RelaySpeechSession:
                 ended = await asyncio.wait_for(
                     self._clean(deadline), self._close_timeout
                 )
-        except Exception:  # noqa: BLE001 - any failure is an abandoned close
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001
+            # Any failure, or an abort that cancelled this settle, is an
+            # abandoned close; this task is the stream's own, so it ends here.
             ended = False
         finally:
             outcome = "closed" if ended and not self._aborted else "abandoned"
@@ -724,13 +729,16 @@ class RelaySpeechSession:
 
     async def _clean(self, deadline: float) -> bool:
         async with self._lock:
-            if self._finishing or self._closed:
-                # finish() got there first: its caller owns the wait.
+            if self._closed:
                 return self._terminal
-            # From here the reader drops what still arrives; set before the
-            # write, as in _send, so no second session.close can follow.
-            self._closing = self._finishing = True
-            await self._websocket.send_json({"type": "session.close"})
+            if not self._finishing:
+                # From here the reader drops what still arrives; set before
+                # the write, as in _send, so no second session.close follows.
+                self._closing = self._finishing = True
+                await self._websocket.send_json({"type": "session.close"})
+            # Otherwise finish() sent it already. Its caller may have stopped
+            # waiting (a hang-up cancels the reader): read to the terminal
+            # frame anyway, within the same bound, without a second close.
         while not self._terminal:
             if self._closed:
                 # Aborted meanwhile.

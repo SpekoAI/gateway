@@ -36,7 +36,6 @@ SOCKET_CLOSE_SECONDS = 1.0
 _log = logging.getLogger("speko_gateway.close")
 
 TIMEOUTS = (asyncio.TimeoutError, TimeoutError)
-_TERMINAL = frozenset({"session.closed", "error"})
 
 
 def check_close_timeout(value: float) -> float:
@@ -74,7 +73,10 @@ async def drain_to_terminal(
             except ValueError:
                 continue
             kind = payload.get("type") if isinstance(payload, dict) else None
-            if isinstance(kind, str) and kind in _TERMINAL:
+            if kind == "error":
+                return True
+            if kind == "session.closed" and isinstance(payload.get("usage"), dict):
+                # As the reader checks it: no usage, no receipt.
                 return True
             continue
         if message.type is aiohttp.WSMsgType.CLOSE:

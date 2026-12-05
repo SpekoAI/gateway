@@ -559,8 +559,9 @@ still closes its socket at once, as before.
 - A closer that is cancelled still closes the socket, and the outcome is
   `abandoned`. So is a connection that drops (1006) before the terminal
   frame.
-- A caller that called `finish()` itself owns the wait: `aclose()` then
-  closes at once, and never sends a second `session.close`.
+- After `finish()`, `aclose()` never sends a second `session.close`. If
+  the terminal frame has not been read yet (a hang-up cancelled the reader
+  that was waiting for it), it reads to it within the same bound.
 - `abandon()` closes the socket at once with no `session.close`, for a
   stream this client no longer owns (a takeover's seal). It cuts short a
   clean close already under way. `cancel()` on STT abandons too. The
@@ -569,6 +570,9 @@ still closes its socket at once, as before.
 - Each close logs one line on the `speko_gateway.close` logger, with
   `provider`, `kind`, `close_wait_ms` and `outcome` (`closed` or
   `abandoned`).
+- Closing or cancelling the `events()` iterator before the terminal frame
+  no longer closes the session: call `aclose()` or `abandon()`, for example
+  in an outer `try/finally` around the reader.
 - Do not call `aclose()` from inside the stream's own `events()` loop.
   Stop the reader first, as the LiveKit native STT stream does: it cancels
   its receiver before it closes the relay stream

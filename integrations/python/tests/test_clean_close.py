@@ -28,7 +28,8 @@ class Relay:
     session.closed. final_only: the same without speech.ended. early: a delta
     right after session.ready, then as answer. drop: close the socket on
     session.close, with no session.closed. bad_type: a frame whose type is
-    not a string, then session.closed. reset: drop the connection on
+    not a string, then session.closed. no_usage: session.closed with no usage,
+    and the socket kept open. reset: drop the connection on
     session.close (an abnormal close, 1006). silent: never answer the close."""
 
     mode: str = "answer"
@@ -72,6 +73,8 @@ class Relay:
                 assert request.transport is not None
                 request.transport.close()
                 break
+            if control == "session.close" and self.mode == "no_usage":
+                await ws.send_json({"type": "session.closed"})
             if control == "session.close" and self.mode == "bad_type":
                 await ws.send_json({"type": ["not", "a", "string"]})
                 await ws.send_json(
@@ -203,11 +206,13 @@ async def test_abandon_sends_no_close_and_does_not_wait(caplog):
     assert outcome == "abandoned" and took < 1.5
 
 
-async def test_a_caller_that_finished_owns_its_wait(caplog):
-    # finish() sent session.close already: aclose neither sends it again nor
-    # waits a second bound.
+async def test_after_finish_aclose_reads_the_terminal_frame_without_a_second_close(
+    caplog,
+):
+    # A hang-up can cancel the reader that was waiting after finish(): the
+    # close still reads to the terminal frame, and sends no second close.
     caplog.set_level(logging.INFO, logger="speko_gateway.close")
-    fake = Relay(mode="silent")
+    fake = Relay()
     async with relay(fake) as origin:
         client = client_for(origin)
         try:
@@ -215,13 +220,53 @@ async def test_a_caller_that_finished_owns_its_wait(caplog):
             await session.finish()
             started = time.monotonic()
             await session.aclose()
-            assert time.monotonic() - started < 1.5
+            assert time.monotonic() - started < 2
             await asyncio.sleep(0.1)
         finally:
             await client.aclose()
     assert fake.controls == ["session.close"]
+    assert fake.closed_after_close == [True]
+    [(_, outcome, _)] = outcomes(caplog)
+    assert outcome == "closed"
+
+
+async def test_abandon_does_not_wait_for_a_clean_close_held_by_the_send_lock(caplog):
+    caplog.set_level(logging.INFO, logger="speko_gateway.close")
+    fake = Relay(mode="silent")
+    async with relay(fake) as origin:
+        client = client_for(origin, close_timeout=3)
+        try:
+            session = await client.open(config(), auto_reconnect=False)
+            held = asyncio.Event()
+
+            async def stalled(data) -> None:
+                await held.wait()
+
+            # A backpressured audio write holds the send lock.
+            session._websocket.send_bytes = stalled
+            writing = asyncio.create_task(session.send_audio(b"\x00" * 3200))
+            await asyncio.sleep(0.05)
+            closing = asyncio.create_task(session.aclose())
+            await asyncio.sleep(0.05)
+            started = time.monotonic()
+            await session.abandon()
+            assert time.monotonic() - started < 1.5
+            await asyncio.wait_for(closing, 1.5)
+            writing.cancel()
+            await asyncio.gather(writing, return_exceptions=True)
+        finally:
+            await client.aclose()
+    assert "session.close" not in fake.controls
     [(_, outcome, _)] = outcomes(caplog)
     assert outcome == "abandoned"
+
+
+async def test_a_session_closed_without_usage_is_not_a_clean_close(caplog):
+    caplog.set_level(logging.INFO, logger="speko_gateway.close")
+    fake = Relay(mode="no_usage")
+    _, took = await close_on(fake, close_timeout=0.3)
+    [(_, outcome, _)] = outcomes(caplog)
+    assert outcome == "abandoned" and took < 2.5
 
 
 async def test_a_close_under_a_running_reader_drops_the_trailing_frames(caplog):
