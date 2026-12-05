@@ -69,6 +69,13 @@ from typing import Any
 
 import aiohttp
 
+from ._clean_close import (
+    CLOSE_TIMEOUT_SECONDS,
+    check_close_timeout,
+    drain_to_terminal,
+    log_close,
+    wait_for_terminal,
+)
 from .client import CanonicalEvent, GatewayError
 
 LOG_CAP_MS = 15_000
@@ -341,8 +348,18 @@ class ContinuingSpeechSession:
         channels: int,
         limits: Limits | None = None,
         exact_only: bool = False,
+        close_timeout: float = CLOSE_TIMEOUT_SECONDS,
     ) -> None:
         self._dial, self._configure = dial, configure
+        # How long a close of our own waits for the relay's terminal frame
+        # (_clean_close.py), the shared close it runs, and whether a reader is
+        # iterating the socket now (a close then waits for it, not reads).
+        self._close_timeout = check_close_timeout(close_timeout)
+        self._close_task: asyncio.Future[None] | None = None
+        self._receiving = False
+        self._reader_done = asyncio.Event()
+        # The relay's session.closed was read.
+        self._terminal = False
         # The default (the caller did not pass auto_reconnect): continue only
         # a stream that has had covered_ms, an exact seam. Before that a drop
         # fails the stream as a plain session's does.
@@ -739,13 +756,58 @@ class ContinuingSpeechSession:
             self._dialing.cancel()
 
     async def aclose(self) -> None:
+        """End the stream cleanly: unless the caller already finished it, send
+        session.close on the live session and wait, up to the close bound, for
+        the relay's terminal frame before closing the socket. Trailing frames
+        (a final, speech.ended) are read and dropped."""
+        await self._close(clean=True)
+
+    async def abandon(self) -> None:
+        """Close at once, with no session.close: for a stream this client no
+        longer owns (a takeover's seal)."""
+        await self._close(clean=False)
+
+    async def _close(self, *, clean: bool) -> None:
+        if self._close_task is None:
+            self._close_task = asyncio.ensure_future(self._closing(clean))
+        await asyncio.shield(self._close_task)
+
+    async def _closing(self, clean: bool) -> None:
+        started = time.monotonic()
+        outcome = "closed" if self._terminal else "abandoned"
+        if (
+            clean
+            and not self._terminal
+            and not self._finishing
+            and not self._closed
+            and self._live
+            and not self._recovering
+            and self._fatal is None
+        ):
+            try:
+                async with self._lock:
+                    self._finishing = True
+                    self._input.set()
+                    await self._send_control({"type": "session.close"})
+                if self._live:
+                    if self._receiving:
+                        await wait_for_terminal(self._reader_done, self._close_timeout)
+                        ended = self._terminal
+                    else:
+                        ended = await drain_to_terminal(self._ws, self._close_timeout)
+                    outcome = "closed" if ended else "abandoned"
+            except (GatewayError, aiohttp.ClientError, ConnectionError, RuntimeError, *_TIMEOUTS):
+                outcome = "abandoned"
         self._closed = True
         self._input.set()
         if self._dialing is not None:
             self._dialing.cancel()
         if self._drainer is not None:
             self._drainer.cancel()
-        await self._close_socket(self._ws)
+        try:
+            await self._close_socket(self._ws)
+        finally:
+            log_close(self.metadata, "stt", started, outcome)
 
     # Events ---------------------------------------------------------------
 
@@ -754,7 +816,7 @@ class ContinuingSpeechSession:
             raise GatewayError(
                 "Relay speech events already have a reader", retryable=False
             )
-        self._reading = True
+        self._reading = self._receiving = True
         try:
             while True:
                 cause = "socket_closed"
@@ -799,7 +861,8 @@ class ContinuingSpeechSession:
                                     "Relay speech ended without final usage",
                                     retryable=False,
                                 )
-                            self._ended = True
+                            self._ended = self._terminal = True
+                            self._reader_done.set()
                             for event in self._fail_pending("session_closed"):
                                 yield event
                             yield CanonicalEvent(
@@ -851,6 +914,9 @@ class ContinuingSpeechSession:
                     yield event
             raise
         finally:
+            # Before the close: a close already waiting on this reader returns.
+            self._receiving = False
+            self._reader_done.set()
             await self.aclose()
 
     async def _next_message(self, messages: Any) -> aiohttp.WSMessage | None:
