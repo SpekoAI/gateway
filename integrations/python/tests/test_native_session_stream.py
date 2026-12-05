@@ -476,7 +476,7 @@ async def test_an_interim_after_a_provider_turn_opens_speech_and_an_empty_close_
     ]
 
 
-async def test_dropped_provider_turn_closes_its_speech_without_a_final():
+async def test_a_dropped_provider_turn_publishes_nothing():
     source = ControlledVAD()
     sent = asyncio.Event()
 
@@ -513,16 +513,16 @@ async def test_dropped_provider_turn_closes_its_speech_without_a_final():
         try:
             await push(stream, source, audio(8000))
             source.emit(vad.VADEventType.START_OF_SPEECH)
-            events = [await next_event(stream) for _ in range(2)]
+            await sent.wait()
             source.emit(vad.VADEventType.END_OF_SPEECH)
             stream.end_input()
-            assert [event async for event in stream] == []
+            events = [event async for event in stream]
         finally:
             await stream.aclose()
             await model.aclose()
             await client.aclose()
-    # The words opened speech; the filter dropped them, so the provider's end closes it with no final.
-    assert [e.type for e in events] == [stt.SpeechEventType.START_OF_SPEECH, stt.SpeechEventType.END_OF_SPEECH]
+    # The filter dropped the words, so they never opened speech: the provider's end has nothing to close.
+    assert events == []
 
 
 async def test_stt_turns_granted_request_without_words_publishes_nothing():
@@ -639,7 +639,7 @@ async def test_dropped_words_and_an_empty_close_publish_no_final():
         try:
             await push(stream, source, audio(8000))
             source.emit(vad.VADEventType.START_OF_SPEECH)
-            first = await next_event(stream)
+            await sent.wait()
             source.emit(vad.VADEventType.END_OF_SPEECH)
             stream.end_input()
             rest = [event async for event in stream]
@@ -647,9 +647,8 @@ async def test_dropped_words_and_an_empty_close_publish_no_final():
             await stream.aclose()
             await model.aclose()
             await client.aclose()
-    S = stt.SpeechEventType
-    # The close ends the open speech; neither the dropped words nor the empty answer become a final.
-    assert [first.type] + [e.type for e in rest] == [S.START_OF_SPEECH, S.END_OF_SPEECH]
+    # Dropped words open no speech, and the empty answer is no final: the close publishes nothing.
+    assert rest == []
 
 
 async def test_a_late_interim_in_vad_commit_mode_does_not_reopen_speech():
