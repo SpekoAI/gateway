@@ -66,6 +66,10 @@ func runSTTScriptUntil(t *testing.T, request func(serverURL string) runtimepkg.A
 				t.Fatalf("unexpected provider error: %v", event.Err)
 			}
 			events = append(events, event)
+			// The bound is on progress, not on the whole script: a long script
+			// under -race on a busy runner takes longer than 5 s while every
+			// event still arrives promptly.
+			timer.Reset(5 * time.Second)
 		case <-timer.C:
 			t.Fatalf("timed out after %d provider events", len(events))
 		}
