@@ -806,7 +806,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._report_open(self._gateway_stream)
         if self._stt_turns and getattr(self._gateway_stream, "turn_events", False) is True:
             # The framework commits on the provider's END_OF_SPEECH, as with LiveKit's own plugins (_gate_open).
-            # Final batches still restore and check each turn's text; turns are never chained (_emit_turn).
+            # Each provider turn is one FINAL whose batch checks its text; turns are never chained (_emit_turn).
             self._granted_turns = True
         elif self._stt_turns:
             # Not granted for this route: the VAD's onset opens speech, as in session mode, before any interim.
@@ -1184,6 +1184,18 @@ class NativeSpeechStream(stt.RecognizeStream):
             # A commit's empty answer only correlates the turn (with the provider's turns it is never one); left last, it would hide the words before it from
             # the canonical reconciliation that reads the batch's last member.
             self._finals = [event for event in self._finals if event.text or event.canonical_text]
+        if self._provider_turns() and self._finals:
+            # One FINAL per provider turn with the turn's canonical text, as LiveKit's Soniox plugin sends: no
+            # parts for the framework to join with spaces, so nothing needs restoring after it. Its batch still
+            # checks the text the framework is handed.
+            canonical = [event.text if event.canonical_text is None else event.canonical_text for event in self._finals]
+            joined = " ".join(text for text in canonical if text)
+            speakers = {event.speaker_id for event in self._finals}
+            first, last = self._finals[0], self._finals[-1]
+            self._finals = [replace(
+                first, text=joined, canonical_text=joined, end_time=last.end_time, speaker_segments=(),
+                speaker_id=first.speaker_id if len(speakers) == 1 else None,
+            )] if joined else []
         owns_open = open_before and self._speech_generation == generation_before
         if self._session_stream and not owns_open and not any(event.text.strip() for event in self._finals):
             # No words (an empty answer, or every final dropped) and no speech interval of this turn's open: nothing

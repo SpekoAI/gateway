@@ -5423,11 +5423,11 @@ async def test_stt_turns_commit_a_bound_turn_while_the_local_vad_still_hears_spe
             source.processed(observed)
             source.emit(vad.VADEventType.START_OF_SPEECH, frames=[observed])
             # The local VAD never reports an end: the provider's END_OF_SPEECH commits the turn, and the
-            # diarized final keeps its canonical text.
+            # diarized final keeps its canonical text (no space between its speakers' parts).
             assert await asyncio.wait_for(turns.get(), 3) == "你好"
             assert not model._native_failed
-            # Each speaker's part keeps its label.
-            assert {data.provider_speaker_id for data in finals} >= {"A", "B"}
+            # One FINAL for the provider turn, as LiveKit's Soniox plugin sends.
+            assert [data.text for data in finals] == ["你好"]
         finally:
             await audio.frames.put(None)
             await session.aclose()

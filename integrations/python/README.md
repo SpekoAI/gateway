@@ -603,6 +603,10 @@ The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
   session mode.
 - Limit, as in the plugins: words that follow `END_OF_SPEECH` before the
   framework commits the turn merge into it.
+- A provider turn is one `FINAL_TRANSCRIPT` with its canonical text, as the
+  Soniox plugin sends. Limit: a turn with several speakers has no per-speaker
+  parts and no speaker label. Separate provider finals within a turn are
+  joined with a space, as in the other native modes.
 - Limit: a mid-call STT change (the worker's `recover_stt`) closes the old
   stream at once (`aclose`). Finals it holds that no `speech.ended` has
   published are lost, and its open `START_OF_SPEECH` gets no
