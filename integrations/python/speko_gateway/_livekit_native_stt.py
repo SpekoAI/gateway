@@ -266,6 +266,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         # Soniox and AssemblyAI plugins (1.8.8) use: the receiver alone emits speech events, words open speech,
         # speech.ended publishes the turn's finals and END_OF_SPEECH. The local VAD then only opens the request.
         self._stt_turns = stt_turns
+        # Set once the relay grants it, for the stream's life (a close still drains in this mode).
+        self._granted_turns = False
         # The outstanding input.commit: `_commit_answer` resolves when the final that answers it (its last part)
         # arrives, `_commit_published` once the receiver has published that turn, in wire order; `_commit_end`
         # is that turn's end.
@@ -799,7 +801,13 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._admission_started = True
         self._gateway_stream = await self._bridge.start(self._frame(raw))
         self._report_open(self._gateway_stream)
-        if self._stt_turns and not self._provider_turns():
+        if self._stt_turns and getattr(self._gateway_stream, "turn_events", False) is True:
+            self._granted_turns = True
+            # The framework commits on the provider's END_OF_SPEECH, as with LiveKit's own plugins: the native
+            # commit gate, which waits for the local VAD, is off for this stream. Each provider turn is one FINAL
+            # with its canonical text (_emit_turn), so no batch is needed to restore it.
+            self._wait_for_turn_commit = False
+        elif self._stt_turns:
             # Not granted for this route: the VAD's onset opens speech, as in session mode, before any interim.
             self._open_speech()
         self._request_id = self._gateway_stream.request_id or utils.shortuuid()
@@ -977,9 +985,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._commit_mark is not None and self._processed_samples >= self._commit_mark
         )
         idle = not self._vad_speaking and not self._vad_onset_pending and analysed
-        # With the provider's turns the framework commits on its END_OF_SPEECH, as with LiveKit's own plugins:
-        # the gate does not wait for the local VAD. Final batches still keep the canonical text.
-        return not self._wait_for_turn_commit or self._provider_turns() or self._task.done() or (
+        return not self._wait_for_turn_commit or self._task.done() or (
             not self._pending_transcript
             and not self._classifying_boundary
             and (self._awaiting_new_turn or self._vad_finished or idle)
@@ -1079,21 +1085,21 @@ class NativeSpeechStream(stt.RecognizeStream):
 
     def _provider_turns(self) -> bool:
         """The provider's own end of turn ends turns: asked for (stt_turns) and granted by the relay."""
-        stream = self._gateway_stream
-        return self._stt_turns and stream is not None and getattr(stream, "turn_events", False) is True
+        return self._granted_turns
 
     async def _provider_turn_end(self, event: LiveKitSpeechEvent) -> None:
         """The relay's speech.ended: the finals since the last turn form one, then END_OF_SPEECH at the
         provider's audio_end_ms. With no finals and no speech open, nothing (the plugins send nothing either)."""
         if not (self._finals or self._open_parts or self._speech_open):
             return
-        # Without the provider's time, the audio processed when the verdict arrived, not after drop_final waits.
-        speech_end = self._processed_samples
         end = event.end_time
         if end is not None and math.isfinite(end) and end >= 0:
             # The provider's time is on the request's timeline; never past the audio actually sent.
             speech_end = min(self._request_start_sample + round(end * self._sample_rate), self._processed_samples)
-        await self._emit_turn(speech_end, continues=True)
+            await self._emit_turn(speech_end, continues=True)
+        else:
+            # Without the provider's time, END_OF_SPEECH carries none.
+            await self._emit_turn(None, continues=True, timed=False)
         self._reconsider_turn()
 
     async def _commit(self, stream: LiveKitSTTStream, receiver: asyncio.Task[None], speech_end: int | None) -> None:
@@ -1154,9 +1160,10 @@ class NativeSpeechStream(stt.RecognizeStream):
         )
         self._reconsider_turn()
 
-    async def _emit_turn(self, speech_end: int | None, *, continues: bool) -> None:
+    async def _emit_turn(self, speech_end: int | None, *, continues: bool, timed: bool = True) -> None:
         """Publish the finals gathered since the last turn as one, then END_OF_SPEECH at `speech_end`.
-        `continues`: the relay request stays open after this turn (session mode)."""
+        `continues`: the relay request stays open after this turn (session mode). `timed`: False leaves
+        END_OF_SPEECH without an end time."""
         # Whether one final covers the request, from all its finals: a dropped sibling's audio is not the
         # survivor's. A session request covers many turns, so its finals never take the request's bounds.
         single = not self._session_stream and len(self._finals) == 1
@@ -1174,6 +1181,17 @@ class NativeSpeechStream(stt.RecognizeStream):
             # A commit's empty answer only correlates the turn (with the provider's turns it is never one); left last, it would hide the words before it from
             # the canonical reconciliation that reads the batch's last member.
             self._finals = [event for event in self._finals if event.text or event.canonical_text]
+        if self._provider_turns() and self._finals:
+            # One FINAL per provider turn with the turn's canonical text, as LiveKit's Soniox plugin sends: no
+            # segment parts for the framework to join.
+            canonical = [event.text if event.canonical_text is None else event.canonical_text for event in self._finals]
+            joined = " ".join(text for text in canonical if text)
+            speakers = {event.speaker_id for event in self._finals}
+            first, last = self._finals[0], self._finals[-1]
+            self._finals = [replace(
+                first, text=joined, canonical_text=joined, end_time=last.end_time, speaker_segments=(),
+                speaker_id=first.speaker_id if len(speakers) == 1 else None,
+            )] if joined else []
         owns_open = open_before and self._speech_generation == generation_before
         if self._session_stream and not owns_open and not any(event.text.strip() for event in self._finals):
             # No words (an empty answer, or every final dropped) and no speech interval of this turn's open: nothing
@@ -1233,7 +1251,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                                 if speech_end is None
                                 else speech_end,
                                 self._sample_rate,
-                            ), end=True),
+                            ), end=True) if timed else 0.0,
                         )
                     ],
                 )

@@ -412,6 +412,8 @@ async def test_two_provider_turns_in_one_vad_interval_each_open_and_close_speech
     assert [e.type for e in events] == [
         S.START_OF_SPEECH, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH, S.START_OF_SPEECH, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH
     ]
+    # Each provider turn is its own FINAL: the second does not repeat the first.
+    assert [events[1].alternatives[0].text, events[4].alternatives[0].text] == ["one", "two"]
     assert [events[2].alternatives[0].end_time, events[5].alternatives[0].end_time] == [
         pytest.approx(0.2, abs=0.001), pytest.approx(0.4, abs=0.001)
     ]
@@ -568,7 +570,7 @@ async def test_stt_turns_show_an_interim_between_a_held_final_and_its_end():
                     sent.set()
                     await ws.send_json({"type": "transcript.final", "text": "hello"})
                     await ws.send_json({"type": "transcript.delta", "text": "hello"})
-                    await ws.send_json({"type": "speech.ended", "audio_end_ms": 300})
+                    await ws.send_json({"type": "speech.ended"})
                 continue
             control = json.loads(message.data)
             if control["type"] == "input.commit":
@@ -596,6 +598,8 @@ async def test_stt_turns_show_an_interim_between_a_held_final_and_its_end():
     S = stt.SpeechEventType
     # The final waits for the provider's end; the interim after it is shown at once.
     assert [e.type for e in events] == [S.START_OF_SPEECH, S.INTERIM_TRANSCRIPT, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH]
+    # An endpoint without the provider's time leaves END_OF_SPEECH without one.
+    assert events[3].alternatives[0].end_time == 0
 
 
 async def test_dropped_words_and_an_empty_close_publish_no_final():
