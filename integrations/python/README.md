@@ -545,10 +545,11 @@ How a relay speech stream closes:
   once the relay's `session.closed`, error frame or own close arrives. The
   edge settles a report-billed stream from its connector's report, and a
   socket closed before that report loses it.
-- The wait is bounded by `RelaySpeechClient(close_timeout=4.0)`, one
+- The wait is bounded by `RelaySpeechClient(close_timeout=3.5)`, one
   deadline over the send and the read. Past it the socket is closed anyway
   and the stream's receipt may stay pending. The socket close itself is
-  bounded at 1 s.
+  bounded at 1 s, so one stream's close takes at most 3.5 + 1 = 4.5 s,
+  inside an agent worker's 5 s call teardown.
 - A running `events()` reader drops what arrives after the close
   (it never yields a trailing final) and does not reconnect when the relay
   closes the socket. A consumer that calls `aclose()` inside its loop is
@@ -562,8 +563,12 @@ How a relay speech stream closes:
   close already under way. `cancel()` on STT and Pipecat's TTS
   interruption abandon too.
 - Each close logs one line on the `speko_gateway.close` logger, with
-  `provider`, `kind`, `close_wait_ms` and `outcome` (`closed` or
-  `abandoned`).
+  `provider`, `kind`, `close_wait_ms`, `outcome` (`closed` or
+  `abandoned`) and `reason`.
+- Known limit: `aclose()` on a continuing STT stream that is reconnecting
+  (after a drop, before the replay has caught up) abandons the replacement
+  socket with no `session.close`, so that receipt is left to the edge's 2 s
+  departure wait. The log line says `outcome=abandoned reason=replay`.
 
 How LiveKit STT behaves:
 

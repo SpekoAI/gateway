@@ -13,7 +13,10 @@ abandoned and its receipt may stay pending.
 
 Each close logs one line, with ``provider``, ``kind``, ``close_wait_ms`` and
 ``outcome`` (``closed`` or ``abandoned``), so the real drain can be measured
-and abandoned closes counted.
+and abandoned closes counted. A continuing STT stream closed while it is
+reconnecting (before its replay has caught up) is abandoned with
+``reason=replay``: its replacement socket is closed with no ``session.close``,
+so that receipt is left to the edge's 2 s departure wait. A known limit.
 """
 
 from __future__ import annotations
@@ -26,8 +29,9 @@ from typing import Any
 
 import aiohttp
 
-# Under the agent worker's 5 s call-teardown bound.
-CLOSE_TIMEOUT_SECONDS = 4.0
+# With the 1 s socket close below, one stream's close takes at most
+# 3.5 + 1 = 4.5 s, inside the agent worker's 5 s call teardown.
+CLOSE_TIMEOUT_SECONDS = 3.5
 # The socket close after the settle, bounded on its own: a relay that never
 # answers the close frame would otherwise hold it for aiohttp's own timeout.
 SOCKET_CLOSE_SECONDS = 1.0
@@ -87,24 +91,30 @@ async def drain_to_terminal(
 
 
 def log_close(
-    metadata: dict[str, Any], kind: str, started: float, outcome: str
+    metadata: dict[str, Any],
+    kind: str,
+    started: float,
+    outcome: str,
+    reason: str = "",
 ) -> None:
     route = metadata.get("route")
     route = route if isinstance(route, dict) else {}
     provider = str(route.get("provider", ""))
     wait_ms = int((time.monotonic() - started) * 1000)
     _log.info(
-        "relay stream close provider=%s kind=%s close_wait_ms=%d outcome=%s",
+        "relay stream close provider=%s kind=%s close_wait_ms=%d outcome=%s%s",
         provider,
         kind,
         wait_ms,
         outcome,
+        f" reason={reason}" if reason else "",
         extra={
             "provider": provider,
             "model": str(route.get("model", "")),
             "kind": kind,
             "close_wait_ms": wait_ms,
             "outcome": outcome,
+            "reason": reason,
             "request_id": str(metadata.get("request_id", "")),
         },
     )

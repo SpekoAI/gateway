@@ -108,6 +108,11 @@ class RelaySpeechClient:
     using this client. A worker's TTS original voice stays blank: its cell signs
     the compiled voice override. Caller-provided voices are forwarded unchanged
     and remain subject to the cell's policy.
+
+    ``close_timeout`` (default 3.5 s) bounds a stream's own clean close: the
+    session.close and the read to the relay's terminal frame. The socket
+    close after it is bounded at 1 s, so one stream's close takes at most
+    3.5 + 1 = 4.5 s, inside an agent worker's 5 s call teardown.
     """
 
     def __init__(

@@ -218,7 +218,9 @@ async def test_a_close_under_a_running_reader_drops_the_trailing_frames(caplog):
             events: list[str] = []
             async with relay(fake) as origin:
                 client = RelaySpeechClient(
-                    api_key="sk_speko_agent_fixture", session_id=SESSION, base_url=origin
+                    api_key="sk_speko_agent_fixture",
+                    session_id=SESSION,
+                    base_url=origin,
                 )
                 try:
                     session = await client.open(config(encoding))
@@ -362,6 +364,18 @@ async def test_a_malformed_trailing_frame_does_not_stop_the_close(caplog):
         assert fake.closed_after_close == [True], encoding
         [(_, outcome, _)] = outcomes(caplog)
         assert outcome == "closed" and took < 2, encoding
+
+
+def test_a_close_during_a_replay_is_logged_with_its_reason(caplog):
+    from speko_gateway._clean_close import log_close
+
+    caplog.set_level(logging.INFO, logger="speko_gateway.close")
+    log_close(
+        {"route": {"provider": "p"}}, "stt", time.monotonic(), "abandoned", "replay"
+    )
+    [record] = [r for r in caplog.records if r.name == "speko_gateway.close"]
+    assert record.reason == "replay"
+    assert record.getMessage().endswith("outcome=abandoned reason=replay")
 
 
 async def test_the_close_bound_must_be_positive():

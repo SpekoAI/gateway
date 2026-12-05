@@ -801,6 +801,13 @@ class ContinuingSpeechSession:
     async def _settle(self, clean: bool) -> None:
         started = time.monotonic()
         ended = self._terminal
+        # A known limit: a clean close while the stream reconnects abandons
+        # the replacement socket (no session.close); the log line counts it.
+        reason = (
+            "replay"
+            if clean and self._recovering and not self._terminal and not self._closed
+            else ""
+        )
         try:
             if (
                 clean
@@ -818,7 +825,7 @@ class ContinuingSpeechSession:
             ended = False
         finally:
             outcome = "closed" if ended and not self._aborted else "abandoned"
-            log_close(self.metadata, "stt", started, outcome)
+            log_close(self.metadata, "stt", started, outcome, reason)
 
     async def _clean(self) -> bool:
         async with self._lock:
