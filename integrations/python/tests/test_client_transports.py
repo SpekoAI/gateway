@@ -474,6 +474,42 @@ async def test_router_native_sse_preserves_headers_body_and_streaming() -> None:
     assert body["stream"] is False
 
 
+async def test_a_caller_s_explicit_idempotency_key_reaches_the_relay_verbatim() -> None:
+    seen = []
+
+    async def responses(request):
+        seen.append(request.headers["Idempotency-Key"])
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        await response.write(
+            b'event: response.completed\ndata: {"status":"completed"}\n\n'
+        )
+        await response.write_eof()
+        return response
+
+    app = web.Application()
+    app.router.add_post("/v1/llm/responses", responses)
+    key = "model-probe:llm:0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d:9e0f1a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b"
+    async with server(app) as address:
+        client = RelayLLMClient(api_key="router-fixture-only", base_url=address)
+        try:
+            events = [
+                event
+                async for event in client.stream_response(
+                    {"input": []}, idempotency_key=key
+                )
+            ]
+            assert events == [("response.completed", {"status": "completed"})]
+            # A key the relay would trim or refuse is never sent.
+            for bad in ("", " padded", "x" * 257, "line\nbreak"):
+                with pytest.raises(ValueError):
+                    await anext(client.stream_response({"input": []}, idempotency_key=bad))
+        finally:
+            await client.aclose()
+
+    assert seen == [key]
+
+
 @pytest.mark.parametrize("ending", ["truncated", "dropped"])
 async def test_router_stream_failure_names_the_relay_request(ending) -> None:
     async def responses(request):

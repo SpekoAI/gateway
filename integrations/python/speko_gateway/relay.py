@@ -515,11 +515,18 @@ class RelayLLMClient:
             yield "response.completed", terminal
 
     async def stream_response(
-        self, request: dict[str, Any]
+        self, request: dict[str, Any], *, idempotency_key: str | None = None
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        """Stream a response; socket failures never authorize a fresh attempt."""
+        """Stream a response; socket failures never authorize a fresh attempt.
+
+        `idempotency_key` is the request's `Idempotency-Key`, a fresh UUID by
+        default. A caller sets it when the key carries meaning to the relay's
+        cell, such as a model recovery probe's.
+        """
         try:
-            async for event in self._stream_response(request):
+            async for event in self._stream_response(
+                request, idempotency_key=idempotency_key
+            ):
                 yield event
         except RelayError as error:
             if not self._native_socket:
@@ -538,7 +545,7 @@ class RelayLLMClient:
             ) from None
 
     async def _stream_response(
-        self, request: dict[str, Any]
+        self, request: dict[str, Any], *, idempotency_key: str | None = None
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """POST /v1/llm/responses with stream=true, yielding (event, payload).
 
@@ -551,10 +558,14 @@ class RelayLLMClient:
         socket that closes without either was truncated and raises too.
         """
 
+        if idempotency_key is None:
+            idempotency_key = str(uuid.uuid4())
+        elif not _registered_idempotency_key(idempotency_key):
+            raise ValueError("a bounded explicit idempotency_key is required")
         body = dict(request)
         body["stream"] = True
         headers = {
-            "Idempotency-Key": str(uuid.uuid4()),
+            "Idempotency-Key": idempotency_key,
             "Accept": "text/event-stream",
         }
         if self._platform_session_id:
