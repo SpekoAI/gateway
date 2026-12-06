@@ -947,10 +947,9 @@ func (s *stream) transcriptData(message inboundMessage) json.RawMessage {
 	if strings.TrimSpace(message.LanguageCode) != "" {
 		data["language"] = message.LanguageCode
 	}
-	// Word timings pass through verbatim. AssemblyAI documents the fields of a
-	// word but not the unit of `start`/`end`, so converting them would mean
-	// inventing one; the raw array is honest and the consumer can read the same
-	// frame from Extensions.
+	// Word timings pass through verbatim. A diarized final's words also get the
+	// normalized start_ms and end_ms (labelSpeakers); the raw array is kept, and
+	// the consumer can read the same frame from Extensions.
 	if len(message.Words) > 0 {
 		data["words"] = message.Words
 	}
@@ -964,12 +963,16 @@ func (s *stream) transcriptData(message inboundMessage) json.RawMessage {
 // attribute: never a speaker of its own.
 const pendingSpeaker = "PENDING"
 
+// unknownSpeaker is the label AssemblyAI's API reference lists for a word it
+// could not attribute (read 2026-12-06): like PENDING, never a speaker.
+const unknownSpeaker = "UNKNOWN"
+
 // labelSpeakers normalizes the words of a diarized Turn into the shape the other
 // diarizing adapters use. Streaming diarization docs (read 2026-12-06): every
 // Turn carries speaker_label, each word a speaker that may be absent, and
 // "PENDING" marks an unattributed turn or word.
 //   - A final's words keep a usable vendor "speaker" (a non-empty string other
-//     than "PENDING"); any other speaker value is removed. The final itself
+//     than "PENDING" or "UNKNOWN"); any other speaker value is removed. The final itself
 //     carries "speaker" only when every word names the same usable speaker.
 //   - A word that is not an object passes through unchanged and could be
 //     anyone's, so the final then carries no top-level speaker.
@@ -977,7 +980,8 @@ const pendingSpeaker = "PENDING"
 //   - A delta carries no speaker: a partial Turn can already hold finalized
 //     words, and their labels are removed until the turn ends.
 //
-// Numbers in a word are kept exactly (json.Number), as AssemblyAI sent them.
+// Numbers in a word are kept exactly (json.Number), as AssemblyAI sent them, and a
+// final's words also carry start_ms and end_ms (wordMilliseconds).
 func labelSpeakers(data map[string]any, message inboundMessage) {
 	var entries []json.RawMessage
 	if len(message.Words) > 0 && string(message.Words) != "null" {
@@ -989,7 +993,7 @@ func labelSpeakers(data map[string]any, message inboundMessage) {
 		if message.EndOfTurn {
 			var label string
 			if json.Unmarshal(message.SpeakerLabel, &label) == nil {
-				if label = strings.TrimSpace(label); label != "" && label != pendingSpeaker {
+				if label = strings.TrimSpace(label); label != "" && label != pendingSpeaker && label != unknownSpeaker {
 					data["speaker"] = label
 				}
 			}
@@ -1008,7 +1012,10 @@ func labelSpeakers(data map[string]any, message inboundMessage) {
 			continue
 		}
 		speaker, _ := word["speaker"].(string)
-		if !message.EndOfTurn || speaker == "" || speaker == pendingSpeaker {
+		if message.EndOfTurn {
+			wordMilliseconds(word)
+		}
+		if !message.EndOfTurn || speaker == "" || speaker == pendingSpeaker || speaker == unknownSpeaker {
 			delete(word, "speaker")
 			speaker = ""
 		}
@@ -1026,6 +1033,36 @@ func labelSpeakers(data map[string]any, message inboundMessage) {
 	if message.EndOfTurn && known && common != "" {
 		data["speaker"] = common
 	}
+}
+
+// wordMilliseconds adds the normalized start_ms and end_ms the other diarizing
+// adapters send, which consumers read to place each speaker's words. AssemblyAI's
+// API reference documents a word's start and end as integer milliseconds from the
+// start of the audio stream (read 2026-12-06). A word whose times are not
+// plain integers, are negative or are out of order gets neither, rather than a guess.
+func wordMilliseconds(word map[string]any) {
+	// Only AssemblyAI's own start and end are read: a start_ms or end_ms the
+	// word already held is not ours to pass on.
+	delete(word, "start_ms")
+	delete(word, "end_ms")
+	start, okStart := wholeMilliseconds(word["start"])
+	end, okEnd := wholeMilliseconds(word["end"])
+	if okStart && okEnd && end >= start {
+		word["start_ms"] = start
+		word["end_ms"] = end
+	}
+}
+
+func wholeMilliseconds(value any) (int64, bool) {
+	number, ok := value.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	// AssemblyAI documents both as integers. Anything else, 100.0 or 1e2
+	// included, gets no normalized time: a float conversion could round a
+	// fraction away and turn a reversed span into a valid one.
+	milliseconds, err := number.Int64()
+	return milliseconds, err == nil && milliseconds >= 0
 }
 
 func (s *stream) emit(event runtimepkg.ProviderEvent) error {

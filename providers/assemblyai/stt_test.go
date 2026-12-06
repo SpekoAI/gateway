@@ -933,11 +933,17 @@ func TestDiarizedFinalsCarryTheirSpeakers(t *testing.T) {
 		speaker string
 		// each word's speaker after the adapter: "" when it has none, "-" for an
 		// entry that is not an object and passes through as sent
-		words []string
-		raw   string // a substring the final's data must hold
+		words  []string
+		raw    string // a substring the final's data must hold
+		absent string // a substring the final's data must not hold
 	}{
 		{name: "one speaker", turn: map[string]any{"speaker_label": "A", "words": []any{word("Good", "A"), word("morning.", "A")}}, diarize: true, speaker: "A", words: []string{"A", "A"}},
-		{name: "two speakers", turn: map[string]any{"speaker_label": "A", "words": []any{word("Yes.", "A"), word("No.", "B")}}, diarize: true, words: []string{"A", "B"}},
+		{name: "two speakers", turn: map[string]any{"speaker_label": "A", "words": []any{word("Yes.", "A"), word("No.", "B")}}, diarize: true, words: []string{"A", "B"}, raw: `"end_ms":100`},
+		{name: "an unknown word", turn: map[string]any{"speaker_label": "A", "words": []any{word("Hi", "UNKNOWN"), word("there.", "A")}}, diarize: true, words: []string{"", "A"}},
+		{name: "an unknown wordless turn", turn: map[string]any{"speaker_label": "UNKNOWN", "words": []any{}}, diarize: true},
+		{name: "times the word already held", turn: map[string]any{"speaker_label": "A", "words": []any{map[string]any{"text": "Hi", "start": 200, "end": 100, "start_ms": 10, "end_ms": 20, "speaker": "A"}}}, diarize: true, speaker: "A", words: []string{"A"}, absent: "_ms"},
+		{name: "times not written as integers", turn: map[string]any{"speaker_label": "A", "words": []any{map[string]any{"text": "Hi", "start": json.Number("100.000000000000001"), "end": json.Number("100"), "speaker": "A"}, map[string]any{"text": "there.", "start": json.Number("1e2"), "end": json.Number("2e2"), "speaker": "A"}}}, diarize: true, speaker: "A", words: []string{"A", "A"}, absent: "_ms"},
+		{name: "untimed words", turn: map[string]any{"speaker_label": "A", "words": []any{map[string]any{"text": "Hi", "start": 1.5, "end": 100, "speaker": "A"}, map[string]any{"text": "there.", "start": 200, "end": 150, "speaker": "A"}}}, diarize: true, speaker: "A", words: []string{"A", "A"}, absent: "_ms"},
 		{name: "a pending word", turn: map[string]any{"speaker_label": "A", "words": []any{word("Yeah.", "PENDING"), word("Right.", "A")}}, diarize: true, words: []string{"", "A"}},
 		{name: "a word without a speaker", turn: map[string]any{"speaker_label": "A", "words": []any{word("Hi", nil), word("there.", "A")}}, diarize: true, words: []string{"", "A"}},
 		{name: "an empty speaker", turn: map[string]any{"speaker_label": "A", "words": []any{word("Hi", ""), word("there.", "A")}}, diarize: true, words: []string{"", "A"}},
@@ -1032,6 +1038,9 @@ func TestDiarizedFinalsCarryTheirSpeakers(t *testing.T) {
 			}
 			if tc.raw != "" && !strings.Contains(string(events[1].Data), tc.raw) {
 				t.Fatalf("final data lost %s: %s", tc.raw, events[1].Data)
+			}
+			if tc.absent != "" && strings.Contains(string(events[1].Data), tc.absent) {
+				t.Fatalf("final data holds %s: %s", tc.absent, events[1].Data)
 			}
 		})
 	}

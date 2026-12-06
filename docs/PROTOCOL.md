@@ -351,8 +351,10 @@ On an AssemblyAI stream opened with diarization (`speaker_labels`), `transcript.
 - A word entry that is not an object passes through as sent, and its final has no top-level `speaker`.
 - Only a final with no words (absent or empty) takes the turn's `speaker_label` as its `speaker`, when that is a string other than `PENDING`. A `speaker_label` of another type is ignored, on any stream.
 - `transcript.delta` data carries no speaker: a partial turn's words, which can already be final, lose their `speaker` until the turn ends.
+- Each final word also carries `start_ms` and `end_ms`, the normalized times the other diarizing adapters send, taken from AssemblyAI's `start` and `end` (documented as integer milliseconds from the start of the audio stream). A word whose times are not plain integers, are negative or are out of order gets neither.
+- AssemblyAI's `UNKNOWN` speaker is treated like `PENDING`.
 - Other word fields, numbers included, are kept exactly as AssemblyAI sent them.
-- Word timings stay AssemblyAI's raw `start` and `end`, as without diarization.
+- Without diarization, words keep only AssemblyAI's raw `start` and `end`.
 - AssemblyAI announced that it no longer sends `SpeakerRevision` (November 2026). If one arrives, it is a `warning` event with `provider_type: "SpeakerRevision"`; no event rewrites a delivered transcript.
 - AssemblyAI documents streaming diarization for `assemblyai-stt-3-7-realtime`, `assemblyai-stt-3-7-realtime-agent` and `universal-3-6-pro` (read 2026-12-06).
 
