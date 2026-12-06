@@ -790,7 +790,7 @@ class STT(stt.STT):
         self._turn_silence = value
         for stream in list(self._streams):
             if isinstance(stream, NativeSpeechStream):
-                await stream._apply_turn_silence(value)
+                await stream._apply_turn_silence()
 
     def _check_native_admission(self) -> None:
         if isinstance(self._client, RelaySpeechClient) and self._native_failed:

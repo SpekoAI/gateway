@@ -643,12 +643,19 @@ class RelaySpeechSession:
             raise ValueError("Turn silences require STT")
         if self.metadata.get("turn_silence_updates") is not True:
             return False
-        await self._send(
-            {
-                "type": "session.update",
-                "turn_silence": {"min_ms": int(min_ms), "max_ms": int(max_ms)},
-            }
-        )
+        frame = {
+            "type": "session.update",
+            "turn_silence": {"min_ms": int(min_ms), "max_ms": int(max_ms)},
+        }
+        async with self._lock:
+            # Optional: never after the relay's terminal frame or our own close,
+            # and a socket closing under the write is an update not sent.
+            if self._closed or self._finishing or self._terminal:
+                return False
+            try:
+                await self._websocket.send_json(frame)
+            except (ConnectionError, aiohttp.ClientError, RuntimeError):
+                return False
         return True
 
     async def append_text(self, text: str) -> None:
