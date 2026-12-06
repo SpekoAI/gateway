@@ -437,9 +437,10 @@ func (c STTSessionClose) Validate() error {
 }
 
 // STTSessionUpdate changes a setting of the live session without a
-// reconnect. Today it carries only TurnSilence. The server refuses an update
-// the session's session.ready did not advertise, and one outside its bounds,
-// with an error frame; neither ends the session.
+// reconnect. Today it carries only TurnSilence. An update outside the
+// server's bounds is refused as an invalid request, as any invalid control
+// frame is. One the session's session.ready did not advertise is ignored:
+// the session keeps the silences it opened with.
 type STTSessionUpdate struct {
 	Type        STTControlType  `json:"type"`
 	TurnSilence *STTTurnSilence `json:"turn_silence,omitempty"`
@@ -502,7 +503,7 @@ type STTSessionReady struct {
 	TurnEvents bool `json:"turn_events,omitempty"`
 	// TurnSilenceUpdates is true when the routed provider takes a
 	// session.update turn_silence mid-session. Absent means the server
-	// refuses one: the client keeps the silences the session opened with.
+	// ignores one: the session keeps the silences it opened with.
 	TurnSilenceUpdates bool `json:"turn_silence_updates,omitempty"`
 }
 

@@ -1225,7 +1225,7 @@
       },
       "STTSessionUpdate": {
         "type": "object",
-        "description": "Changes a setting of the live session without a reconnect. Today it carries only turn_silence, which the server takes only when session.ready sent turn_silence_updates. The server refuses an update it did not advertise, and one outside its bounds, with an error frame; neither ends the session.",
+        "description": "Changes a setting of the live session without a reconnect. Today it carries only turn_silence, which the server takes only when session.ready sent turn_silence_updates. An update outside the server's bounds is refused as an invalid request, as any invalid control frame is. One the session did not advertise is ignored, and the session keeps the silences it opened with.",
         "properties": {
           "type": {
             "type": "string",
@@ -1292,7 +1292,7 @@
           },
           "turn_silence_updates": {
             "type": "boolean",
-            "description": "True when the routed provider takes a session.update turn_silence mid-session. Absent means the server refuses one, and the session keeps the silences it opened with. Sent only as true."
+            "description": "True when the routed provider takes a session.update turn_silence mid-session. Absent means the server ignores one, and the session keeps the silences it opened with. Sent only as true."
           }
         },
         "required": [

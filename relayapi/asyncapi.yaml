@@ -1,5 +1,5 @@
-# json-mirror: asyncapi.json sha256:0db56a5ba492df0537a9c13ff001a3a8353517e94d27d478e974592b1e7122df
-# yaml-body: sha256:2c5260a7a61108b87efd95670a9613d5687ad0362898c27172394a330fea1fe0
+# json-mirror: asyncapi.json sha256:249cacecec9a89b43f1702bd21e071d6eac828513577a9b983669b0f2d06ccce
+# yaml-body: sha256:7466604fc148bd6c7e5df0086b7150c7e11cb8c70bf089970d17b8177d32aae9
 #
 # This YAML document is the hand-authored, human-readable source of the
 # WebSocket contract. asyncapi.json is its checked-in JSON mirror: the same
@@ -1261,9 +1261,10 @@ components:
       description: >-
         Changes a setting of the live session without a reconnect. Today it
         carries only turn_silence, which the server takes only when
-        session.ready sent turn_silence_updates. The server refuses an update
-        it did not advertise, and one outside its bounds, with an error frame;
-        neither ends the session.
+        session.ready sent turn_silence_updates. An update outside the
+        server's bounds is refused as an invalid request, as any invalid
+        control frame is. One the session did not advertise is ignored, and
+        the session keeps the silences it opened with.
       properties:
         type:
           type: string
@@ -1334,7 +1335,7 @@ components:
           type: boolean
           description: >-
             True when the routed provider takes a session.update turn_silence
-            mid-session. Absent means the server refuses one, and the session
+            mid-session. Absent means the server ignores one, and the session
             keeps the silences it opened with. Sent only as true.
       required:
         - type
