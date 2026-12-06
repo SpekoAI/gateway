@@ -947,10 +947,9 @@ func (s *stream) transcriptData(message inboundMessage) json.RawMessage {
 	if strings.TrimSpace(message.LanguageCode) != "" {
 		data["language"] = message.LanguageCode
 	}
-	// Word timings pass through verbatim. AssemblyAI documents the fields of a
-	// word but not the unit of `start`/`end`, so converting them would mean
-	// inventing one; the raw array is honest and the consumer can read the same
-	// frame from Extensions.
+	// Word timings pass through verbatim. A diarized final's words also get the
+	// normalized start_ms and end_ms (labelSpeakers); the raw array is kept, and
+	// the consumer can read the same frame from Extensions.
 	if len(message.Words) > 0 {
 		data["words"] = message.Words
 	}
@@ -973,7 +972,7 @@ const unknownSpeaker = "UNKNOWN"
 // Turn carries speaker_label, each word a speaker that may be absent, and
 // "PENDING" marks an unattributed turn or word.
 //   - A final's words keep a usable vendor "speaker" (a non-empty string other
-//     than "PENDING"); any other speaker value is removed. The final itself
+//     than "PENDING" or "UNKNOWN"); any other speaker value is removed. The final itself
 //     carries "speaker" only when every word names the same usable speaker.
 //   - A word that is not an object passes through unchanged and could be
 //     anyone's, so the final then carries no top-level speaker.
@@ -994,7 +993,7 @@ func labelSpeakers(data map[string]any, message inboundMessage) {
 		if message.EndOfTurn {
 			var label string
 			if json.Unmarshal(message.SpeakerLabel, &label) == nil {
-				if label = strings.TrimSpace(label); label != "" && label != pendingSpeaker {
+				if label = strings.TrimSpace(label); label != "" && label != pendingSpeaker && label != unknownSpeaker {
 					data["speaker"] = label
 				}
 			}
@@ -1042,6 +1041,10 @@ func labelSpeakers(data map[string]any, message inboundMessage) {
 // start of the audio stream (read 2026-12-06). A word whose times are not
 // whole, are negative or are out of order gets neither, rather than a guess.
 func wordMilliseconds(word map[string]any) {
+	// Only AssemblyAI's own start and end are read: a start_ms or end_ms the
+	// word already held is not ours to pass on.
+	delete(word, "start_ms")
+	delete(word, "end_ms")
 	start, okStart := wholeMilliseconds(word["start"])
 	end, okEnd := wholeMilliseconds(word["end"])
 	if okStart && okEnd && end >= start {
@@ -1055,8 +1058,15 @@ func wholeMilliseconds(value any) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	milliseconds, err := number.Int64()
-	return milliseconds, err == nil && milliseconds >= 0
+	if milliseconds, err := number.Int64(); err == nil {
+		return milliseconds, milliseconds >= 0
+	}
+	// A whole number written as 100.0 or 1e2 is still whole.
+	whole, err := number.Float64()
+	if err != nil || whole < 0 || whole != math.Trunc(whole) || whole > math.MaxInt64/2 {
+		return 0, false
+	}
+	return int64(whole), true
 }
 
 func (s *stream) emit(event runtimepkg.ProviderEvent) error {
