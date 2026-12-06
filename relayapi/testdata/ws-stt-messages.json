@@ -204,6 +204,25 @@
     "type": "speech.ended"
   },
   {
+    "type": "session.ready",
+    "request_id": "req_7c21d0",
+    "route": {
+      "provider": "assemblyai",
+      "model": "universal-3-6-pro",
+      "region": "us-east-1",
+      "attempt_id": "att_1"
+    },
+    "turn_events": true,
+    "turn_silence_updates": true
+  },
+  {
+    "type": "session.update",
+    "turn_silence": {
+      "min_ms": 1300,
+      "max_ms": 3600
+    }
+  },
+  {
     "type": "usage.updated",
     "usage": {
       "duration_ms": 5000

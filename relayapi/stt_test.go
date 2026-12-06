@@ -27,6 +27,8 @@ func TestSTTWebSocketFixturesRoundTrip(t *testing.T) {
 			assertGoldenValue[relayapi.STTInputCommit](t, name, frame)
 		case string(relayapi.STTControlSessionClose):
 			assertGoldenValue[relayapi.STTSessionClose](t, name, frame)
+		case string(relayapi.STTControlSessionUpdate):
+			assertGoldenValue[relayapi.STTSessionUpdate](t, name, frame)
 		case string(relayapi.STTEventSessionReady):
 			assertGoldenValue[relayapi.STTSessionReady](t, name, frame)
 		case string(relayapi.STTEventTranscriptDelta):
@@ -51,6 +53,7 @@ func TestSTTWebSocketFixturesRoundTrip(t *testing.T) {
 		string(relayapi.STTControlSessionConfigure),
 		string(relayapi.STTControlInputCommit),
 		string(relayapi.STTControlSessionClose),
+		string(relayapi.STTControlSessionUpdate),
 		string(relayapi.STTEventSessionReady),
 		string(relayapi.STTEventTranscriptDelta),
 		string(relayapi.STTEventTranscriptFinal),
@@ -211,6 +214,10 @@ func TestSTTStreamMessageValidation(t *testing.T) {
 		{"final with bad commit id", relayapi.STTTranscriptFinal{Type: relayapi.STTEventTranscriptFinal, CommitID: "turn 7"}, "commit_id"},
 		{"interim final with a commit id", relayapi.STTTranscriptFinal{Type: relayapi.STTEventTranscriptFinal, Text: "x", Interim: true, CommitID: "review-1"}, "commit_id"},
 		{"close with wrong tag", relayapi.STTSessionClose{Type: "close"}, `got "close"`},
+		{"update with wrong tag", relayapi.STTSessionUpdate{Type: "session.configure", TurnSilence: &relayapi.STTTurnSilence{MinMS: 800, MaxMS: 1600}}, `got "session.configure"`},
+		{"update without a setting", relayapi.STTSessionUpdate{Type: relayapi.STTControlSessionUpdate}, "turn_silence: required"},
+		{"update with a negative silence", relayapi.STTSessionUpdate{Type: relayapi.STTControlSessionUpdate, TurnSilence: &relayapi.STTTurnSilence{MinMS: -1, MaxMS: 1600}}, "turn_silence: min_ms"},
+		{"update with max below min", relayapi.STTSessionUpdate{Type: relayapi.STTControlSessionUpdate, TurnSilence: &relayapi.STTTurnSilence{MinMS: 1600, MaxMS: 800}}, "turn_silence: max_ms"},
 		{"ready without request id", relayapi.STTSessionReady{Type: relayapi.STTEventSessionReady, Route: relayapi.Route{Provider: "deepgram", Model: "nova-3", Region: "eu-west-1", AttemptID: "att_1"}}, "request_id: required"},
 		{"ready with incomplete route", relayapi.STTSessionReady{Type: relayapi.STTEventSessionReady, RequestID: "req_1", Route: relayapi.Route{Provider: "deepgram"}}, "route:"},
 		{"empty transcript delta", relayapi.STTTranscriptDelta{Type: relayapi.STTEventTranscriptDelta}, "text: required"},
