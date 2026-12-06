@@ -964,6 +964,10 @@ func (s *stream) transcriptData(message inboundMessage) json.RawMessage {
 // attribute: never a speaker of its own.
 const pendingSpeaker = "PENDING"
 
+// unknownSpeaker is the label AssemblyAI's API reference lists for a word it
+// could not attribute (read 2026-12-06): like PENDING, never a speaker.
+const unknownSpeaker = "UNKNOWN"
+
 // labelSpeakers normalizes the words of a diarized Turn into the shape the other
 // diarizing adapters use. Streaming diarization docs (read 2026-12-06): every
 // Turn carries speaker_label, each word a speaker that may be absent, and
@@ -977,7 +981,8 @@ const pendingSpeaker = "PENDING"
 //   - A delta carries no speaker: a partial Turn can already hold finalized
 //     words, and their labels are removed until the turn ends.
 //
-// Numbers in a word are kept exactly (json.Number), as AssemblyAI sent them.
+// Numbers in a word are kept exactly (json.Number), as AssemblyAI sent them, and a
+// final's words also carry start_ms and end_ms (wordMilliseconds).
 func labelSpeakers(data map[string]any, message inboundMessage) {
 	var entries []json.RawMessage
 	if len(message.Words) > 0 && string(message.Words) != "null" {
@@ -1008,7 +1013,10 @@ func labelSpeakers(data map[string]any, message inboundMessage) {
 			continue
 		}
 		speaker, _ := word["speaker"].(string)
-		if !message.EndOfTurn || speaker == "" || speaker == pendingSpeaker {
+		if message.EndOfTurn {
+			wordMilliseconds(word)
+		}
+		if !message.EndOfTurn || speaker == "" || speaker == pendingSpeaker || speaker == unknownSpeaker {
 			delete(word, "speaker")
 			speaker = ""
 		}
@@ -1026,6 +1034,29 @@ func labelSpeakers(data map[string]any, message inboundMessage) {
 	if message.EndOfTurn && known && common != "" {
 		data["speaker"] = common
 	}
+}
+
+// wordMilliseconds adds the normalized start_ms and end_ms the other diarizing
+// adapters send, which consumers read to place each speaker's words. AssemblyAI's
+// API reference documents a word's start and end as integer milliseconds from the
+// start of the audio stream (read 2026-12-06). A word whose times are not
+// whole, are negative or are out of order gets neither, rather than a guess.
+func wordMilliseconds(word map[string]any) {
+	start, okStart := wholeMilliseconds(word["start"])
+	end, okEnd := wholeMilliseconds(word["end"])
+	if okStart && okEnd && end >= start {
+		word["start_ms"] = start
+		word["end_ms"] = end
+	}
+}
+
+func wholeMilliseconds(value any) (int64, bool) {
+	number, ok := value.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	milliseconds, err := number.Int64()
+	return milliseconds, err == nil && milliseconds >= 0
 }
 
 func (s *stream) emit(event runtimepkg.ProviderEvent) error {
