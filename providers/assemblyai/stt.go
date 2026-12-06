@@ -1039,7 +1039,7 @@ func labelSpeakers(data map[string]any, message inboundMessage) {
 // adapters send, which consumers read to place each speaker's words. AssemblyAI's
 // API reference documents a word's start and end as integer milliseconds from the
 // start of the audio stream (read 2026-12-06). A word whose times are not
-// whole, are negative or are out of order gets neither, rather than a guess.
+// plain integers, are negative or are out of order gets neither, rather than a guess.
 func wordMilliseconds(word map[string]any) {
 	// Only AssemblyAI's own start and end are read: a start_ms or end_ms the
 	// word already held is not ours to pass on.
@@ -1058,15 +1058,11 @@ func wholeMilliseconds(value any) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	if milliseconds, err := number.Int64(); err == nil {
-		return milliseconds, milliseconds >= 0
-	}
-	// A whole number written as 100.0 or 1e2 is still whole.
-	whole, err := number.Float64()
-	if err != nil || whole < 0 || whole != math.Trunc(whole) || whole > math.MaxInt64/2 {
-		return 0, false
-	}
-	return int64(whole), true
+	// AssemblyAI documents both as integers. Anything else, 100.0 or 1e2
+	// included, gets no normalized time: a float conversion could round a
+	// fraction away and turn a reversed span into a valid one.
+	milliseconds, err := number.Int64()
+	return milliseconds, err == nil && milliseconds >= 0
 }
 
 func (s *stream) emit(event runtimepkg.ProviderEvent) error {
