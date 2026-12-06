@@ -911,3 +911,96 @@ func eventTypes(events []runtimepkg.ProviderEvent) []protocol.EventType {
 	}
 	return types
 }
+
+// TestDiarizedFinalsCarryTheirSpeakers reads AssemblyAI's streaming speaker
+// labels (speaker_labels=true) into the shape the other diarizing adapters use:
+// each final word keeps its "speaker", and the final carries "speaker" only when
+// one speaker said all of it. "PENDING", or a word with no speaker, is nobody's
+// label. A partial carries none, nor does a session that did not ask.
+func TestDiarizedFinalsCarryTheirSpeakers(t *testing.T) {
+	t.Parallel()
+	word := func(text, speaker string) map[string]any {
+		w := map[string]any{"text": text, "word_is_final": true, "start": 0, "end": 100, "confidence": 0.9}
+		if speaker != "" {
+			w["speaker"] = speaker
+		}
+		return w
+	}
+	for _, tc := range []struct {
+		name    string
+		turn    map[string]any
+		diarize bool
+		speaker string
+		words   []string // each word's speaker after the adapter, "" when it has none
+	}{
+		{"one speaker", map[string]any{"speaker_label": "A", "words": []any{word("Good", "A"), word("morning.", "A")}}, true, "A", []string{"A", "A"}},
+		{"two speakers", map[string]any{"speaker_label": "A", "words": []any{word("Yes.", "A"), word("No.", "B")}}, true, "", []string{"A", "B"}},
+		{"a pending word", map[string]any{"speaker_label": "A", "words": []any{word("Yeah.", "PENDING"), word("Right.", "A")}}, true, "", []string{"", "A"}},
+		{"a word without a speaker", map[string]any{"speaker_label": "A", "words": []any{word("Hi", ""), word("there.", "A")}}, true, "", []string{"", "A"}},
+		{"no words", map[string]any{"speaker_label": "B"}, true, "B", nil},
+		{"a pending turn", map[string]any{"speaker_label": "PENDING"}, true, "", nil},
+		{"not diarized", map[string]any{"speaker_label": "A"}, false, "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := newSTTServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
+				partial := map[string]any{"type": "Turn", "turn_order": 0, "transcript": "Good", "end_of_turn": false, "speaker_label": "A"}
+				_ = writeJSONFrame(ctx, conn, partial)
+				final := map[string]any{"type": "Turn", "turn_order": 0, "transcript": "Good morning.", "end_of_turn": true, "turn_is_formatted": true}
+				for key, value := range tc.turn {
+					final[key] = value
+				}
+				_ = writeJSONFrame(ctx, conn, final)
+				_, _, _ = conn.Read(ctx)
+			})
+			defer server.Close()
+			adapter, err := New(testConfig(server.URL))
+			if err != nil {
+				t.Fatalf("new adapter: %v", err)
+			}
+			request := sttRequest(server.URL, protocol.CredentialsManaged)
+			diarize := tc.diarize
+			request.Options.STT = &protocol.SttOptions{Diarization: &diarize}
+			stream, err := adapter.Open(context.Background(), request)
+			if err != nil {
+				t.Fatalf("open stream: %v", err)
+			}
+			events := collectEvents(t, stream.Events(), 3)
+			if events[0].Type != protocol.EventTranscriptDelta || events[1].Type != protocol.EventTranscriptFinal {
+				t.Fatalf("events = %v", eventTypes(events))
+			}
+			var partial, final struct {
+				Speaker *string `json:"speaker"`
+				Words   []struct {
+					Text    string  `json:"text"`
+					Speaker *string `json:"speaker"`
+				} `json:"words"`
+			}
+			if err := json.Unmarshal(events[0].Data, &partial); err != nil || partial.Speaker != nil {
+				t.Fatalf("a partial carried a speaker: %s", events[0].Data)
+			}
+			if err := json.Unmarshal(events[1].Data, &final); err != nil {
+				t.Fatal(err)
+			}
+			speaker := ""
+			if final.Speaker != nil {
+				if speaker = *final.Speaker; speaker == "" {
+					t.Fatalf("an empty final speaker: %s", events[1].Data)
+				}
+			}
+			if speaker != tc.speaker {
+				t.Fatalf("final speaker = %q, want %q: %s", speaker, tc.speaker, events[1].Data)
+			}
+			if len(final.Words) != len(tc.words) {
+				t.Fatalf("words = %s", events[1].Data)
+			}
+			for index, want := range tc.words {
+				got := final.Words[index].Speaker
+				if want == "" && got != nil || want != "" && (got == nil || *got != want) {
+					t.Fatalf("word %d speaker = %v, want %q: %s", index, got, want, events[1].Data)
+				}
+			}
+			_ = stream.Cancel(context.Background())
+		})
+	}
+}
