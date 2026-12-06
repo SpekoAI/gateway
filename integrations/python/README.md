@@ -477,6 +477,11 @@ What to supply:
   `bind_agent(agent)` finds the session when the first stream starts. Code
   that reads the stream itself uses `stream(manual_turns=True)`.
   `recognize()` on a complete buffer needs no binding.
+- `RelayLLMClient.stream_response(request)` sends a fresh UUID as its
+  `Idempotency-Key`. Pass `idempotency_key=` when the key carries meaning to
+  the relay's cell, such as a model recovery probe's. The key is 1 to 256
+  visible ASCII characters, which the relay and the native Gateway socket
+  both take; any other is `ValueError` before anything is sent.
 
 Commit answers (STT):
 
