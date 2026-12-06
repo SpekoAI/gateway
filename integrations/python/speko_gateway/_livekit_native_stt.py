@@ -1125,6 +1125,10 @@ class NativeSpeechStream(stt.RecognizeStream):
             sent = self._turn_silence_sent
             if sent is not None and sent[0] is stream and sent[1] == value:
                 return
+            # Unknown until the send returns: a send cut off after its frame
+            # went out (cancelled while the socket drains) may have changed the
+            # request, so the next call sends again whatever it asks for.
+            self._turn_silence_sent = None
             try:
                 if await stream.update_turn_silence(*value):
                     self._turn_silence_sent = (stream, value)
