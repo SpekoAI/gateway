@@ -306,7 +306,12 @@ func TestCommitStartsPaddingImmediately(t *testing.T) {
 // gave up on.
 func TestPaddingStopsAtTheStretchCap(t *testing.T) {
 	t.Parallel()
-	h := openPadded(t, newFakeRealtime(t))
+	// The 2m10s tick catches up about 1,200 frames in one padding write. The
+	// fake clock does not bound that catch-up; padWriteTimeout's real-time
+	// deadline does, and a slow runner (macOS CI) hit it at 951 frames. This
+	// test is about the stretch cap, so the deadline is set out of its way;
+	// the deadline has its own tests below.
+	h := openPadded(t, newFakeRealtime(t), func(a *STTAdapter) { a.padWriteTimeout = time.Hour })
 	frames := int(paddingStretchCap / paddingFrame)
 	h.caller(0, padFrameBytes24k)
 	h.expectTicks(
