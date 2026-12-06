@@ -343,6 +343,17 @@ both.
 Soniox notes that endpoint detection, which this adapter always enables,
 lowers diarization accuracy.
 
+### Speakers: AssemblyAI
+
+On an AssemblyAI stream opened with diarization (`speaker_labels`), `transcript.final` data carries the vendor's `words` as sent, each with the vendor's `speaker`, plus a top-level `speaker` when one speaker said every word.
+
+- AssemblyAI marks a word or turn it could not attribute (under about a second of audio) as `PENDING`. That is not a speaker: such a word has no `speaker`, and its final then has no top-level `speaker`. So does a word sent without one.
+- A final without words takes the turn's `speaker_label` as its `speaker`, unless it is `PENDING`.
+- `transcript.delta` data carries no speaker.
+- Word timings stay AssemblyAI's raw `start` and `end`, as without diarization.
+- AssemblyAI may send one `SpeakerRevision` after the session is asked to end. It arrives as a `warning` event with `provider_type: "SpeakerRevision"`; no event rewrites a delivered transcript.
+- AssemblyAI documents streaming diarization for `assemblyai-stt-3-7-realtime`, `assemblyai-stt-3-7-realtime-agent` and `universal-3-6-pro` (read 2026-12-06).
+
 ### Interim finals: Soniox
 
 A labelled segment that runs on without an endpoint is cut, so a long talk

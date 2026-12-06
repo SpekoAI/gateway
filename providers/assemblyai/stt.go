@@ -382,6 +382,7 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		ignoredOptions:  ignoredOptions(request.Plan.Route.Model, request.Options),
 		billingModel:    strings.TrimSpace(request.Plan.Route.Model),
 		billingFeatures: billingFeatures(request.Options, false),
+		diarize:         request.Options.STT.Diarize(),
 		conn:            conn,
 		ctx:             streamCtx,
 		cancel:          cancel,
@@ -473,8 +474,8 @@ func streamEndpoint(policy upstream.WebSocketPolicy, rawEndpoint, model string, 
 	}
 	if options.STT.Diarize() {
 		// Streaming speaker diarization, spelled exactly as the v3 connection
-		// parameter table spells it. Per-turn speaker labels ride the turn
-		// frames each event already forwards in its extensions.
+		// parameter table spells it. Finals then carry their speakers
+		// (labelSpeakers).
 		query.Set("speaker_labels", "true")
 	}
 	if options.STT.ReduceNoise() {
@@ -579,10 +580,12 @@ type stream struct {
 	ignoredOptions  []string
 	billingModel    string
 	billingFeatures []string
-	conn            *websocket.Conn
-	ctx             context.Context
-	cancel          context.CancelFunc
-	events          chan runtimepkg.ProviderEvent
+	// diarize is a session opened with speaker_labels: its finals carry speakers.
+	diarize bool
+	conn    *websocket.Conn
+	ctx     context.Context
+	cancel  context.CancelFunc
+	events  chan runtimepkg.ProviderEvent
 
 	minAudioBytes   int
 	batchAudioBytes int
@@ -950,7 +953,49 @@ func (s *stream) transcriptData(message inboundMessage) json.RawMessage {
 	if len(message.Words) > 0 {
 		data["words"] = message.Words
 	}
+	if s.diarize && message.EndOfTurn {
+		labelSpeakers(data, message)
+	}
 	return marshalData(data)
+}
+
+// pendingSpeaker is AssemblyAI's label for a turn or word it could not yet
+// attribute: never a speaker of its own.
+const pendingSpeaker = "PENDING"
+
+// labelSpeakers puts AssemblyAI's speakers on a diarized final in the shape the
+// other diarizing adapters use: each final word keeps the vendor's "speaker",
+// and the final itself carries "speaker" only when one speaker said all of it.
+// A word with no speaker or "PENDING" could be anyone's, so it drops its label
+// and keeps the final unlabelled. A final without words falls back to the
+// turn's speaker_label. Streaming diarization docs (read 2026-12-06): every
+// Turn carries speaker_label, each final word a speaker that may be absent,
+// and "PENDING" marks an unattributed turn or word.
+func labelSpeakers(data map[string]any, message inboundMessage) {
+	var words []map[string]any
+	if len(message.Words) > 0 && json.Unmarshal(message.Words, &words) == nil && len(words) > 0 {
+		speakers := map[string]struct{}{}
+		for _, word := range words {
+			speaker, _ := word["speaker"].(string)
+			if speaker == pendingSpeaker {
+				delete(word, "speaker")
+				speaker = ""
+			}
+			speakers[speaker] = struct{}{}
+		}
+		data["words"] = words
+		if len(speakers) == 1 {
+			for speaker := range speakers {
+				if speaker != "" {
+					data["speaker"] = speaker
+				}
+			}
+		}
+		return
+	}
+	if label := strings.TrimSpace(message.SpeakerLabel); label != "" && label != pendingSpeaker {
+		data["speaker"] = label
+	}
 }
 
 func (s *stream) emit(event runtimepkg.ProviderEvent) error {
@@ -1103,6 +1148,9 @@ type inboundMessage struct {
 	EndOfTurnConfidence float64         `json:"end_of_turn_confidence"`
 	LanguageCode        string          `json:"language_code"`
 	Words               json.RawMessage `json:"words"`
+	// SpeakerLabel is the turn's dominant speaker with speaker_labels on: a
+	// letter, or "PENDING" for a turn under about a second of audio.
+	SpeakerLabel string `json:"speaker_label"`
 	// Termination
 	AudioDurationSeconds   float64 `json:"audio_duration_seconds"`
 	SessionDurationSeconds float64 `json:"session_duration_seconds"`
