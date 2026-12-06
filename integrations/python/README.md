@@ -479,9 +479,9 @@ What to supply:
   `recognize()` on a complete buffer needs no binding.
 - `RelayLLMClient.stream_response(request)` sends a fresh UUID as its
   `Idempotency-Key`. Pass `idempotency_key=` when the key carries meaning to
-  the relay's cell, such as a model recovery probe's. The key is up to 256
-  UTF-8 bytes with no control characters or surrounding spaces; any other is
-  `ValueError` before anything is sent.
+  the relay's cell, such as a model recovery probe's. The key is 1 to 256
+  visible ASCII characters, which the relay and the native Gateway socket
+  both take; any other is `ValueError` before anything is sent.
 
 Commit answers (STT):
 

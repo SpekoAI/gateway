@@ -521,7 +521,8 @@ class RelayLLMClient:
 
         `idempotency_key` is the request's `Idempotency-Key`, a fresh UUID by
         default. A caller sets it when the key carries meaning to the relay's
-        cell, such as a model recovery probe's.
+        cell, such as a model recovery probe's: 1 to 256 visible ASCII
+        characters, which the relay and the native Gateway socket both take.
         """
         try:
             async for event in self._stream_response(
@@ -560,8 +561,12 @@ class RelayLLMClient:
 
         if idempotency_key is None:
             idempotency_key = str(uuid.uuid4())
-        elif not _registered_idempotency_key(idempotency_key):
-            raise ValueError("a bounded explicit idempotency_key is required")
+        elif not isinstance(idempotency_key, str) or not re.fullmatch(
+            r"[\x21-\x7e]{1,256}", idempotency_key
+        ):
+            raise ValueError(
+                "an explicit idempotency_key is 1 to 256 visible ASCII characters"
+            )
         body = dict(request)
         body["stream"] = True
         headers = {

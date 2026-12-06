@@ -474,7 +474,8 @@ async def test_router_native_sse_preserves_headers_body_and_streaming() -> None:
     assert body["stream"] is False
 
 
-async def test_a_caller_s_explicit_idempotency_key_reaches_the_relay_verbatim() -> None:
+@pytest.mark.parametrize("unix", [False, True])
+async def test_a_caller_s_explicit_idempotency_key_reaches_the_relay_verbatim(unix) -> None:
     seen = []
 
     async def responses(request):
@@ -490,8 +491,17 @@ async def test_a_caller_s_explicit_idempotency_key_reaches_the_relay_verbatim() 
     app = web.Application()
     app.router.add_post("/v1/llm/responses", responses)
     key = "model-probe:llm:0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d:9e0f1a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b"
-    async with server(app) as address:
-        client = RelayLLMClient(api_key="router-fixture-only", base_url=address)
+    async with server(app, unix=unix) as address:
+        client = (
+            RelayLLMClient(
+                api_key="sk_speko_fixture",
+                socket_path=address,
+                local_auth_token="owned-explicit-key",
+                session_id="session-fixture",
+            )
+            if unix
+            else RelayLLMClient(api_key="router-fixture-only", base_url=address)
+        )
         try:
             events = [
                 event
@@ -500,8 +510,8 @@ async def test_a_caller_s_explicit_idempotency_key_reaches_the_relay_verbatim() 
                 )
             ]
             assert events == [("response.completed", {"status": "completed"})]
-            # A key the relay would trim or refuse is never sent.
-            for bad in ("", " padded", "x" * 257, "line\nbreak"):
+            # A key the relay or the native socket would trim or refuse is never sent.
+            for bad in ("", " padded", "interior space", "café", "x" * 257, "line\nbreak"):
                 with pytest.raises(ValueError):
                     await anext(client.stream_response({"input": []}, idempotency_key=bad))
         finally:
