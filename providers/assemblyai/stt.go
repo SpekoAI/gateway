@@ -1,6 +1,7 @@
 package assemblyai
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -382,6 +383,7 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		ignoredOptions:  ignoredOptions(request.Plan.Route.Model, request.Options),
 		billingModel:    strings.TrimSpace(request.Plan.Route.Model),
 		billingFeatures: billingFeatures(request.Options, false),
+		diarize:         request.Options.STT.Diarize(),
 		conn:            conn,
 		ctx:             streamCtx,
 		cancel:          cancel,
@@ -473,8 +475,8 @@ func streamEndpoint(policy upstream.WebSocketPolicy, rawEndpoint, model string, 
 	}
 	if options.STT.Diarize() {
 		// Streaming speaker diarization, spelled exactly as the v3 connection
-		// parameter table spells it. Per-turn speaker labels ride the turn
-		// frames each event already forwards in its extensions.
+		// parameter table spells it. Finals then carry their speakers
+		// (labelSpeakers).
 		query.Set("speaker_labels", "true")
 	}
 	if options.STT.ReduceNoise() {
@@ -579,10 +581,12 @@ type stream struct {
 	ignoredOptions  []string
 	billingModel    string
 	billingFeatures []string
-	conn            *websocket.Conn
-	ctx             context.Context
-	cancel          context.CancelFunc
-	events          chan runtimepkg.ProviderEvent
+	// diarize is a session opened with speaker_labels: its finals carry speakers.
+	diarize bool
+	conn    *websocket.Conn
+	ctx     context.Context
+	cancel  context.CancelFunc
+	events  chan runtimepkg.ProviderEvent
 
 	minAudioBytes   int
 	batchAudioBytes int
@@ -950,7 +954,78 @@ func (s *stream) transcriptData(message inboundMessage) json.RawMessage {
 	if len(message.Words) > 0 {
 		data["words"] = message.Words
 	}
+	if s.diarize {
+		labelSpeakers(data, message)
+	}
 	return marshalData(data)
+}
+
+// pendingSpeaker is AssemblyAI's label for a turn or word it could not yet
+// attribute: never a speaker of its own.
+const pendingSpeaker = "PENDING"
+
+// labelSpeakers normalizes the words of a diarized Turn into the shape the other
+// diarizing adapters use. Streaming diarization docs (read 2026-12-06): every
+// Turn carries speaker_label, each word a speaker that may be absent, and
+// "PENDING" marks an unattributed turn or word.
+//   - A final's words keep a usable vendor "speaker" (a non-empty string other
+//     than "PENDING"); any other speaker value is removed. The final itself
+//     carries "speaker" only when every word names the same usable speaker.
+//   - A word that is not an object passes through unchanged and could be
+//     anyone's, so the final then carries no top-level speaker.
+//   - Only a final with no words falls back to the turn's speaker_label.
+//   - A delta carries no speaker: a partial Turn can already hold finalized
+//     words, and their labels are removed until the turn ends.
+//
+// Numbers in a word are kept exactly (json.Number), as AssemblyAI sent them.
+func labelSpeakers(data map[string]any, message inboundMessage) {
+	var entries []json.RawMessage
+	if len(message.Words) > 0 && string(message.Words) != "null" {
+		if json.Unmarshal(message.Words, &entries) != nil {
+			return // not an array: the raw words stay as sent, with no speaker
+		}
+	}
+	if len(entries) == 0 {
+		if message.EndOfTurn {
+			var label string
+			if json.Unmarshal(message.SpeakerLabel, &label) == nil {
+				if label = strings.TrimSpace(label); label != "" && label != pendingSpeaker {
+					data["speaker"] = label
+				}
+			}
+		}
+		return
+	}
+	words := make([]any, len(entries))
+	common, known := "", true
+	for index, entry := range entries {
+		var word map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(entry))
+		decoder.UseNumber()
+		if decoder.Decode(&word) != nil || word == nil {
+			words[index] = entry
+			known = false
+			continue
+		}
+		speaker, _ := word["speaker"].(string)
+		if !message.EndOfTurn || speaker == "" || speaker == pendingSpeaker {
+			delete(word, "speaker")
+			speaker = ""
+		}
+		switch {
+		case speaker == "":
+			known = false
+		case common == "":
+			common = speaker
+		case common != speaker:
+			known = false
+		}
+		words[index] = word
+	}
+	data["words"] = words
+	if message.EndOfTurn && known && common != "" {
+		data["speaker"] = common
+	}
 }
 
 func (s *stream) emit(event runtimepkg.ProviderEvent) error {
@@ -1103,6 +1178,11 @@ type inboundMessage struct {
 	EndOfTurnConfidence float64         `json:"end_of_turn_confidence"`
 	LanguageCode        string          `json:"language_code"`
 	Words               json.RawMessage `json:"words"`
+	// SpeakerLabel is the turn's dominant speaker with speaker_labels on: a
+	// letter, or "PENDING" for a turn under about a second of audio.
+	// Raw, so a value of another type cannot fail the frame's decode; only a
+	// diarized final without words reads it (labelSpeakers).
+	SpeakerLabel json.RawMessage `json:"speaker_label"`
 	// Termination
 	AudioDurationSeconds   float64 `json:"audio_duration_seconds"`
 	SessionDurationSeconds float64 `json:"session_duration_seconds"`
