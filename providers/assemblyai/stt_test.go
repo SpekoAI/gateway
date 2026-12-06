@@ -919,9 +919,9 @@ func eventTypes(events []runtimepkg.ProviderEvent) []protocol.EventType {
 // label. A partial carries none, nor does a session that did not ask.
 func TestDiarizedFinalsCarryTheirSpeakers(t *testing.T) {
 	t.Parallel()
-	word := func(text, speaker string) map[string]any {
+	word := func(text string, speaker any) map[string]any {
 		w := map[string]any{"text": text, "word_is_final": true, "start": 0, "end": 100, "confidence": 0.9}
-		if speaker != "" {
+		if speaker != nil {
 			w["speaker"] = speaker
 		}
 		return w
@@ -931,20 +931,31 @@ func TestDiarizedFinalsCarryTheirSpeakers(t *testing.T) {
 		turn    map[string]any
 		diarize bool
 		speaker string
-		words   []string // each word's speaker after the adapter, "" when it has none
+		// each word's speaker after the adapter: "" when it has none, "-" for an
+		// entry that is not an object and passes through as sent
+		words []string
+		raw   string // a substring the final's data must hold
 	}{
-		{"one speaker", map[string]any{"speaker_label": "A", "words": []any{word("Good", "A"), word("morning.", "A")}}, true, "A", []string{"A", "A"}},
-		{"two speakers", map[string]any{"speaker_label": "A", "words": []any{word("Yes.", "A"), word("No.", "B")}}, true, "", []string{"A", "B"}},
-		{"a pending word", map[string]any{"speaker_label": "A", "words": []any{word("Yeah.", "PENDING"), word("Right.", "A")}}, true, "", []string{"", "A"}},
-		{"a word without a speaker", map[string]any{"speaker_label": "A", "words": []any{word("Hi", ""), word("there.", "A")}}, true, "", []string{"", "A"}},
-		{"no words", map[string]any{"speaker_label": "B"}, true, "B", nil},
-		{"a pending turn", map[string]any{"speaker_label": "PENDING"}, true, "", nil},
-		{"not diarized", map[string]any{"speaker_label": "A"}, false, "", nil},
+		{name: "one speaker", turn: map[string]any{"speaker_label": "A", "words": []any{word("Good", "A"), word("morning.", "A")}}, diarize: true, speaker: "A", words: []string{"A", "A"}},
+		{name: "two speakers", turn: map[string]any{"speaker_label": "A", "words": []any{word("Yes.", "A"), word("No.", "B")}}, diarize: true, words: []string{"A", "B"}},
+		{name: "a pending word", turn: map[string]any{"speaker_label": "A", "words": []any{word("Yeah.", "PENDING"), word("Right.", "A")}}, diarize: true, words: []string{"", "A"}},
+		{name: "a word without a speaker", turn: map[string]any{"speaker_label": "A", "words": []any{word("Hi", nil), word("there.", "A")}}, diarize: true, words: []string{"", "A"}},
+		{name: "an empty speaker", turn: map[string]any{"speaker_label": "A", "words": []any{word("Hi", ""), word("there.", "A")}}, diarize: true, words: []string{"", "A"}},
+		{name: "a numeric or object speaker", turn: map[string]any{"speaker_label": "A", "words": []any{word("Hi", 7), word("there.", map[string]any{"id": "A"}), word("you.", "A")}}, diarize: true, words: []string{"", "", "A"}},
+		{name: "a word that is not an object", turn: map[string]any{"speaker_label": "A", "words": []any{5, word("Hi", "B"), word("there.", "PENDING")}}, diarize: true, words: []string{"-", "B", ""}},
+		{name: "exact numbers", turn: map[string]any{"speaker_label": "A", "words": []any{map[string]any{"text": "Hi", "start": json.Number("9007199254740993"), "end": 100, "speaker": "A"}}}, diarize: true, speaker: "A", words: []string{"A"}, raw: "9007199254740993"},
+		{name: "no words", turn: map[string]any{"speaker_label": "B"}, diarize: true, speaker: "B"},
+		{name: "an empty word list", turn: map[string]any{"speaker_label": "B", "words": []any{}}, diarize: true, speaker: "B"},
+		{name: "a pending turn", turn: map[string]any{"speaker_label": "PENDING"}, diarize: true},
+		{name: "a numeric turn label", turn: map[string]any{"speaker_label": 3}, diarize: true},
+		{name: "not diarized", turn: map[string]any{"speaker_label": "A"}},
+		{name: "not diarized, an object turn label", turn: map[string]any{"speaker_label": map[string]any{"x": 1}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			server := newSTTServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
-				partial := map[string]any{"type": "Turn", "turn_order": 0, "transcript": "Good", "end_of_turn": false, "speaker_label": "A"}
+				// A partial Turn can already hold finalized words with their speakers.
+				partial := map[string]any{"type": "Turn", "turn_order": 0, "transcript": "Good", "end_of_turn": false, "speaker_label": "A", "words": []any{word("Good", "A")}}
 				_ = writeJSONFrame(ctx, conn, partial)
 				final := map[string]any{"type": "Turn", "turn_order": 0, "transcript": "Good morning.", "end_of_turn": true, "turn_is_formatted": true}
 				for key, value := range tc.turn {
@@ -965,19 +976,28 @@ func TestDiarizedFinalsCarryTheirSpeakers(t *testing.T) {
 			if err != nil {
 				t.Fatalf("open stream: %v", err)
 			}
+			defer func() { _ = stream.Cancel(context.Background()) }()
 			events := collectEvents(t, stream.Events(), 3)
 			if events[0].Type != protocol.EventTranscriptDelta || events[1].Type != protocol.EventTranscriptFinal {
 				t.Fatalf("events = %v", eventTypes(events))
 			}
-			var partial, final struct {
+			type labelled struct {
 				Speaker *string `json:"speaker"`
-				Words   []struct {
-					Text    string  `json:"text"`
-					Speaker *string `json:"speaker"`
-				} `json:"words"`
+			}
+			var partial, final struct {
+				Speaker *string           `json:"speaker"`
+				Words   []json.RawMessage `json:"words"`
 			}
 			if err := json.Unmarshal(events[0].Data, &partial); err != nil || partial.Speaker != nil {
 				t.Fatalf("a partial carried a speaker: %s", events[0].Data)
+			}
+			if tc.diarize {
+				for _, raw := range partial.Words {
+					var w labelled
+					if json.Unmarshal(raw, &w) != nil || w.Speaker != nil {
+						t.Fatalf("a diarized partial's word carried a speaker: %s", events[0].Data)
+					}
+				}
 			}
 			if err := json.Unmarshal(events[1].Data, &final); err != nil {
 				t.Fatal(err)
@@ -991,16 +1011,28 @@ func TestDiarizedFinalsCarryTheirSpeakers(t *testing.T) {
 			if speaker != tc.speaker {
 				t.Fatalf("final speaker = %q, want %q: %s", speaker, tc.speaker, events[1].Data)
 			}
+			if !tc.diarize {
+				return
+			}
 			if len(final.Words) != len(tc.words) {
 				t.Fatalf("words = %s", events[1].Data)
 			}
 			for index, want := range tc.words {
-				got := final.Words[index].Speaker
-				if want == "" && got != nil || want != "" && (got == nil || *got != want) {
-					t.Fatalf("word %d speaker = %v, want %q: %s", index, got, want, events[1].Data)
+				var w labelled
+				err := json.Unmarshal(final.Words[index], &w)
+				if want == "-" {
+					if err == nil {
+						t.Fatalf("word %d should pass through as sent: %s", index, events[1].Data)
+					}
+					continue
+				}
+				if err != nil || want == "" && w.Speaker != nil || want != "" && (w.Speaker == nil || *w.Speaker != want) {
+					t.Fatalf("word %d speaker = %v, want %q: %s", index, w.Speaker, want, events[1].Data)
 				}
 			}
-			_ = stream.Cancel(context.Background())
+			if tc.raw != "" && !strings.Contains(string(events[1].Data), tc.raw) {
+				t.Fatalf("final data lost %s: %s", tc.raw, events[1].Data)
+			}
 		})
 	}
 }

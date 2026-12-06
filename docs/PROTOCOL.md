@@ -345,13 +345,15 @@ lowers diarization accuracy.
 
 ### Speakers: AssemblyAI
 
-On an AssemblyAI stream opened with diarization (`speaker_labels`), `transcript.final` data carries the vendor's `words` as sent, each with the vendor's `speaker`, plus a top-level `speaker` when one speaker said every word.
+On an AssemblyAI stream opened with diarization (`speaker_labels`), `transcript.final` data carries the vendor's `words`, each with the vendor's `speaker`, plus a top-level `speaker` when one speaker said every word.
 
-- AssemblyAI marks a word or turn it could not attribute (under about a second of audio) as `PENDING`. That is not a speaker: such a word has no `speaker`, and its final then has no top-level `speaker`. So does a word sent without one.
-- A final without words takes the turn's `speaker_label` as its `speaker`, unless it is `PENDING`.
-- `transcript.delta` data carries no speaker.
+- A word's `speaker` is kept only when it is a non-empty string other than `PENDING`. AssemblyAI marks a word or turn it could not attribute (under about a second of audio) as `PENDING`. That is not a speaker: such a word, and a word whose `speaker` is missing, empty or not a string, has no `speaker`, and its final has no top-level `speaker`.
+- A word entry that is not an object passes through as sent, and its final has no top-level `speaker`.
+- Only a final with no words (absent or empty) takes the turn's `speaker_label` as its `speaker`, when that is a string other than `PENDING`. A `speaker_label` of another type is ignored, on any stream.
+- `transcript.delta` data carries no speaker: a partial turn's words, which can already be final, lose their `speaker` until the turn ends.
+- Other word fields, numbers included, are kept exactly as AssemblyAI sent them.
 - Word timings stay AssemblyAI's raw `start` and `end`, as without diarization.
-- AssemblyAI may send one `SpeakerRevision` after the session is asked to end. It arrives as a `warning` event with `provider_type: "SpeakerRevision"`; no event rewrites a delivered transcript.
+- AssemblyAI announced that it no longer sends `SpeakerRevision` (November 2026). If one arrives, it is a `warning` event with `provider_type: "SpeakerRevision"`; no event rewrites a delivered transcript.
 - AssemblyAI documents streaming diarization for `assemblyai-stt-3-7-realtime`, `assemblyai-stt-3-7-realtime-agent` and `universal-3-6-pro` (read 2026-12-06).
 
 ### Interim finals: Soniox
