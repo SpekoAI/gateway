@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import aiohttp
 import pytest
@@ -845,4 +845,121 @@ async def test_an_echo_the_filter_drops_whole_opens_no_speech():
         "",
         "yes please",
         "yes please",
+    ]
+
+
+async def test_turn_silence_is_applied_at_open_and_live_once_per_value():
+    source = ControlledVAD()
+    updates = []
+    got = asyncio.Event()
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(ready(turn_silence_updates=True))
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                continue
+            control = json.loads(message.data)
+            if control["type"] == "session.update":
+                updates.append(control["turn_silence"])
+                got.set()
+            elif control["type"] == "input.commit":
+                await ws.send_json({"type": "transcript.final", "text": "", "commit_id": control["commit_id"]})
+            elif control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = session_stt(client, source)
+        stream = model.stream(manual_turns=True)
+        try:
+            # Asked before any request is open: the request sends it when it opens.
+            await model.update_turn_silence(800, 1600)
+            await push(stream, source, audio(8000))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            assert (await next_event(stream)).type is stt.SpeechEventType.START_OF_SPEECH
+            await asyncio.wait_for(got.wait(), 2)
+            # A change goes out on the open request; the same value again does not.
+            got.clear()
+            await model.update_turn_silence(1300, 3600)
+            await model.update_turn_silence(1300, 3600)
+            await asyncio.wait_for(got.wait(), 2)
+            stream.end_input()
+            [event async for event in stream]
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()
+    assert updates == [{"min_ms": 800, "max_ms": 1600}, {"min_ms": 1300, "max_ms": 3600}]
+
+
+async def test_a_turn_silence_send_cut_off_after_its_frame_went_out_is_sent_again():
+    source = ControlledVAD()
+    updates = []
+    got = asyncio.Event()
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(ready(turn_silence_updates=True))
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                continue
+            control = json.loads(message.data)
+            if control["type"] == "session.update":
+                updates.append(control["turn_silence"])
+                got.set()
+            elif control["type"] == "input.commit":
+                await ws.send_json({"type": "transcript.final", "text": "", "commit_id": control["commit_id"]})
+            elif control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with peer(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = session_stt(client, source)
+        stream = model.stream(manual_turns=True)
+        try:
+            await model.update_turn_silence(1300, 3600)
+            await push(stream, source, audio(8000))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            assert (await next_event(stream)).type is stt.SpeechEventType.START_OF_SPEECH
+            await asyncio.wait_for(got.wait(), 2)
+            # The next send writes its frame, then stalls as a socket waiting to drain would, and is cut off.
+            gateway_stream = stream._gateway_stream
+            send, stalled = gateway_stream.update_turn_silence, asyncio.Event()
+
+            async def written_then_stalled(min_ms, max_ms):
+                await send(min_ms, max_ms)
+                await stalled.wait()
+                return True
+
+            gateway_stream.update_turn_silence = written_then_stalled
+            got.clear()
+            cut = asyncio.create_task(model.update_turn_silence(400, 1200))
+            await asyncio.wait_for(got.wait(), 2)
+            cut.cancel()
+            with suppress(asyncio.CancelledError):
+                await cut
+            gateway_stream.update_turn_silence = send
+            # The request may now hold 400/1200: asking for 1300/3600 again sends it.
+            got.clear()
+            await model.update_turn_silence(1300, 3600)
+            await asyncio.wait_for(got.wait(), 2)
+            stream.end_input()
+            [event async for event in stream]
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()
+    assert updates == [
+        {"min_ms": 1300, "max_ms": 3600},
+        {"min_ms": 400, "max_ms": 1200},
+        {"min_ms": 1300, "max_ms": 3600},
     ]

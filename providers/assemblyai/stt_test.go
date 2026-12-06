@@ -644,6 +644,56 @@ func TestCloseForcesOnlyAPendingTurn(t *testing.T) {
 	})
 }
 
+// TestTurnSilenceUpdateIsSentOnTheOpenSocket pins the exact mid-session
+// message: AssemblyAI's UpdateConfiguration with both silences as integer
+// milliseconds, and nothing else, so no other setting of the session moves.
+func TestTurnSilenceUpdateIsSentOnTheOpenSocket(t *testing.T) {
+	t.Parallel()
+	got := make(chan string, 1)
+	server := newSTTServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
+		messageType, payload, err := conn.Read(ctx)
+		if err != nil {
+			t.Errorf("read: %v", err)
+			return
+		}
+		if messageType != websocket.MessageText {
+			t.Errorf("message type = %v, want text", messageType)
+		}
+		got <- string(payload)
+		if err := assertControl(ctx, conn, "Terminate"); err != nil {
+			t.Errorf("terminate: %v", err)
+			return
+		}
+		_ = writeJSONFrame(ctx, conn, map[string]any{"type": "Termination"})
+		_, _, _ = conn.Read(ctx)
+	})
+	defer server.Close()
+	stream := openTestStream(t, server)
+	updater, ok := stream.(runtimepkg.TurnSilenceProviderStream)
+	if !ok {
+		t.Fatal("AssemblyAI stream must take turn-silence updates")
+	}
+	if err := updater.UpdateTurnSilence(context.Background(), 1300, 3600); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	want := `{"type":"UpdateConfiguration","min_turn_silence":1300,"max_turn_silence":3600}`
+	select {
+	case payload := <-got:
+		if payload != want {
+			t.Fatalf("update = %s, want %s", payload, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no update reached the server")
+	}
+	if err := stream.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	drainEvents(t, stream.Events())
+	if err := updater.UpdateTurnSilence(context.Background(), 800, 1600); !errors.Is(err, runtimepkg.ErrSessionClosed) {
+		t.Fatalf("update after close = %v, want ErrSessionClosed", err)
+	}
+}
+
 // TestFinalWithoutTheFormattedFlagStillSurfaces guards the *bool. An absent
 // turn_is_formatted is not the same as false: false promises a corrected twin
 // is coming, absent promises nothing. Decoding the field into a plain bool

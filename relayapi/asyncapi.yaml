@@ -1,5 +1,5 @@
-# json-mirror: asyncapi.json sha256:78db5a182a369f3dfa3c195c2d55332a1e74ca8fa7dc8c4dc82dbbab470ef4df
-# yaml-body: sha256:b2e7c35681d19c07001affcadee737846ccdfb8d6a931384bb5c0aed2a405d94
+# json-mirror: asyncapi.json sha256:249cacecec9a89b43f1702bd21e071d6eac828513577a9b983669b0f2d06ccce
+# yaml-body: sha256:7466604fc148bd6c7e5df0086b7150c7e11cb8c70bf089970d17b8177d32aae9
 #
 # This YAML document is the hand-authored, human-readable source of the
 # WebSocket contract. asyncapi.json is its checked-in JSON mirror: the same
@@ -95,6 +95,7 @@ channels:
           - $ref: "#/components/messages/sttSessionConfigure"
           - $ref: "#/components/messages/sttInputCommit"
           - $ref: "#/components/messages/sttSessionClose"
+          - $ref: "#/components/messages/sttSessionUpdate"
           - $ref: "#/components/messages/sttAudioInput"
     subscribe:
       operationId: receiveSTTFrames
@@ -520,6 +521,14 @@ components:
         with a terminal session.closed frame.
       payload:
         $ref: "#/components/schemas/STTSessionClose"
+    sttSessionUpdate:
+      name: session.update
+      title: STT session.update
+      summary: >-
+        Changes a setting of the live session without a reconnect. Send it
+        only when session.ready advertised the setting.
+      payload:
+        $ref: "#/components/schemas/STTSessionUpdate"
     sttAudioInput:
       name: audio
       title: STT binary audio frame
@@ -1247,6 +1256,44 @@ components:
       required:
         - type
       additionalProperties: false
+    STTSessionUpdate:
+      type: object
+      description: >-
+        Changes a setting of the live session without a reconnect. Today it
+        carries only turn_silence, which the server takes only when
+        session.ready sent turn_silence_updates. An update outside the
+        server's bounds is refused as an invalid request, as any invalid
+        control frame is. One the session did not advertise is ignored, and
+        the session keeps the silences it opened with.
+      properties:
+        type:
+          type: string
+          enum:
+            - session.update
+        turn_silence:
+          $ref: "#/components/schemas/STTTurnSilence"
+      required:
+        - type
+        - turn_silence
+      additionalProperties: false
+    STTTurnSilence:
+      type: object
+      description: >-
+        The silence, in milliseconds, after which a provider that ends turns
+        itself ends the caller's turn: min_ms when it is confident the caller
+        finished, max_ms in any case. min_ms must not exceed max_ms. The
+        server sets its own bounds on both and refuses values outside them.
+      properties:
+        min_ms:
+          type: integer
+          minimum: 0
+        max_ms:
+          type: integer
+          minimum: 0
+      required:
+        - min_ms
+        - max_ms
+      additionalProperties: false
     STTSessionReady:
       type: object
       description: >-
@@ -1284,6 +1331,12 @@ components:
             provider ends turns itself, so speech.ended frames follow. Absent
             means none will, and the client must end turns some other way.
             Sent only as true, and only to a session that asked.
+        turn_silence_updates:
+          type: boolean
+          description: >-
+            True when the routed provider takes a session.update turn_silence
+            mid-session. Absent means the server ignores one, and the session
+            keeps the silences it opened with. Sent only as true.
       required:
         - type
         - request_id

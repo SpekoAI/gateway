@@ -251,6 +251,15 @@ type AgentTextProviderStream interface {
 // caller from writing an unbounded frame onto the provider socket.
 const MaxAgentTextAppendRunes = 4096
 
+// TurnSilenceProviderStream is an optional capability of STT streams whose
+// provider ends the caller's turn on its own silences: changing them on the
+// open stream, without a reconnect. minMS is the silence after which the
+// provider ends a turn it is confident about, maxMS the silence after which
+// it ends any turn. Callers own the bounds; the stream sends what it is given.
+type TurnSilenceProviderStream interface {
+	UpdateTurnSilence(ctx context.Context, minMS, maxMS int64) error
+}
+
 // TerminalErrorProviderStream preserves a terminal failure independently of
 // the bounded event queue. Runtimes check it when Events closes so downstream
 // backpressure cannot turn a dropped terminal event into clean completion.

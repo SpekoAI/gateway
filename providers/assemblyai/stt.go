@@ -657,6 +657,22 @@ func (s *stream) CommitAudio(ctx context.Context) error {
 	return s.writeJSON(ctx, map[string]string{"type": "ForceEndpoint"})
 }
 
+// UpdateTurnSilence changes the silences after which AssemblyAI ends the
+// caller's turn, on the open socket. UpdateConfiguration is AssemblyAI's
+// documented mid-session update; min_turn_silence and max_turn_silence are
+// integers in milliseconds. billingFeatures reads only the options the
+// session opened with, and leaves the turn keys out, so an update never
+// changes how the session is priced.
+func (s *stream) UpdateTurnSilence(ctx context.Context, minMS, maxMS int64) error {
+	return s.writeJSON(ctx, turnSilenceUpdate{Type: "UpdateConfiguration", MinTurnSilence: minMS, MaxTurnSilence: maxMS})
+}
+
+type turnSilenceUpdate struct {
+	Type           string `json:"type"`
+	MinTurnSilence int64  `json:"min_turn_silence"`
+	MaxTurnSilence int64  `json:"max_turn_silence"`
+}
+
 func (s *stream) AppendText(context.Context, string) error { return runtimepkg.ErrUnsupportedOperation }
 
 func (s *stream) CommitText(context.Context) error { return runtimepkg.ErrUnsupportedOperation }
@@ -1230,9 +1246,10 @@ type inboundMessage struct {
 
 // Compile-time proof that the stream satisfies both runtime contracts.
 var (
-	_ runtimepkg.ProviderStream         = (*stream)(nil)
-	_ runtimepkg.AbortingProviderStream = (*stream)(nil)
-	_ runtimepkg.Adapter                = (*Adapter)(nil)
+	_ runtimepkg.ProviderStream            = (*stream)(nil)
+	_ runtimepkg.AbortingProviderStream    = (*stream)(nil)
+	_ runtimepkg.TurnSilenceProviderStream = (*stream)(nil)
+	_ runtimepkg.Adapter                   = (*Adapter)(nil)
 )
 
 // AssemblyAI's upper bound is enforced structurally rather than checked at

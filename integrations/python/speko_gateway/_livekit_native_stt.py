@@ -181,10 +181,18 @@ class NativeSpeechStream(stt.RecognizeStream):
         drop_final: Callable[..., bool | Awaitable[bool]] | None = None,
         session_stream: bool = False,
         stt_turns: bool = False,
+        turn_silence: Callable[[], tuple[int, int] | None] = lambda: None,
     ) -> None:
         super().__init__(
             stt=stt_instance, conn_options=conn_options, sample_rate=sample_rate
         )
+        # The turn silences the STT last asked for, applied to each request
+        # this stream opens; the request and pair last sent (the request
+        # itself, not its id(), which a later request can reuse); and one
+        # update at a time, so the open request ends on the latest pair.
+        self._turn_silence = turn_silence
+        self._turn_silence_sent: tuple[LiveKitSTTStream, tuple[int, int]] | None = None
+        self._turn_silence_lock = asyncio.Lock()
         self._bridge = bridge
         self._language = language
         self._sample_rate = sample_rate
@@ -814,6 +822,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._admission_started = True
         self._gateway_stream = await self._bridge.start(self._frame(raw))
         self._report_open(self._gateway_stream)
+        await self._apply_turn_silence()
         if self._stt_turns and getattr(self._gateway_stream, "turn_events", False) is True:
             # The framework commits on the provider's END_OF_SPEECH, as with LiveKit's own plugins (_gate_open).
             # Each provider turn is one FINAL whose batch checks its text; turns are never chained (_emit_turn).
@@ -1101,6 +1110,30 @@ class NativeSpeechStream(stt.RecognizeStream):
         if self._publishing == 0 and self._publish_started is not None:
             self._published_seconds += asyncio.get_running_loop().time() - self._publish_started
             self._publish_started = None
+
+    async def _apply_turn_silence(self) -> None:
+        """Send the STT's latest turn silences on the open request, once per
+        value. Updates run one at a time and each reads the latest pair under
+        the lock, so overlapping calls leave the request on the last one asked
+        for. A relay that does not offer the update sends nothing; a request
+        that is ending keeps what it had, and the next one applies them at
+        open."""
+        async with self._turn_silence_lock:
+            value, stream = self._turn_silence(), self._gateway_stream
+            if value is None or stream is None:
+                return
+            sent = self._turn_silence_sent
+            if sent is not None and sent[0] is stream and sent[1] == value:
+                return
+            # Unknown until the send returns: a send cut off after its frame
+            # went out (cancelled while the socket drains) may have changed the
+            # request, so the next call sends again whatever it asks for.
+            self._turn_silence_sent = None
+            try:
+                if await stream.update_turn_silence(*value):
+                    self._turn_silence_sent = (stream, value)
+            except GatewayError as error:
+                _log.debug("speko.native.stt turn silence not sent: %s", error)
 
     def _provider_turns(self) -> bool:
         """The provider's own end of turn ends turns: asked for (stt_turns) and granted by the relay."""

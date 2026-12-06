@@ -168,6 +168,9 @@ const (
 	STTControlSessionConfigure STTControlType = "session.configure"
 	STTControlInputCommit      STTControlType = "input.commit"
 	STTControlSessionClose     STTControlType = "session.close"
+	// STTControlSessionUpdate changes a setting of the live session. Send it
+	// only when session.ready advertised the setting.
+	STTControlSessionUpdate STTControlType = "session.update"
 )
 
 // STTEventType tags every server-to-client JSON text frame on
@@ -433,6 +436,51 @@ func (c STTSessionClose) Validate() error {
 	return nil
 }
 
+// STTSessionUpdate changes a setting of the live session without a
+// reconnect. Today it carries only TurnSilence. An update outside the
+// server's bounds is refused as an invalid request, as any invalid control
+// frame is. One the session's session.ready did not advertise is ignored:
+// the session keeps the silences it opened with.
+type STTSessionUpdate struct {
+	Type        STTControlType  `json:"type"`
+	TurnSilence *STTTurnSilence `json:"turn_silence,omitempty"`
+}
+
+// Validate checks the frame tag and the setting it carries.
+func (c STTSessionUpdate) Validate() error {
+	if c.Type != STTControlSessionUpdate {
+		return fmt.Errorf("type: got %q, want %q", c.Type, STTControlSessionUpdate)
+	}
+	if c.TurnSilence == nil {
+		return fmt.Errorf("turn_silence: required")
+	}
+	if err := c.TurnSilence.Validate(); err != nil {
+		return fmt.Errorf("turn_silence: %w", err)
+	}
+	return nil
+}
+
+// STTTurnSilence is the silence, in milliseconds, after which a provider
+// that ends turns itself ends the caller's turn: MinMS when it is confident
+// the caller finished, MaxMS in any case. The server sets its own bounds on
+// both; this type checks only their order.
+type STTTurnSilence struct {
+	MinMS int64 `json:"min_ms"`
+	MaxMS int64 `json:"max_ms"`
+}
+
+// Validate checks that neither silence is negative and min_ms is at most
+// max_ms.
+func (s STTTurnSilence) Validate() error {
+	if s.MinMS < 0 {
+		return fmt.Errorf("min_ms: must not be negative")
+	}
+	if s.MaxMS < s.MinMS {
+		return fmt.Errorf("max_ms: must not be below min_ms")
+	}
+	return nil
+}
+
 // STTSessionReady confirms admission and reports the concrete route. It is
 // always the first event frame; the client must not send audio before it.
 type STTSessionReady struct {
@@ -453,6 +501,10 @@ type STTSessionReady struct {
 	// routed provider ends turns itself, so speech.ended frames follow.
 	// Absent means none will: the client must end turns some other way.
 	TurnEvents bool `json:"turn_events,omitempty"`
+	// TurnSilenceUpdates is true when the routed provider takes a
+	// session.update turn_silence mid-session. Absent means the server
+	// ignores one: the session keeps the silences it opened with.
+	TurnSilenceUpdates bool `json:"turn_silence_updates,omitempty"`
 }
 
 // Validate checks the frame tag, request id, and route.
