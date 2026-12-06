@@ -792,3 +792,41 @@ async def test_turn_events_are_asked_for_and_pass_only_when_granted():
     assert [(event.type, event.data) for event in events if event.type == "speech.ended"] == [
         ("speech.ended", {"audio_end_ms": 400, "received_ms": 500})
     ]
+
+
+@pytest.mark.parametrize("offered", [True, False])
+async def test_turn_silence_update_is_sent_only_when_session_ready_offers_it(offered):
+    controls = []
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        ready_frame = {
+            "type": "session.ready", "request_id": "request-fixture",
+            "route": {"provider": "fixture", "model": "fixture-model", "region": "fixture-region"},
+        }
+        if offered:
+            ready_frame["turn_silence_updates"] = True
+        await ws.send_json(ready_frame)
+        async for message in ws:
+            control = json.loads(message.data)
+            controls.append(control)
+            if control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        try:
+            session = await client.open(config(), auto_reconnect=False)
+            assert session.metadata["turn_silence_updates"] is offered
+            assert await session.update_turn_silence(1300, 3600) is offered
+            await session.finish()
+            [event async for event in session.events()]
+        finally:
+            await client.aclose()
+    updates = [control for control in controls if control["type"] == "session.update"]
+    # Not offered: nothing reaches the relay, and the stream ends as usual.
+    assert updates == ([{"type": "session.update", "turn_silence": {"min_ms": 1300, "max_ms": 3600}}] if offered else [])

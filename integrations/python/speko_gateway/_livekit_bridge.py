@@ -280,6 +280,20 @@ class LiveKitSTTStream:
         return self._session.metadata.get("turn_events") is True
 
     @property
+    def turn_silence_updates(self) -> bool:
+        """True when the relay takes turn-silence updates on this stream."""
+        return self._session.metadata.get("turn_silence_updates") is True
+
+    async def update_turn_silence(self, min_ms: int, max_ms: int) -> bool:
+        """Change the provider's end-of-turn silences on the open stream.
+        False, with nothing sent, on a session that does not offer it (a
+        local Gateway, a continuing relay stream, or an older relay)."""
+        update = getattr(self._session, "update_turn_silence", None)
+        if update is None:
+            return False
+        return bool(await update(min_ms, max_ms))
+
+    @property
     def session_id(self) -> str:
         """Gateway session identifier, exposed for profiler leg attachment."""
 

@@ -319,6 +319,8 @@ class STT(stt.STT):
         self._on_continuation = on_continuation
         self._drop_final = drop_final
         self._streams: weakref.WeakSet[stt.RecognizeStream] = weakref.WeakSet()
+        # The provider's end-of-turn silences last asked for (update_turn_silence).
+        self._turn_silence: tuple[int, int] | None = None
         self._bound_agent: Agent | None = None
         self._bound_session: AgentSession | None = None
         self._turn_binding: tuple[Any, Any, Any] | None = None
@@ -763,6 +765,7 @@ class STT(stt.STT):
                 input_timeline=native_input_timeline(self._native_input_binding) if not recognize and not manual_turns else None,
                 session_stream=self._session_stream and not recognize,
                 stt_turns=self._stt_turns and not recognize,
+                turn_silence=lambda: self._turn_silence,
             )
         else:
             bind_local_transcript(self)
@@ -776,6 +779,18 @@ class STT(stt.STT):
             )
         self._streams.add(stream)
         return stream
+
+    async def update_turn_silence(self, min_ms: int, max_ms: int) -> None:
+        """Change the silences after which the provider ends the caller's turn
+        (AssemblyAI's min_turn_silence and max_turn_silence), on every open
+        native relay request and on each one opened later. A relay or route
+        that does not offer the update keeps the silences the stream opened
+        with: nothing is sent and nothing fails."""
+        value = (int(min_ms), int(max_ms))
+        self._turn_silence = value
+        for stream in list(self._streams):
+            if isinstance(stream, NativeSpeechStream):
+                await stream._apply_turn_silence(value)
 
     def _check_native_admission(self) -> None:
         if isinstance(self._client, RelaySpeechClient) and self._native_failed:
