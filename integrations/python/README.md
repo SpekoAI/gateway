@@ -873,7 +873,7 @@ has prepared and registered for one piece of work. Use the first for a
 | `request_body` | The exact request string, at most 262144 UTF-8 bytes. It is sent untouched |
 | `work_nonce`, `input_blinder` | 64 lowercase hex characters each, from the platform |
 | `idempotency_key` | The work's original key |
-| `attempt_id` | Lowercase UUID. Required for the attempt renderings: `agent-graph/openai-responses/v2`, `agent-graph/anthropic-messages/v2`, `agent-graph-localize-say/openai-responses/v1`, `agent-graph-localize-say/anthropic-messages/v1`, `agent-graph-collect-ahead/openai-responses/v1` and `agent-graph-collect-ahead/anthropic-messages/v1`. Refused for other renderings |
+| `attempt_id` | Lowercase UUID. Required for the attempt renderings: `agent-graph/openai-responses/v2`, `agent-graph/anthropic-messages/v2`, `agent-graph-localize-say/openai-responses/v1`, `agent-graph-localize-say/anthropic-messages/v1`, `agent-graph-collect-ahead/openai-responses/v1`, `agent-graph-collect-ahead/anthropic-messages/v1`, and the chat-completions bodies `agent-graph/chat-completions/v1`, `agent-graph-localize-say/chat-completions/v1` and `agent-graph-collect-ahead/chat-completions/v1`. Refused for other renderings |
 
 - Each call makes one `POST /v1/llm/responses` with
   `Speko-Client-Session-ID`. Invalid input is refused before any HTTP
@@ -899,7 +899,7 @@ has prepared and registered for one piece of work. Use the first for a
   instance, build a new instance only once the platform has decided how to
   recover.
 - A retry of registered work must reuse the original work, input and key.
-  For the `v2` renderings, do not reuse an attempt ID after cancellation, a
+  For the attempt renderings, do not reuse an attempt ID after cancellation, a
   restart or an uncertain send, and do not use it as the idempotency key.
 - Keep credentials, `input_blinder`, `attempt_id` and registered request
   bodies in memory only. Do not log or store them.

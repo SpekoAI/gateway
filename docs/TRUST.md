@@ -336,7 +336,12 @@ authentication is in the adapter source and tests under `providers/`.
   its own contract in `relayapi`.
 - The Python integration's `LLM` class is a client of the Router. When it is
   used, prompts and conversation history travel to the Router, authenticated
-  with the Speko API key.
+  with the Speko API key. A graph worker's registered request (`RelayLLMClient`
+  registered responses) sends the Router the prepared provider body with its
+  work nonce, input blinder, rendering name and, for the attempt renderings
+  (OpenAI Responses, Anthropic Messages and chat-completions graph bodies),
+  the invocation's attempt ID. The Router verifies them and forwards only the
+  prepared body to the provider.
 - Timing events are an observability foundation, not distributed tracing
   across every application component.
 - Process memory is not a hardware security boundary. Run the image with
