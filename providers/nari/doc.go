@@ -32,6 +32,13 @@
 //     caller commit can yield several items. Each item then streams
 //     transcript.partial (each replaces the item's previous hypothesis) and
 //     ends with one transcript.completed carrying the final text.
+//   - turn_detection {"type":"server_vad"} (docs transcripts-and-turn-detection)
+//     makes the service end utterances on silence: speech_started, then
+//     speech_stopped{audio_end_ms} on the connection's cumulative audio
+//     timeline, then committed (commit_reason "vad") and the item's
+//     transcript.completed. The adapter runs it only when the relay granted
+//     turn events (runtime.AdapterRequest.TurnEvents) and then sends each VAD
+//     turn's speech.ended after its final; otherwise turn_detection is null.
 //   - Errors are {"type":"error","error":{code,message,requestId}} with
 //     UPPER_SNAKE codes, sent before the close frame when the service can.
 //     The HTTP endpoint answers {"error":{code,message,requestId}}.

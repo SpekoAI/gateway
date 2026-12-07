@@ -187,8 +187,10 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		drainTimeout: a.closeDrainTimeout,
 		requestID:    requestID,
 		openItems:    map[string]struct{}{},
+		turnEvents:   request.TurnEvents,
+		itemEnds:     map[string]*int64{},
 	}
-	if err := stream.writeJSON(ctx, sessionConfigure(model, request.Options.Language)); err != nil {
+	if err := stream.writeJSON(ctx, sessionConfigure(model, request.Options.Language, request.TurnEvents)); err != nil {
 		_ = stream.abort()
 		return nil, err
 	}
@@ -228,8 +230,14 @@ func (a *STTAdapter) realtimeEndpoint(raw string) (string, error) {
 
 // sessionConfigure is the first client frame. turn_detection is explicitly
 // null, never omitted: the runtime owns turn boundaries and commits each one.
-func sessionConfigure(model, language string) map[string]any {
-	session := map[string]any{"model": model, "turn_detection": nil}
+// A session granted turn events runs Nari's server VAD at its defaults, as
+// legacy did, so Nari ends the turns itself.
+func sessionConfigure(model, language string, turnEvents bool) map[string]any {
+	var turnDetection any
+	if turnEvents {
+		turnDetection = map[string]any{"type": "server_vad"}
+	}
+	session := map[string]any{"model": model, "turn_detection": turnDetection}
 	if code := languageCode(language); code != "" {
 		session["language"] = code
 	}
@@ -287,6 +295,13 @@ type sttStream struct {
 	// drainErr is set when Close gives up on finals still owed. The reader
 	// reports it: only the reader may send once it can close the events.
 	drainErr *runtimepkg.ProviderError
+	// turnEvents runs the server VAD. Its speech_stopped is held (stopped,
+	// stoppedEnd) until the commit that follows names the item, and the
+	// item's end (itemEnds) goes out as speech.ended after the item's final.
+	turnEvents bool
+	stopped    bool
+	stoppedEnd *int64
+	itemEnds   map[string]*int64
 
 	terminalMu  sync.Mutex
 	terminalErr error
@@ -528,6 +543,7 @@ type serverMessage struct {
 	Transcript   string          `json:"transcript"`
 	Language     string          `json:"language"`
 	CommitReason string          `json:"commit_reason"`
+	AudioEndMS   *int64          `json:"audio_end_ms"`
 	Usage        json.RawMessage `json:"usage"`
 	Session      *struct {
 		ID string `json:"id"`
@@ -564,13 +580,26 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 			s.stateMu.Unlock()
 		}
 		s.settleSetup(nil)
+	case "input_audio_buffer.speech_stopped":
+		if s.turnEvents {
+			s.stateMu.Lock()
+			s.stopped, s.stoppedEnd = true, message.AudioEndMS
+			s.stateMu.Unlock()
+		}
 	case "input_audio_buffer.committed":
 		s.stateMu.Lock()
-		if message.CommitReason != "max_duration" && s.pendingCommits > 0 {
+		// The service's own commits (duration cap, VAD) answer no commit of ours.
+		if message.CommitReason != "max_duration" && message.CommitReason != "vad" && s.pendingCommits > 0 {
 			s.pendingCommits--
 		}
 		if message.ItemID != "" {
 			s.openItems[message.ItemID] = struct{}{}
+			// The commit after speech_stopped closes the turn that stopped;
+			// a duration-cap split mid-speech does not.
+			if s.stopped && message.CommitReason != "max_duration" {
+				s.itemEnds[message.ItemID] = s.stoppedEnd
+				s.stopped, s.stoppedEnd = false, nil
+			}
 		}
 		s.stateMu.Unlock()
 		s.poke()
@@ -601,12 +630,25 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 		// item, and it is the evidence a caller needs to tell silence from loss.
 		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventTranscriptFinal, Data: s.transcriptData(message, strings.TrimSpace(message.Transcript), true), Extensions: extension(raw)})
 		s.stateMu.Lock()
+		end, ended := s.itemEnds[message.ItemID]
+		delete(s.itemEnds, message.ItemID)
+		s.stateMu.Unlock()
+		if ended {
+			// Nari's end of turn, after the turn's final, at speech_stopped's
+			// position on the connection's audio timeline.
+			data := map[string]any{"item_id": message.ItemID, "reason": "vad"}
+			if end != nil {
+				data["audio_end_ms"] = *end
+			}
+			s.emit(runtimepkg.ProviderEvent{Type: protocol.EventSpeechEnded, Data: marshalData(data)})
+		}
+		s.stateMu.Lock()
 		delete(s.openItems, message.ItemID)
 		s.stateMu.Unlock()
 		s.poke()
 	case "error":
 		s.fail(providerError("Nari STT reported an error", message.Error, 0, raw))
-	case "transcript.words", "session.updated", "input_audio_buffer.cleared":
+	case "transcript.words", "session.updated", "input_audio_buffer.cleared", "input_audio_buffer.speech_started":
 		// Documented events with no canonical counterpart for this session
 		// shape; word timings are never requested.
 	default:
