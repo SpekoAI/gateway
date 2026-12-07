@@ -891,3 +891,80 @@ func TestTTSLiveWireEndsWithDoneSentinel(t *testing.T) {
 		t.Fatalf("audio.done billing = %+v, want the complete usage from speech.audio.done", event.Billing)
 	}
 }
+
+// A caller that sends its next text as soon as it reads audio.done must not
+// find the finished utterance still in flight. Holding the body's Close keeps
+// the reader's deferred cleanup from running, so the test fails if the slot is
+// freed only there, after audio.done. Both arms: SSE (gpt-4o-mini-tts) and
+// raw audio (tts-1).
+func TestTTSTextAppendedRightAfterAudioDoneIsAccepted(t *testing.T) {
+	t.Parallel()
+	for _, model := range []string{"gpt-4o-mini-tts", "tts-1"} {
+		t.Run(model, func(t *testing.T) {
+			t.Parallel()
+			server := newSpeechServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				if model == "tts-1" {
+					_, _ = w.Write([]byte{1, 2, 3, 4})
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, `data: {"type":"speech.audio.delta","audio":"`+base64.StdEncoding.EncodeToString([]byte{1, 2, 3, 4})+`"}`+"\n\n")
+				_, _ = io.WriteString(w, `data: {"type":"speech.audio.done","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`+"\n\n")
+			})
+			defer server.Close()
+			release := make(chan struct{})
+			stream := openTTS(t, server.URL, func(config *TTSConfig) {
+				config.HTTPClient = &http.Client{Transport: heldCloseTransport{release: release}}
+			}, func(request *runtimepkg.AdapterRequest) { request.Plan.Route.Model = model })
+			defer func() { _ = stream.Abort(context.Background()) }()
+			defer close(release)
+			if err := stream.AppendText(context.Background(), "Hello"); err != nil {
+				t.Fatal(err)
+			}
+			if err := stream.CommitText(context.Background()); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			for {
+				select {
+				case event, ok := <-stream.Events():
+					if !ok || event.Err != nil {
+						t.Fatalf("no audio.done: %v", event.Err)
+					}
+					if event.Type != protocol.EventAudioDone {
+						continue
+					}
+					// The reader's deferred cleanup is still blocked in Close.
+					if err := stream.AppendText(context.Background(), "next"); err != nil {
+						t.Fatalf("AppendText right after audio.done: %v", err)
+					}
+					return
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for audio.done")
+				}
+			}
+		})
+	}
+}
+
+// heldCloseTransport hands out response bodies whose Close blocks until
+// release is closed, holding the reader's deferred cleanup.
+type heldCloseTransport struct{ release <-chan struct{} }
+
+func (h heldCloseTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := http.DefaultTransport.RoundTrip(request)
+	if err != nil {
+		return nil, err
+	}
+	response.Body = heldCloseBody{ReadCloser: response.Body, release: h.release}
+	return response, nil
+}
+
+type heldCloseBody struct {
+	io.ReadCloser
+	release <-chan struct{}
+}
+
+func (b heldCloseBody) Close() error {
+	<-b.release
+	return b.ReadCloser.Close()
+}
