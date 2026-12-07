@@ -567,3 +567,46 @@ func TestTurnEventsRunServerVADAndEndEachTurnAfterItsFinal(t *testing.T) {
 		t.Fatalf("events:\n got %s\nwant %s", strings.Join(got, "|"), want)
 	}
 }
+
+// Nari may complete a duration-cap split after the VAD item that ends the
+// turn: the end waits for the earlier item's final.
+func TestTurnEventsEndWaitsForAnEarlierItemCompletedLate(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t)
+	fake.onAppend = []string{
+		`{"type":"input_audio_buffer.committed","item_id":"first","commit_reason":"max_duration"}`,
+		`{"type":"input_audio_buffer.speech_stopped","audio_end_ms":37200}`,
+		`{"type":"input_audio_buffer.committed","item_id":"second","previous_item_id":"first","commit_reason":"vad"}`,
+		`{"type":"transcript.completed","item_id":"second","transcript":"second half","commit_reason":"vad"}`,
+		`{"type":"transcript.completed","item_id":"first","transcript":"first half","commit_reason":"max_duration"}`,
+	}
+	fake.onCommit = []string{`{"type":"input_audio_buffer.commit_empty"}`}
+	request := sttRequest(fake.endpoint())
+	request.TurnEvents = true
+	stream, err := newTestSTT(t, fake).Open(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.(runtimepkg.AbortingProviderStream).Abort(context.Background()) })
+	if err := stream.WriteAudio(context.Background(), make([]byte, 3_200)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := stream.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, event := range drain(t, stream) {
+		var data map[string]any
+		_ = json.Unmarshal(event.Data, &data)
+		switch event.Type {
+		case protocol.EventTranscriptFinal:
+			got = append(got, "final:"+data["text"].(string))
+		case protocol.EventSpeechEnded:
+			got = append(got, "ended:"+data["item_id"].(string))
+		}
+	}
+	if want := "final:second half|final:first half|ended:second"; strings.Join(got, "|") != want {
+		t.Fatalf("events:\n got %s\nwant %s", strings.Join(got, "|"), want)
+	}
+}
