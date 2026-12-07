@@ -899,7 +899,7 @@ has prepared and registered for one piece of work. Use the first for a
   instance, build a new instance only once the platform has decided how to
   recover.
 - A retry of registered work must reuse the original work, input and key.
-  For the `v2` renderings, do not reuse an attempt ID after cancellation, a
+  For the attempt renderings, do not reuse an attempt ID after cancellation, a
   restart or an uncertain send, and do not use it as the idempotency key.
 - Keep credentials, `input_blinder`, `attempt_id` and registered request
   bodies in memory only. Do not log or store them.
