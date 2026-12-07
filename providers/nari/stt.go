@@ -188,7 +188,6 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		requestID:    requestID,
 		openItems:    map[string]struct{}{},
 		turnEvents:   request.TurnEvents,
-		itemSeq:      map[string]int{},
 	}
 	if err := stream.writeJSON(ctx, sessionConfigure(model, request.Options.Language, request.TurnEvents)); err != nil {
 		_ = stream.abort()
@@ -296,16 +295,13 @@ type sttStream struct {
 	// reports it: only the reader may send once it can close the events.
 	drainErr *runtimepkg.ProviderError
 	// turnEvents runs the server VAD. Its speech_stopped is held (stopped,
-	// stoppedEnd) until the commit that follows names the item. The end then
-	// waits in ends until that item and every item committed before it
-	// (itemSeq: commit order of items still owed a final) have their finals,
-	// since Nari may complete items out of commit order.
+	// stoppedEnd) until the commit that follows names the item. Nari may
+	// complete items out of commit order, so committed items wait in queue
+	// and their finals, each turn's end after its last, go out in commit order.
 	turnEvents bool
 	stopped    bool
 	stoppedEnd *int64
-	commitSeq  int
-	itemSeq    map[string]int
-	ends       []heldEnd
+	queue      []*turnItem
 
 	terminalMu  sync.Mutex
 	terminalErr error
@@ -601,12 +597,12 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 			// The commit after speech_stopped closes the turn that stopped;
 			// a duration-cap split mid-speech does not.
 			if s.turnEvents {
-				s.commitSeq++
-				s.itemSeq[message.ItemID] = s.commitSeq
+				item := &turnItem{itemID: message.ItemID}
 				if s.stopped && message.CommitReason != "max_duration" {
-					s.ends = append(s.ends, heldEnd{seq: s.commitSeq, itemID: message.ItemID, audioEndMS: s.stoppedEnd})
+					item.ended, item.audioEndMS = true, s.stoppedEnd
 					s.stopped, s.stoppedEnd = false, nil
 				}
+				s.queue = append(s.queue, item)
 			}
 		}
 		s.stateMu.Unlock()
@@ -636,18 +632,15 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 	case "transcript.completed":
 		// An empty final is still emitted: silence legitimately completes an
 		// item, and it is the evidence a caller needs to tell silence from loss.
-		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventTranscriptFinal, Data: s.transcriptData(message, strings.TrimSpace(message.Transcript), true), Extensions: extension(raw)})
-		for _, end := range s.completeItem(message.ItemID) {
-			// Nari's end of turn, after the turn's finals, at speech_stopped's
-			// position on the connection's audio timeline.
-			data := map[string]any{"item_id": end.itemID, "reason": "vad"}
-			if end.audioEndMS != nil {
-				data["audio_end_ms"] = *end.audioEndMS
-			}
-			s.emit(runtimepkg.ProviderEvent{Type: protocol.EventSpeechEnded, Data: marshalData(data)})
+		final := runtimepkg.ProviderEvent{Type: protocol.EventTranscriptFinal, Data: s.transcriptData(message, strings.TrimSpace(message.Transcript), true), Extensions: extension(raw)}
+		events, done := s.completeItem(message.ItemID, final)
+		for _, event := range events {
+			s.emit(event)
 		}
 		s.stateMu.Lock()
-		delete(s.openItems, message.ItemID)
+		for _, itemID := range done {
+			delete(s.openItems, itemID)
+		}
 		s.stateMu.Unlock()
 		s.poke()
 	case "error":
@@ -663,36 +656,50 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 	}
 }
 
-// heldEnd is a VAD turn's end waiting for the finals before it.
-type heldEnd struct {
-	seq        int
+// turnItem is a committed item of a turn-events session, waiting for its
+// final and for the items committed before it.
+type turnItem struct {
 	itemID     string
+	ended      bool
 	audioEndMS *int64
+	final      *runtimepkg.ProviderEvent
 }
 
-// completeItem records an item's final and returns, in order, the held ends
-// whose item and every earlier-committed item now have their finals.
-func (s *sttStream) completeItem(itemID string) []heldEnd {
+// completeItem records an item's final and returns the events to send now,
+// with the items they finish. Without turn events, or for an item no commit
+// announced, that is the final alone. Otherwise it is every leading queued
+// item that has its final, in commit order, each VAD turn's speech.ended
+// after its final, at speech_stopped's position on the connection's audio
+// timeline.
+func (s *sttStream) completeItem(itemID string, final runtimepkg.ProviderEvent) ([]runtimepkg.ProviderEvent, []string) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	delete(s.itemSeq, itemID)
-	ready := 0
-	for _, end := range s.ends {
-		owed := false
-		for _, seq := range s.itemSeq {
-			if seq <= end.seq {
-				owed = true
-				break
-			}
-		}
-		if owed {
+	queued := false
+	for _, item := range s.queue {
+		if item.itemID == itemID && item.final == nil {
+			item.final, queued = &final, true
 			break
 		}
-		ready++
 	}
-	out := s.ends[:ready:ready]
-	s.ends = s.ends[ready:]
-	return out
+	if !queued {
+		return []runtimepkg.ProviderEvent{final}, []string{itemID}
+	}
+	var events []runtimepkg.ProviderEvent
+	var done []string
+	for len(s.queue) > 0 && s.queue[0].final != nil {
+		item := s.queue[0]
+		s.queue = s.queue[1:]
+		events = append(events, *item.final)
+		done = append(done, item.itemID)
+		if item.ended {
+			data := map[string]any{"item_id": item.itemID, "reason": "vad"}
+			if item.audioEndMS != nil {
+				data["audio_end_ms"] = *item.audioEndMS
+			}
+			events = append(events, runtimepkg.ProviderEvent{Type: protocol.EventSpeechEnded, Data: marshalData(data)})
+		}
+	}
+	return events, done
 }
 
 func (s *sttStream) baseData() map[string]any {
