@@ -187,6 +187,11 @@ type AdapterRequest struct {
 	// attempt. It is set only for managed provider-direct plans; BYOK and relay
 	// credentials are permanent keys an adapter can simply reuse.
 	RefreshCredential CredentialRefresher
+	// TurnEvents is set by a relay that granted the session the provider's own
+	// end of turn (relayapi turn_events). An adapter whose provider ends turns
+	// only in a mode it otherwise keeps off (Nari's server VAD) turns that mode
+	// on and sends protocol.EventSpeechEnded; every other adapter ignores it.
+	TurnEvents bool
 }
 
 // AudioDeliveryMode describes the cadence of audio supplied to an adapter.

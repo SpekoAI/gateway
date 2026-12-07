@@ -510,3 +510,147 @@ func TestCloseReasonCarriesTheErrorCode(t *testing.T) {
 		t.Fatalf("failures = %#v, want the close reason's classification and code", failures)
 	}
 }
+
+// A session granted turn events runs Nari's server VAD, and each VAD turn's
+// end follows its final at speech_stopped's position. A duration-cap split
+// mid-speech is no end of turn.
+func TestTurnEventsRunServerVADAndEndEachTurnAfterItsFinal(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t)
+	fake.onAppend = []string{
+		`{"type":"input_audio_buffer.speech_started","audio_start_ms":100,"item_id":"long"}`,
+		`{"type":"input_audio_buffer.committed","item_id":"long","commit_reason":"max_duration"}`,
+		`{"type":"transcript.completed","item_id":"long","transcript":"first part","commit_reason":"max_duration"}`,
+		`{"type":"transcript.partial","item_id":"a","transcript":"and the","revision":1}`,
+		`{"type":"input_audio_buffer.speech_stopped","audio_end_ms":37200,"item_id":"a"}`,
+		`{"type":"input_audio_buffer.committed","item_id":"a","previous_item_id":"long","commit_reason":"vad"}`,
+		`{"type":"transcript.completed","item_id":"a","transcript":"and the rest","commit_reason":"vad"}`,
+	}
+	fake.onCommit = []string{`{"type":"input_audio_buffer.commit_empty"}`}
+	request := sttRequest(fake.endpoint())
+	request.TurnEvents = true
+	stream, err := newTestSTT(t, fake).Open(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.(runtimepkg.AbortingProviderStream).Abort(context.Background()) })
+	fake.mu.Lock()
+	session, _ := fake.configure["session"].(map[string]any)
+	fake.mu.Unlock()
+	if detection, _ := session["turn_detection"].(map[string]any); detection["type"] != "server_vad" || len(detection) != 1 {
+		t.Fatalf("turn_detection = %#v, want server_vad at its defaults", session["turn_detection"])
+	}
+	if err := stream.WriteAudio(context.Background(), make([]byte, 3_200)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := stream.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, event := range drain(t, stream) {
+		if event.Err != nil {
+			t.Fatalf("unexpected error event: %v", event.Err)
+		}
+		var data map[string]any
+		_ = json.Unmarshal(event.Data, &data)
+		switch event.Type {
+		case protocol.EventTranscriptFinal:
+			got = append(got, "final:"+data["text"].(string))
+		case protocol.EventSpeechEnded:
+			ended, _ := json.Marshal(data)
+			got = append(got, "ended:"+string(ended))
+		}
+	}
+	want := `final:first part|final:and the rest|ended:{"audio_end_ms":37200,"item_id":"a","reason":"vad"}`
+	if strings.Join(got, "|") != want {
+		t.Fatalf("events:\n got %s\nwant %s", strings.Join(got, "|"), want)
+	}
+}
+
+// Nari may complete a duration-cap split after the VAD item that ends the
+// turn: finals go out in commit order, and the end after both.
+func TestTurnEventsEndWaitsForAnEarlierItemCompletedLate(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t)
+	fake.onAppend = []string{
+		`{"type":"input_audio_buffer.committed","item_id":"first","commit_reason":"max_duration"}`,
+		`{"type":"input_audio_buffer.speech_stopped","audio_end_ms":37200}`,
+		`{"type":"input_audio_buffer.committed","item_id":"second","previous_item_id":"first","commit_reason":"vad"}`,
+		`{"type":"transcript.completed","item_id":"second","transcript":"second half","commit_reason":"vad"}`,
+		`{"type":"transcript.completed","item_id":"first","transcript":"first half","commit_reason":"max_duration"}`,
+	}
+	fake.onCommit = []string{`{"type":"input_audio_buffer.commit_empty"}`}
+	request := sttRequest(fake.endpoint())
+	request.TurnEvents = true
+	stream, err := newTestSTT(t, fake).Open(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.(runtimepkg.AbortingProviderStream).Abort(context.Background()) })
+	if err := stream.WriteAudio(context.Background(), make([]byte, 3_200)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := stream.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, event := range drain(t, stream) {
+		var data map[string]any
+		_ = json.Unmarshal(event.Data, &data)
+		switch event.Type {
+		case protocol.EventTranscriptFinal:
+			got = append(got, "final:"+data["text"].(string))
+		case protocol.EventSpeechEnded:
+			got = append(got, "ended:"+data["item_id"].(string))
+		}
+	}
+	if want := "final:first half|final:second half|ended:second"; strings.Join(got, "|") != want {
+		t.Fatalf("events:\n got %s\nwant %s", strings.Join(got, "|"), want)
+	}
+}
+
+// Two VAD turns that Nari completes in reverse keep their own words: each
+// final and its end go out in commit order.
+func TestTurnEventsKeepEachTurnsFinalBeforeItsEnd(t *testing.T) {
+	t.Parallel()
+	fake := newFakeRealtime(t)
+	fake.onAppend = []string{
+		`{"type":"input_audio_buffer.speech_stopped","audio_end_ms":1000}`,
+		`{"type":"input_audio_buffer.committed","item_id":"a","commit_reason":"vad"}`,
+		`{"type":"input_audio_buffer.speech_stopped","audio_end_ms":2000}`,
+		`{"type":"input_audio_buffer.committed","item_id":"b","previous_item_id":"a","commit_reason":"vad"}`,
+		`{"type":"transcript.completed","item_id":"b","transcript":"second","commit_reason":"vad"}`,
+		`{"type":"transcript.completed","item_id":"a","transcript":"first","commit_reason":"vad"}`,
+	}
+	fake.onCommit = []string{`{"type":"input_audio_buffer.commit_empty"}`}
+	request := sttRequest(fake.endpoint())
+	request.TurnEvents = true
+	stream, err := newTestSTT(t, fake).Open(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.(runtimepkg.AbortingProviderStream).Abort(context.Background()) })
+	if err := stream.WriteAudio(context.Background(), make([]byte, 3_200)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := stream.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, event := range drain(t, stream) {
+		var data map[string]any
+		_ = json.Unmarshal(event.Data, &data)
+		switch event.Type {
+		case protocol.EventTranscriptFinal:
+			got = append(got, "final:"+data["text"].(string))
+		case protocol.EventSpeechEnded:
+			got = append(got, "ended:"+data["item_id"].(string))
+		}
+	}
+	if want := "final:first|ended:a|final:second|ended:b"; strings.Join(got, "|") != want {
+		t.Fatalf("events:\n got %s\nwant %s", strings.Join(got, "|"), want)
+	}
+}
