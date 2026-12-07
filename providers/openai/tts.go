@@ -385,7 +385,10 @@ type ttsStream struct {
 	closed  bool
 	pending strings.Builder
 	// utteranceID is non-empty exactly while one HTTP request is in flight.
-	utteranceID   string
+	utteranceID string
+	// freed: the request has sent its last audio and the next utterance may
+	// start, while its reader still unwinds (freeSlot).
+	freed         bool
 	requestCancel context.CancelFunc
 	requestDone   chan struct{}
 	canceled      bool
@@ -413,7 +416,7 @@ func (s *ttsStream) AppendText(_ context.Context, text string) error {
 	if s.closed {
 		return runtimepkg.ErrSessionClosed
 	}
-	if s.utteranceID != "" {
+	if s.utteranceID != "" && !s.freed {
 		return errors.New("openai tts previous utterance has not completed")
 	}
 	// The documented limit is on characters, so it is counted in runes rather
@@ -565,7 +568,7 @@ func (s *ttsStream) beginUtterance() (string, string, context.Context, context.C
 	if s.closed {
 		return "", "", nil, nil, nil, runtimepkg.ErrSessionClosed
 	}
-	if s.utteranceID != "" {
+	if s.utteranceID != "" && !s.freed {
 		return "", "", nil, nil, nil, errors.New("openai tts previous utterance has not completed")
 	}
 	text := s.pending.String()
@@ -583,6 +586,7 @@ func (s *ttsStream) beginUtterance() (string, string, context.Context, context.C
 	s.requestCancel = requestCancel
 	s.requestDone = done
 	s.canceled = false
+	s.freed = false
 	return utteranceID, text, requestCtx, requestCancel, done, nil
 }
 
@@ -603,6 +607,18 @@ func (s *ttsStream) finishUtterance(utteranceID string) {
 	s.utteranceID = ""
 	s.requestCancel = nil
 	s.requestDone = nil
+}
+
+// freeSlot lets the next utterance start once this one has sent its last
+// audio: a caller that answers audio.done with its next text must not find
+// this request still in flight while its reader unwinds. The request's cancel
+// stays reachable until finishUtterance, or until the next utterance begins.
+func (s *ttsStream) freeSlot(utteranceID string) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.utteranceID == utteranceID {
+		s.freed = true
+	}
 }
 
 func (s *ttsStream) wasCanceled() bool {
@@ -689,6 +705,7 @@ func (s *ttsStream) readResponse(utteranceID string, response *http.Response, re
 		}})
 		return
 	}
+	s.freeSlot(utteranceID)
 	s.emit(runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: ttsUtteranceData(utteranceID)})
 }
 
@@ -763,6 +780,7 @@ func (s *ttsStream) readEventStream(utteranceID string, body io.Reader) {
 	// A stream that produced audio but no `speech.audio.done` carries no usage,
 	// so the observation stays incomplete and the charge is withheld rather
 	// than estimated from the audio that did arrive.
+	s.freeSlot(utteranceID)
 	s.emit(runtimepkg.ProviderEvent{
 		Type:    protocol.EventAudioDone,
 		Data:    ttsUtteranceData(utteranceID),
