@@ -31,7 +31,8 @@ _DEFAULT_RELAY_URL = "https://router.speko.dev"
 _TERMINAL_EVENTS = {"response.completed", "error"}
 _REGISTERED_RESPONSE_LIMIT = 1024 * 1024
 # Renderings sent with a claimed attempt id (contracts graph-model-request-binding.md): every
-# cursor-v2 graph request, and cursor v3's localized say line and collect-ahead capture.
+# cursor-v2 graph request, and cursor v3's localized say line and collect-ahead capture, as
+# OpenAI Responses, Anthropic Messages or chat-completions bodies.
 _ATTEMPT_RENDERINGS = {
     "agent-graph/openai-responses/v2",
     "agent-graph/anthropic-messages/v2",
@@ -39,6 +40,9 @@ _ATTEMPT_RENDERINGS = {
     "agent-graph-localize-say/anthropic-messages/v1",
     "agent-graph-collect-ahead/openai-responses/v1",
     "agent-graph-collect-ahead/anthropic-messages/v1",
+    "agent-graph/chat-completions/v1",
+    "agent-graph-localize-say/chat-completions/v1",
+    "agent-graph-collect-ahead/chat-completions/v1",
 }
 _REGISTERED_EVENTS = {
     "response.created",

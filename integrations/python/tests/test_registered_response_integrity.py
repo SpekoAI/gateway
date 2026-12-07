@@ -33,6 +33,9 @@ def arguments(stream=False):
         "agent-graph-localize-say/anthropic-messages/v1",
         "agent-graph-collect-ahead/openai-responses/v1",
         "agent-graph-collect-ahead/anthropic-messages/v1",
+        "agent-graph/chat-completions/v1",
+        "agent-graph-localize-say/chat-completions/v1",
+        "agent-graph-collect-ahead/chat-completions/v1",
     ],
 )
 async def test_registered_attempt_metadata_keeps_original_body_work_identity_and_one_post(
@@ -95,8 +98,11 @@ async def test_registered_attempt_metadata_keeps_original_body_work_identity_and
         ATTEMPT + "," + ATTEMPT,
     ],
 )
+@pytest.mark.parametrize(
+    "rendering", ["agent-graph/openai-responses/v2", "agent-graph/chat-completions/v1"]
+)
 async def test_registered_v2_refuses_missing_or_malformed_attempt_before_http(
-    stream, attempt
+    stream, attempt, rendering
 ):
     seen = []
 
@@ -106,7 +112,7 @@ async def test_registered_v2_refuses_missing_or_malformed_attempt_before_http(
 
     values = {
         **arguments(stream),
-        "rendering": "agent-graph/openai-responses/v2",
+        "rendering": rendering,
         "attempt_id": attempt,
     }
     async with peer(handler) as client:
