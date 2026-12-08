@@ -44,6 +44,12 @@ func TestBytesTTSPreparedWire(t *testing.T) {
 		t.Run(model, func(t *testing.T) {
 			const line = "  [laughs] Hé & <漢> 🙂\n"
 			dialogue := ServesModel(model)
+			language, wireLanguage := "nb-NO", "no"
+			if model == "eleven_flash_v2" || model == "eleven_v4" {
+				language, wireLanguage = "nor-NO", ""
+			} else if model == "eleven_multilingual_v2" {
+				wireLanguage = ""
+			}
 			base, path := bytesSpeechPath, bytesSpeechPath+"/frozen-voice/stream"
 			if dialogue {
 				base, path = bytesDialoguePath, bytesDialoguePath
@@ -55,18 +61,14 @@ func TestBytesTTSPreparedWire(t *testing.T) {
 				}
 				if dialogue {
 					var body bytesDialogueBody
-					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != model || body.Language != "no" ||
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != model || body.Language != wireLanguage ||
 						len(body.Inputs) != 1 || body.Inputs[0].Text != line || body.Inputs[0].Voice != "frozen-voice" ||
 						len(body.Settings) != 1 || body.Settings["stability"] != 0.5 {
 						t.Errorf("unexpected dialogue input: %+v, %v", body, err)
 					}
 				} else {
-					language := "no"
-					if model == "eleven_multilingual_v2" {
-						language = ""
-					}
 					var body bytesSpeechBody
-					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != model || body.Language != language || body.Text != line ||
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != model || body.Language != wireLanguage || body.Text != line ||
 						len(body.VoiceSettings) != 2 || body.VoiceSettings["stability"] != 0.5 || body.VoiceSettings["speed"] != 1.1 {
 						t.Errorf("unexpected speech input: %+v, %v", body, err)
 					}
@@ -79,6 +81,7 @@ func TestBytesTTSPreparedWire(t *testing.T) {
 			defer server.Close()
 			adapter := bytesTestAdapter(t, server)
 			request := bytesTestRequest(model, server.URL+base)
+			request.Options.Language = language
 			settings := map[string]any{"stability": 0.5}
 			if !dialogue {
 				settings["speed"] = 1.1

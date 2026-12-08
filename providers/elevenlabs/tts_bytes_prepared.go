@@ -98,8 +98,10 @@ func (a *BytesTTSAdapter) PrepareInput(request runtimepkg.AdapterRequest, text s
 		return nil, err
 	}
 	language := ttsLanguageCode(request.Options.Language)
-	if model == "eleven_multilingual_v2" {
-		language = "" // This model detects language from the full input.
+	if len(language) != 2 || model == "eleven_multilingual_v2" {
+		// The legacy HTTP path lets the vendor detect three-letter hints.
+		// Multilingual v2 detects language from the full input.
+		language = ""
 	}
 	var payload []byte
 	if ServesModel(model) {
