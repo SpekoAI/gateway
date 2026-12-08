@@ -367,6 +367,18 @@ provider operation.
 - Incomplete audio leaves incomplete billing evidence.
 - Caller cancellation interrupts a request stalled on response headers.
 
+### ElevenLabs whole-input speech
+
+- The relay prepares an immutable copy of the vendor JSON and verifies the
+  transcript before dispatch. A granted speech request makes one POST to the
+  configured ElevenLabs speech or dialogue endpoint, with its key in the
+  `xi-api-key` header. Redirects are refused.
+- The adapter emits raw mono PCM as it arrives. A framed, complete HTTP audio
+  response with whole PCM samples yields the character count of the actual
+  vendor payload. An incomplete response leaves the quantity unknown. The
+  report may carry the request ID from the vendor's headers for audit.
+- Usage evidence carries neither the payload nor the voice ID.
+
 ### Hamsa speech
 
 - Realtime transcription sends the API key in the `X-Api-Key` header, never
