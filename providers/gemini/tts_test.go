@@ -906,3 +906,53 @@ func requestDoneOf(provider runtimepkg.ProviderStream) chan struct{} {
 	defer tts.stateMu.Unlock()
 	return tts.requestDone
 }
+
+func TestPreparedTTSPreservesTheTranscriptAndExistingTokenReport(t *testing.T) {
+	const line = "  Hé 漢🙂  "
+	const style = "Speak softly."
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Contents []struct {
+				Parts []struct {
+					Text           string
+					SpeechMetadata struct{ Style string }
+				}
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Contents) != 1 ||
+			len(body.Contents[0].Parts) != 1 || body.Contents[0].Parts[0].Text != line ||
+			body.Contents[0].Parts[0].SpeechMetadata.Style != style || r.URL.RawQuery != "alt=sse" {
+			t.Errorf("wrong Gemini payload: %+v, %v", body, err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseFrame(t, []byte{1, 2}, ""))
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":7,\"candidatesTokensDetails\":[{\"modality\":\"AUDIO\",\"tokenCount\":7}]}}\n\n")
+	}))
+	t.Cleanup(server.Close)
+	adapter, err := NewTTS(TTSConfig{AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ttsAdapterRequest(server.URL+"/v1beta/models", TTSModelFlash38, "Aoede")
+	request.Options.TTS = &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{"gemini": {"instructions": style}}}
+	prepared, err := adapter.PrepareInput(request, line)
+	if err != nil || prepared.Text() != line {
+		t.Fatalf("prepare: %v", err)
+	}
+	stream, err := adapter.OpenPrepared(context.Background(), request, prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.(runtimepkg.AbortingProviderStream).Abort(context.Background()) })
+	for {
+		event := ttsEventWithin(t, stream.Events())
+		if event.Type != protocol.EventAudioDone {
+			continue
+		}
+		if event.Billing == nil || !event.Billing.Complete || event.Billing.Mode != "streaming" ||
+			event.Billing.Quantities["input_tokens"] != 3000 || event.Billing.Quantities["output_audio_tokens"] != 7000 {
+			t.Fatalf("wrong final Gemini report: %+v", event.Billing)
+		}
+		return
+	}
+}

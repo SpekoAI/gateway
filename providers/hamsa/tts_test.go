@@ -520,3 +520,37 @@ func TestShortTextBodyIsARejectionNotAudio(t *testing.T) {
 		return
 	}
 }
+
+func TestPreparedTTSUsesTheExactPayloadAndExistingDurationReport(t *testing.T) {
+	const line = "  مرحبًا مجددًا 🙂  "
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body speechRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Text != line || body.Speaker != "fixture" {
+			t.Errorf("unexpected payload: %+v, %v", body, err)
+		}
+		w.Header().Set("Content-Type", "audio/pcm")
+		w.Header().Set("X-Request-Id", "prepared-fixture")
+		_, _ = w.Write([]byte{1, 2, 3, 4})
+	}))
+	t.Cleanup(server.Close)
+	adapter, err := NewTTS(TTSConfig{AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ttsRequest(server.URL+ttsEndpointPath, "ar-EG", 16_000)
+	request.Options.Voice = "fixture"
+	prepared, err := adapter.PrepareInput(request, line)
+	if err != nil || prepared.Text() != line {
+		t.Fatalf("prepare: %v", err)
+	}
+	stream, err := adapter.OpenPrepared(context.Background(), request, prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.(runtimepkg.AbortingProviderStream).Abort(context.Background()) })
+	audio, billing := drainTTS(t, stream)
+	if len(audio) != 4 || billing == nil || !billing.Complete || billing.ProviderRequestID != "prepared-fixture" ||
+		billing.Quantities["duration_seconds"] != 1000 || len(billing.Quantities) != 1 {
+		t.Fatalf("audio %v, report %+v", audio, billing)
+	}
+}

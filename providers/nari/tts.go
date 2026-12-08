@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -123,23 +124,31 @@ func (a *TTSAdapter) ID() string { return a.id }
 // Open validates the plan. HTTP has no handshake, so the first request happens
 // at CommitText.
 func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) (runtimepkg.ProviderStream, error) {
+	stream, err := a.open(context.Background(), request)
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
+func nariTTSModel(request runtimepkg.AdapterRequest) (string, error) {
 	if request.Kind != protocol.SessionKindTTS {
-		return nil, fmt.Errorf("nari tts supports tts sessions, got %q", request.Kind)
+		return "", fmt.Errorf("nari tts supports tts sessions, got %q", request.Kind)
 	}
 	if request.Plan.Route.Provider != ProviderName {
-		return nil, fmt.Errorf("nari tts adapter cannot open provider %q", request.Plan.Route.Provider)
+		return "", fmt.Errorf("nari tts adapter cannot open provider %q", request.Plan.Route.Provider)
 	}
 	if request.Plan.Route.Transport != protocol.TransportHTTP {
-		return nil, fmt.Errorf("nari tts requires http transport, got %q", request.Plan.Route.Transport)
+		return "", fmt.Errorf("nari tts requires http transport, got %q", request.Plan.Route.Transport)
 	}
 	if request.Media == nil {
-		return nil, errors.New("nari tts requires media configuration")
+		return "", errors.New("nari tts requires media configuration")
 	}
 	if err := request.Media.Validate(); err != nil {
-		return nil, fmt.Errorf("nari tts media: %w", err)
+		return "", fmt.Errorf("nari tts media: %w", err)
 	}
 	if request.Media.Encoding != "pcm_s16le" || request.Media.Channels != 1 || request.Media.SampleRateHz != outputSampleRateHz {
-		return nil, &runtimepkg.ProviderError{
+		return "", &runtimepkg.ProviderError{
 			Code:    "unsupported_media",
 			Message: fmt.Sprintf("Nari TTS emits mono pcm_s16le at %d Hz, got %s/%d Hz/%d channels", outputSampleRateHz, request.Media.Encoding, request.Media.SampleRateHz, request.Media.Channels),
 			Hint:    "Request mono pcm_s16le output at 24000 Hz.",
@@ -147,7 +156,15 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 	}
 	model := strings.TrimSpace(request.Plan.Route.Model)
 	if _, ok := ttsModels[model]; !ok {
-		return nil, fmt.Errorf("nari tts does not support model %q", model)
+		return "", fmt.Errorf("nari tts does not support model %q", model)
+	}
+	return model, nil
+}
+
+func (a *TTSAdapter) open(ctx context.Context, request runtimepkg.AdapterRequest) (*ttsStream, error) {
+	model, err := nariTTSModel(request)
+	if err != nil {
+		return nil, err
 	}
 	credential := request.Plan.Route.Credential
 	if credential == nil || !acceptableCredentialKind(request.Plan.Execution.ProviderRoute, credential.Kind) || strings.TrimSpace(credential.Value) == "" {
@@ -164,7 +181,7 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 	if client == nil {
 		client = http.DefaultClient
 	}
-	streamCtx, cancel := context.WithCancel(context.Background())
+	streamCtx, cancel := context.WithCancel(ctx)
 	return &ttsStream{
 		ctx: streamCtx, cancel: cancel, events: make(chan runtimepkg.ProviderEvent, a.eventBuffer), responseProgress: make(chan struct{}, 1),
 		httpClient: client, endpoint: endpoint.String(), credential: credential.Value,
@@ -201,6 +218,7 @@ type ttsStream struct {
 	headerTimeout            time.Duration
 	model                    string
 	voice                    string
+	prepared                 bool
 
 	readers       sync.WaitGroup
 	closeOnce     sync.Once
@@ -225,6 +243,9 @@ func (s *ttsStream) CommitAudio(context.Context) error { return runtimepkg.ErrUn
 // whitespace; the raw count is checked instead, so whitespace-only appends
 // cannot grow the buffer past the cap.
 func (s *ttsStream) AppendText(_ context.Context, text string) error {
+	if s.prepared {
+		return runtimepkg.ErrUnsupportedOperation
+	}
 	if text == "" {
 		return errors.New("nari tts text is empty")
 	}
@@ -265,14 +286,26 @@ type speechRequest struct {
 // is known, so a rejection surfaces synchronously; audio then streams on
 // Events until audio.done.
 func (s *ttsStream) CommitText(ctx context.Context) error {
-	text, requestCtx, requestCancel, done, err := s.beginRequest()
+	if s.prepared {
+		return runtimepkg.ErrUnsupportedOperation
+	}
+	return s.commitText(ctx, nil)
+}
+
+func (s *ttsStream) commitText(ctx context.Context, input *preparedTTSInput) error {
+	text, requestCtx, requestCancel, done, err := s.beginRequest(input)
 	if err != nil {
 		return err
 	}
-	payload, err := json.Marshal(speechRequest{Model: s.model, Input: text, Voice: s.voice, Stream: true, ResponseFormat: "pcm"})
-	if err != nil {
-		s.abandonRequest(requestCancel, done)
-		return err
+	var payload []byte
+	if input != nil {
+		payload = []byte(input.payload)
+	} else {
+		payload, err = nariTTSBody(s.model, s.voice, text)
+		if err != nil {
+			s.abandonRequest(requestCancel, done)
+			return err
+		}
 	}
 	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, s.endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -282,6 +315,10 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 	request.Header.Set("Authorization", "Bearer "+s.credential)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "audio/pcm, application/json")
+	if input != nil {
+		request.GetBody = nil
+		request.Header.Set("Accept-Encoding", "identity")
+	}
 	// The runtime holds its provider lock across CommitText, so a vendor that
 	// accepts the connection but never answers would wedge the session.
 	var headerTimedOut atomic.Bool
@@ -322,7 +359,7 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Nari TTS returned an unexpected success content type", Retryable: true, ProviderStatus: response.StatusCode}
 	}
 	s.readers.Add(1)
-	go s.readResponse(requestCtx, response, requestCancel, done)
+	go s.readResponse(requestCtx, response, requestCancel, done, input)
 	return nil
 }
 
@@ -335,7 +372,7 @@ func (s *ttsStream) statusError(response *http.Response) error {
 	return providerError(fmt.Sprintf("Nari TTS rejected the synthesis request with status %d", response.StatusCode), envelope.Error, response.StatusCode, body)
 }
 
-func (s *ttsStream) beginRequest() (string, context.Context, context.CancelFunc, chan struct{}, error) {
+func (s *ttsStream) beginRequest(input *preparedTTSInput) (string, context.Context, context.CancelFunc, chan struct{}, error) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if s.closed {
@@ -345,6 +382,9 @@ func (s *ttsStream) beginRequest() (string, context.Context, context.CancelFunc,
 		return "", nil, nil, nil, errors.New("nari tts previous utterance has not completed")
 	}
 	text := s.pending.String()
+	if input != nil {
+		text = input.text
+	}
 	if text == "" {
 		return "", nil, nil, nil, errors.New("nari tts has no buffered text to synthesize")
 	}
@@ -397,7 +437,7 @@ func (s *ttsStream) wasCanceled() bool {
 }
 
 // readResponse slices the streamed body into audio frames as it arrives.
-func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Response, requestCancel context.CancelFunc, done chan struct{}) {
+func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Response, requestCancel context.CancelFunc, done chan struct{}, input *preparedTTSInput) {
 	defer func() {
 		requestCancel()
 		_ = response.Body.Close()
@@ -412,9 +452,17 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 		s.freeSlot(done)
 		s.emit(requestCtx, event)
 	}
-	data := marshalData(map[string]any{"provider_request_id": strings.TrimSpace(response.Header.Get(requestIDHeader))})
-	if response.Header.Get(requestIDHeader) != "" {
-		if !s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: data}) {
+	requestID := strings.TrimSpace(response.Header.Get(requestIDHeader))
+	data := marshalData(map[string]any{"provider_request_id": requestID})
+	var billing *protocol.BillingObservation
+	if input != nil {
+		billing = &protocol.BillingObservation{OperationID: "synthesis", Model: s.model, Mode: "streaming", Quantities: map[string]int64{}}
+		if len(requestID) <= 200 && len(response.Header.Values(requestIDHeader)) == 1 {
+			billing.ProviderRequestID = requestID
+		}
+	}
+	if billing != nil || response.Header.Get(requestIDHeader) != "" {
+		if !s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: data, Billing: billing}) {
 			return
 		}
 	}
@@ -459,7 +507,19 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 			finish(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Nari TTS completed without returning audio", Retryable: true}})
 			return
 		}
-		finish(runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: data})
+		var complete *protocol.BillingObservation
+		if billing != nil {
+			framed := response.ContentLength >= 0 || response.ProtoMajor >= 2 || slices.Contains(response.TransferEncoding, "chunked")
+			if !framed || total%2 != 0 || response.ContentLength >= 0 && total != response.ContentLength {
+				finish(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Nari TTS returned incomplete PCM audio", Retryable: true}})
+				return
+			}
+			observation := billing.Clone()
+			observation.Quantities["characters"] = input.characters * 1000
+			observation.Complete = true
+			complete = &observation
+		}
+		finish(runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: data, Billing: complete})
 		return
 	}
 }

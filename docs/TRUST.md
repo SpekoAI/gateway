@@ -381,6 +381,19 @@ provider operation.
   text or voice content.
 - Incomplete synthesized audio leaves incomplete billing evidence.
 
+### Prepared Nari, Hamsa and Gemini speech
+
+- Each preparer captures private vendor JSON before I/O and checks the funded
+  model, media and voice before making one POST. The prepared transcript is
+  carried in the provider's speech input field. Gemini 3.8 sends voice direction
+  separately as part metadata. Credentials are confined to request headers on
+  the validated endpoint and redirects are refused.
+- Nari reports Unicode code points after the vendor's surrounding-whitespace
+  trim, after a framed audio response completes. Hamsa retains its generated
+  audio duration report. Gemini retains its provider-reported token counts for
+  streaming and unary synthesis. A failed or incomplete response cannot
+  supply final usage by falling back to the relay's input count.
+
 ### Munsit transcription and synthesis
 
 - Requests carry the delegated key in an `x-api-key` header on the validated

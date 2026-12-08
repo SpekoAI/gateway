@@ -522,3 +522,58 @@ func requestDoneOf(provider runtimepkg.ProviderStream) chan struct{} {
 	defer tts.stateMu.Unlock()
 	return tts.requestDone
 }
+
+func TestPreparedTTSReportsOnlyTheTrimmedVendorCountAfterCleanAudio(t *testing.T) {
+	const line = "  Hé 漢🙂  "
+	const vendorCharacters = 5
+	for _, complete := range []bool{true, false} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body speechRequest
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Input != line || body.Voice != "diana" || !body.Stream {
+				t.Errorf("unexpected request: %+v, %v", body, err)
+			}
+			w.Header().Set("Content-Type", "audio/pcm")
+			w.Header().Set(requestIDHeader, "test-nari-request")
+			if !complete {
+				w.Header().Set("Content-Length", "8")
+			}
+			_, _ = w.Write([]byte{1, 2, 3, 4})
+		}))
+		t.Cleanup(server.Close)
+		adapter, err := NewTTS(TTSConfig{AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := ttsRequest(server.URL+speechPath, "qwen3-tts-fast")
+		request.Options.Voice = "diana"
+		prepared, err := adapter.PrepareInput(request, line)
+		if err != nil || prepared.Text() != line {
+			t.Fatalf("prepare: %v", err)
+		}
+		stream, err := adapter.OpenPrepared(context.Background(), request, prepared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stream.(runtimepkg.AbortingProviderStream).Abort(context.Background()) })
+		for {
+			event := nextEvent(t, stream)
+			if event.Err != nil {
+				if complete {
+					t.Fatal(event.Err)
+				}
+				break
+			}
+			if event.Type == protocol.EventAudioDone {
+				if !complete || event.Billing == nil || !event.Billing.Complete ||
+					event.Billing.ProviderRequestID != "test-nari-request" ||
+					event.Billing.Quantities["characters"] != vendorCharacters*1000 {
+					t.Fatalf("wrong final character report: %+v", event.Billing)
+				}
+				break
+			}
+			if event.Billing != nil && (event.Billing.Complete || len(event.Billing.Quantities) != 0) {
+				t.Fatalf("premature character report: %+v", event.Billing)
+			}
+		}
+	}
+}
