@@ -805,6 +805,13 @@ llm = openai.realtime.RealtimeModel(model="gpt-realtime-2.1", **realtime_options
 `RelayTTSClient` sends one `POST /v1/tts/speech` and yields the audio bytes
 as they arrive.
 
+Pass `report_failures=True` to `synthesize` to receive a validated pre-audio
+relay failure in `RelayError.code` and its correlated `request_id`.
+Supported codes are `provider_error`, `provider_unavailable`,
+`request_timeout` and `concurrency_exhausted`. A capacity refusal before
+admission can have an empty ID. The client still makes one request.
+
+
 ```python
 from speko_gateway import RelayTTSClient
 
