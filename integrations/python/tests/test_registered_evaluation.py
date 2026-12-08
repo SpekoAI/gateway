@@ -12,6 +12,7 @@ from aiohttp import web
 from speko_gateway.relay import RelayError, RelayEvaluationClient, RelayLLMClient
 
 RENDERING = "agent-graph-routing/typesafe-systemone/v1"
+PHONE_RENDERING = "agent-graph-phone/typesafe-systemone/v1"
 ATTEMPT = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
 
@@ -58,7 +59,8 @@ def registered(**overrides):
     return values
 
 
-async def test_actual_http_sends_the_exact_envelope_key_and_session():
+@pytest.mark.parametrize("rendering", [RENDERING, PHONE_RENDERING])
+async def test_actual_http_sends_the_exact_envelope_key_and_session(rendering):
     requests = []
     response = {
         "model": "jev-1.13.0",
@@ -70,7 +72,7 @@ async def test_actual_http_sends_the_exact_envelope_key_and_session():
         requests.append((request.path, await request.json(), dict(request.headers)))
         return web.json_response(response)
 
-    args = registered()
+    args = registered(rendering=rendering)
     async with server(handler) as client:
         # A deliberate caller retry keeps the original transport identity; the
         # client makes exactly one attempt per invocation.
@@ -82,7 +84,7 @@ async def test_actual_http_sends_the_exact_envelope_key_and_session():
         assert body == {
             "speko_work_nonce": args["work_nonce"],
             "speko_input_blinder": args["input_blinder"],
-            "speko_model_rendering": RENDERING,
+            "speko_model_rendering": rendering,
             "speko_model_request": args["request_body"],
             "speko_model_attempt_id": ATTEMPT,
         }
@@ -134,11 +136,12 @@ async def test_a_session_id_is_required():
 
 
 @pytest.mark.parametrize("attempt_id", [ATTEMPT, None])
-async def test_the_llm_client_never_sends_the_evaluation_rendering(attempt_id):
+@pytest.mark.parametrize("rendering", [RENDERING, PHONE_RENDERING])
+async def test_the_llm_client_never_sends_the_evaluation_rendering(attempt_id, rendering):
     client = RelayLLMClient(
         api_key="owned", base_url="http://127.0.0.1:1", session_id="owned"
     )
-    args = registered(request_body='{"stream":false}', attempt_id=attempt_id)
+    args = registered(rendering=rendering, request_body='{"stream":false}', attempt_id=attempt_id)
     try:
         with pytest.raises(ValueError, match="registered model input is invalid"):
             await client.complete_registered_response(**args)
