@@ -901,8 +901,9 @@ has prepared and registered for one piece of work. Use the first for a
 
 `RelayEvaluationClient.evaluate_registered` sends a registered evaluation body
 the same way, with one `POST /v1/evaluations`. It takes the same arguments.
-The rendering must be `agent-graph-routing/typesafe-systemone/v1` (a graph's
-routing work judged by Jev), and `attempt_id` is required. The body must be a
+Use `agent-graph-routing/typesafe-systemone/v1` for graph routing or
+`agent-graph-phone/typesafe-systemone/v1` for a graph phone observation.
+Both require `attempt_id`. The body must be a
 JSON object with no `stream` field. The response is read under the same 1 MiB
 and strict JSON rules and must carry `answers`. Redirects are not followed.
 `RelayLLMClient` refuses that rendering.

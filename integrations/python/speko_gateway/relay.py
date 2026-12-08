@@ -47,7 +47,10 @@ _ATTEMPT_RENDERINGS = {
 # Renderings of the Router's /v1/evaluations body (contracts
 # agent-graph-routing-judge-profile.md): a graph's routing work judged by Jev.
 # Always sent with the claimed attempt id, and never to /v1/llm/responses.
-_EVALUATION_RENDERINGS = {"agent-graph-routing/typesafe-systemone/v1"}
+_EVALUATION_RENDERINGS = {
+    "agent-graph-routing/typesafe-systemone/v1",
+    "agent-graph-phone/typesafe-systemone/v1",
+}
 _EVALUATION_FIELDS = {"routing", "state", "questions"}
 _REGISTERED_EVENTS = {
     "response.created",
