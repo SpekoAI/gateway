@@ -372,3 +372,41 @@ async def test_invalid_configuration_has_no_transport_or_private_error_details(o
         RelayTTSClient(api_key="owned-private-key", **options)
     assert str(failed.value) == "invalid Router speech configuration"
     assert failed.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "header", "body_id", "expected"),
+    [
+        (502, "provider_error", "req1", "req1", "provider_error"),
+        (503, "provider_unavailable", "req2", "req2", "provider_unavailable"),
+        (504, "request_timeout", "req3", "req3", "request_timeout"),
+        (429, "concurrency_exhausted", "", "", "concurrency_exhausted"),
+        (429, "rate_limited", "", "", "request_rejected"),
+        (502, "provider_error", "req1", "req2", "request_rejected"),
+        (502, "provider_error", "", "", "request_rejected"),
+        (403, "provider_error", "req1", "req1", "permission_denied"),
+    ],
+)
+async def test_speech_can_report_typed_relay_failures(
+    status, code, header, body_id, expected
+):
+    async def handle(_, __):
+        return web.json_response(
+            {"error": {"code": code, "message": "private", "request_id": body_id}},
+            status=status,
+            headers={"Speko-Request-ID": header} if header else {},
+        )
+
+    async with server(handle) as (client, calls):
+        with pytest.raises(RelayError) as failed:
+            await collect(client, report_failures=True)
+        assert failed.value.code == expected
+        assert failed.value.request_id == (header if expected == code else "")
+        assert "private" not in str(failed.value)
+        with pytest.raises(RelayError) as original:
+            await collect(client)
+        assert original.value.code == (
+            "permission_denied" if status == 403 else "request_rejected"
+        )
+        assert original.value.request_id == ""
+    assert len(calls) == 2

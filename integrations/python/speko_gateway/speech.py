@@ -70,6 +70,48 @@ def _request(
     return body
 
 
+_SPEECH_FAILURE_CODES = {
+    429: {"concurrency_exhausted"},
+    502: {"provider_error"},
+    503: {"provider_unavailable"},
+    504: {"request_timeout"},
+}
+
+
+async def _speech_failure(response: aiohttp.ClientResponse) -> tuple[str, str]:
+    """Read the public failure envelope without exposing arbitrary response content."""
+    codes = _SPEECH_FAILURE_CODES.get(response.status)
+    if not codes or response.content_type != "application/json":
+        return "", ""
+    try:
+        await response.content.readexactly(8193)
+    except asyncio.IncompleteReadError as end:
+        body = end.partial
+    else:
+        return "", ""
+    try:
+        envelope = json.loads(body)
+    except (ValueError, RecursionError):
+        return "", ""
+    failure = envelope.get("error") if isinstance(envelope, dict) else None
+    if not isinstance(failure, dict):
+        return "", ""
+    code = failure.get("code")
+    if not isinstance(code, str) or code not in codes:
+        return "", ""
+    ids = response.headers.getall("Speko-Request-ID", [])
+    request_id = failure.get("request_id", "")
+    if request_id == "" and not ids and code == "concurrency_exhausted":
+        return code, ""
+    if (
+        isinstance(request_id, str)
+        and re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", request_id)
+        and ids == [request_id]
+    ):
+        return code, request_id
+    return "", ""
+
+
 class RelayTTSClient:
     """Own an authenticated Router HTTP transport and stream original audio bytes.
 
@@ -140,6 +182,7 @@ class RelayTTSClient:
         idempotency_key: str,
         work_nonce: str | None = None,
         input_blinder: str | None = None,
+        report_failures: bool = False,
     ) -> AsyncIterator[bytes]:
         """Freeze before I/O; bound network waits without a timer across yields.
 
@@ -192,10 +235,18 @@ class RelayTTSClient:
                     if response.status == 403
                     else "request_rejected"
                 )
+                request_id = ""
+                if report_failures:
+                    try:
+                        typed, request_id = await network(_speech_failure(response))
+                    except (TimeoutError, aiohttp.ClientError, OSError):
+                        typed = ""
+                    code = typed or code
                 raise RelayError(
                     f"Router speech rejected (HTTP {response.status})",
                     code=code,
                     retryable=response.status >= 500 or response.status in (408, 429),
+                    request_id=request_id,
                 )
             types = response.headers.getall("Content-Type", [])
             encodings = response.headers.getall("Content-Encoding", [])
