@@ -187,6 +187,81 @@ func TestCommitTextStripsALeadingWAVHeader(t *testing.T) {
 	}
 }
 
+func TestPreparedTTSAcceptsOnlyCompleteCompatibleWAV(t *testing.T) {
+	pcm := []byte{9, 8, 7, 6}
+	for _, tc := range []struct {
+		name             string
+		riff, data, rate uint32
+		format           uint16
+		trailer          string
+		complete         bool
+	}{
+		{"finite", 40, 4, 16_000, 1, "", true},
+		{"streaming", 0xffffffff, 0xffffffff, 16_000, 1, "", true},
+		{"short data", 44, 8, 16_000, 1, "", false},
+		{"short container", 44, 4, 16_000, 1, "", false},
+		{"wrong rate", 40, 4, 8_000, 1, "", false},
+		{"wrong format", 40, 4, 16_000, 3, "", false},
+		{"trailing metadata", 52, 4, 16_000, 1, "JUNK\x03\x00\x00\x00abc\x00", true},
+		{"short trailing chunk", 52, 4, 16_000, 1, "JUNK\x06\x00\x00\x00abc\x00", false},
+		{"missing trailing pad", 51, 4, 16_000, 1, "JUNK\x03\x00\x00\x00abc", false},
+		{"duplicate data", 52, 4, 16_000, 1, "data\x04\x00\x00\x00abcd", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := make([]byte, 44)
+			copy(header, "RIFF")
+			binary.LittleEndian.PutUint32(header[4:], tc.riff)
+			copy(header[8:], "WAVEfmt ")
+			binary.LittleEndian.PutUint32(header[16:], 16)
+			binary.LittleEndian.PutUint16(header[20:], tc.format)
+			binary.LittleEndian.PutUint16(header[22:], 1)
+			binary.LittleEndian.PutUint32(header[24:], tc.rate)
+			binary.LittleEndian.PutUint32(header[28:], tc.rate*2)
+			binary.LittleEndian.PutUint16(header[32:], 2)
+			binary.LittleEndian.PutUint16(header[34:], 16)
+			copy(header[36:], "data")
+			binary.LittleEndian.PutUint32(header[40:], tc.data)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "audio/wav")
+				_, _ = w.Write(append(append(header, pcm...), tc.trailer...))
+			}))
+			t.Cleanup(server.Close)
+			adapter, err := NewTTS(TTSConfig{
+				AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true, AudioChunkBytes: 3,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := ttsRequest(server.URL+ttsEndpointPath, "ar", 16_000)
+			input, err := adapter.PrepareInput(request, "synthetic source")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, err := adapter.OpenPrepared(context.Background(), request, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = stream.(runtimepkg.AbortingProviderStream).Abort(context.Background()) })
+			if tc.complete {
+				audio, billing := drainTTS(t, stream)
+				if string(audio) != string(pcm) || billing == nil || !billing.Complete || billing.Quantities["duration_seconds"] != 1000 {
+					t.Fatalf("audio %v, billing %+v", audio, billing)
+				}
+				return
+			}
+			for {
+				event := nextTTSEvent(t, stream)
+				if event.Type == protocol.EventAudioDone || event.Billing != nil && event.Billing.Complete {
+					t.Fatalf("invalid WAV produced terminal evidence: %+v", event)
+				}
+				if event.Err != nil {
+					break
+				}
+			}
+		})
+	}
+}
+
 func TestTTSDialectFollowsTheVoicesCatalogTags(t *testing.T) {
 	t.Parallel()
 	for language, want := range map[string]string{
@@ -518,5 +593,77 @@ func TestShortTextBodyIsARejectionNotAudio(t *testing.T) {
 			t.Fatalf("billing = %+v, want a complete zero-second observation", event.Billing)
 		}
 		return
+	}
+}
+
+func TestPreparedTTSUsesTheExactPayloadAndExistingDurationReport(t *testing.T) {
+	const line = "  مرحبًا مجددًا 🙂  "
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body speechRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Text != line || body.Speaker != "fixture" {
+			t.Errorf("unexpected payload: %+v, %v", body, err)
+		}
+		w.Header().Set("Content-Type", "audio/pcm")
+		w.Header().Set("X-Request-Id", "prepared-fixture")
+		_, _ = w.Write([]byte{1, 2, 3, 4})
+	}))
+	t.Cleanup(server.Close)
+	adapter, err := NewTTS(TTSConfig{AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ttsRequest(server.URL+ttsEndpointPath, "ar-EG", 16_000)
+	request.Options.Voice = "fixture"
+	prepared, err := adapter.PrepareInput(request, line)
+	if err != nil || prepared.Text() != line {
+		t.Fatalf("prepare: %v", err)
+	}
+	stream, err := adapter.OpenPrepared(context.Background(), request, prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.(runtimepkg.AbortingProviderStream).Abort(context.Background()) })
+	audio, billing := drainTTS(t, stream)
+	if len(audio) != 4 || billing == nil || !billing.Complete || billing.ProviderRequestID != "prepared-fixture" ||
+		billing.Quantities["duration_seconds"] != 1000 || len(billing.Quantities) != 1 {
+		t.Fatalf("audio %v, report %+v", audio, billing)
+	}
+}
+
+func TestPreparedTTSRejectsPartialAndEncodedRepresentations(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		encoding string
+	}{
+		{"partial", http.StatusPartialContent, ""},
+		{"encoded", http.StatusOK, "gzip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "audio/pcm")
+				if tc.encoding != "" {
+					w.Header().Set("Content-Encoding", tc.encoding)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte{1, 2, 3, 4})
+			}))
+			defer server.Close()
+			adapter, err := NewTTS(TTSConfig{AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := ttsRequest(server.URL+ttsEndpointPath, "ar-EG", 16_000)
+			request.Options.Voice = "Salem"
+			prepared, err := adapter.PrepareInput(request, "synthetic source")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if stream, err := adapter.OpenPrepared(ctx, request, prepared); stream != nil || err == nil {
+				t.Fatalf("invalid represented audio was accepted: %v", err)
+			}
+		})
 	}
 }

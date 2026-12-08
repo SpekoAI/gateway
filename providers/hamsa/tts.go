@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -159,24 +160,32 @@ func (a *TTSAdapter) ID() string { return a.id }
 // Open validates the plan. HTTP has no handshake, so the first request happens
 // at CommitText.
 func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) (runtimepkg.ProviderStream, error) {
+	stream, err := a.open(context.Background(), request)
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
+func hamsaTTSRequest(request runtimepkg.AdapterRequest) (speechRequest, error) {
 	if request.Kind != protocol.SessionKindTTS {
-		return nil, fmt.Errorf("hamsa tts supports tts sessions, got %q", request.Kind)
+		return speechRequest{}, fmt.Errorf("hamsa tts supports tts sessions, got %q", request.Kind)
 	}
 	if request.Plan.Route.Provider != "hamsa" {
-		return nil, fmt.Errorf("hamsa tts adapter cannot open provider %q", request.Plan.Route.Provider)
+		return speechRequest{}, fmt.Errorf("hamsa tts adapter cannot open provider %q", request.Plan.Route.Provider)
 	}
 	if request.Plan.Route.Transport != protocol.TransportHTTP {
-		return nil, fmt.Errorf("hamsa tts requires http transport, got %q", request.Plan.Route.Transport)
+		return speechRequest{}, fmt.Errorf("hamsa tts requires http transport, got %q", request.Plan.Route.Transport)
 	}
 	if request.Media == nil {
-		return nil, errors.New("hamsa tts requires media configuration")
+		return speechRequest{}, errors.New("hamsa tts requires media configuration")
 	}
 	if err := request.Media.Validate(); err != nil {
-		return nil, fmt.Errorf("hamsa tts media: %w", err)
+		return speechRequest{}, fmt.Errorf("hamsa tts media: %w", err)
 	}
 	sampleRate, ok := ttsSampleRates[request.Media.SampleRateHz]
 	if request.Media.Encoding != "pcm_s16le" || request.Media.Channels != 1 || !ok {
-		return nil, &runtimepkg.ProviderError{
+		return speechRequest{}, &runtimepkg.ProviderError{
 			Code:    "unsupported_media",
 			Message: fmt.Sprintf("Hamsa TTS emits mono pcm_s16le at 16000 or 8000 Hz, got %s/%d Hz/%d channels", request.Media.Encoding, request.Media.SampleRateHz, request.Media.Channels),
 			Hint:    "Request mono pcm_s16le output at 16000 or 8000 Hz.",
@@ -184,9 +193,18 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 	}
 	model := strings.TrimSpace(request.Plan.Route.Model)
 	if _, ok := ttsModels[model]; !ok {
-		return nil, fmt.Errorf("hamsa tts does not support model %q", model)
+		return speechRequest{}, fmt.Errorf("hamsa tts does not support model %q", model)
 	}
 	dialect, err := ttsDialect(request.Options.Language)
+	if err != nil {
+		return speechRequest{}, err
+	}
+	return speechRequest{Dialect: dialect, SampleRate: sampleRate,
+		Speaker: ttsVoice(request.Options.Voice, request.Plan.Route.Voice, dialect)}, nil
+}
+
+func (a *TTSAdapter) open(ctx context.Context, request runtimepkg.AdapterRequest) (*ttsStream, error) {
+	template, err := hamsaTTSRequest(request)
 	if err != nil {
 		return nil, err
 	}
@@ -201,14 +219,14 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 	if endpoint.Path != ttsEndpointPath {
 		return nil, fmt.Errorf("hamsa tts endpoint path must be %s, got %q", ttsEndpointPath, endpoint.Path)
 	}
-	streamCtx, cancel := context.WithCancel(context.Background())
+	streamCtx, cancel := context.WithCancel(ctx)
 	return &ttsStream{
 		ctx: streamCtx, cancel: cancel, events: make(chan runtimepkg.ProviderEvent, a.eventBuffer), responseProgress: make(chan struct{}, 1),
 		httpClient: noRedirectClient(a.httpClient), endpoint: endpoint.String(), credential: credential,
 		audioChunkBytes: a.audioChunkBytes, maxResponseBytes: a.maxResponseBytes, maxErrorBytes: a.maxErrorBytes,
 		gracefulCloseIdleTimeout: a.gracefulCloseIdleTimeout, headerTimeout: a.headerTimeout,
-		model: model, dialect: dialect, sampleRate: sampleRate, bytesPerSecond: int64(request.Media.SampleRateHz) * 2,
-		voice: ttsVoice(request.Options.Voice, request.Plan.Route.Voice, dialect),
+		model: strings.TrimSpace(request.Plan.Route.Model), dialect: template.Dialect, sampleRate: template.SampleRate,
+		bytesPerSecond: int64(request.Media.SampleRateHz) * 2, voice: template.Speaker,
 	}, nil
 }
 
@@ -277,6 +295,7 @@ type ttsStream struct {
 	sampleRate               string
 	bytesPerSecond           int64
 	voice                    string
+	prepared                 bool
 
 	readers         sync.WaitGroup
 	closeOnce       sync.Once
@@ -300,6 +319,9 @@ func (s *ttsStream) CommitAudio(context.Context) error { return runtimepkg.ErrUn
 // AppendText buffers a fragment: the endpoint takes the whole utterance in
 // one request, so the buffer is held to Hamsa's per-request ceiling.
 func (s *ttsStream) AppendText(_ context.Context, text string) error {
+	if s.prepared {
+		return runtimepkg.ErrUnsupportedOperation
+	}
 	if text == "" {
 		return errors.New("hamsa tts text is empty")
 	}
@@ -338,7 +360,14 @@ type hamsaError struct {
 // is known, so a rejection surfaces synchronously; audio then streams on
 // Events until audio.done.
 func (s *ttsStream) CommitText(ctx context.Context) error {
-	text, requestCtx, requestCancel, done, err := s.beginRequest()
+	if s.prepared {
+		return runtimepkg.ErrUnsupportedOperation
+	}
+	return s.commitText(ctx, nil)
+}
+
+func (s *ttsStream) commitText(ctx context.Context, input *preparedTTSInput) error {
+	text, requestCtx, requestCancel, done, err := s.beginRequest(input)
 	if err != nil {
 		return err
 	}
@@ -346,10 +375,15 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 	// the hook when this call returns so its scope does not own the audio body.
 	stopCallerCancel := context.AfterFunc(ctx, requestCancel)
 	defer stopCallerCancel()
-	payload, err := json.Marshal(speechRequest{Text: text, Speaker: s.voice, Dialect: s.dialect, SampleRate: s.sampleRate})
-	if err != nil {
-		s.abandonRequest(requestCancel, done)
-		return err
+	var payload []byte
+	if input != nil {
+		payload = []byte(input.payload)
+	} else {
+		payload, err = json.Marshal(speechRequest{Text: text, Speaker: s.voice, Dialect: s.dialect, SampleRate: s.sampleRate})
+		if err != nil {
+			s.abandonRequest(requestCancel, done)
+			return err
+		}
 	}
 	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, s.endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -358,6 +392,10 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 	}
 	request.Header.Set("Authorization", "Token "+s.credential)
 	request.Header.Set("Content-Type", "application/json")
+	if input != nil {
+		request.GetBody = nil
+		request.Header.Set("Accept-Encoding", "identity")
+	}
 	// The runtime holds its provider lock across CommitText, so a vendor that
 	// accepts the connection but never answers would wedge the session.
 	var headerTimedOut atomic.Bool
@@ -392,7 +430,10 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		s.abandonRequest(requestCancel, done)
 		return providerErr
 	}
-	if mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type")); err != nil || !strings.HasPrefix(strings.ToLower(mediaType), "audio/") {
+	mediaType, _, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	fullPCM := input == nil || upstream.FullIdentityResponse(response) && len(response.Header.Values("Content-Type")) == 1 &&
+		slices.Contains([]string{"audio/pcm", "audio/wav", "audio/wave", "audio/x-wav"}, mediaType)
+	if mediaErr != nil || !strings.HasPrefix(strings.ToLower(mediaType), "audio/") || !fullPCM {
 		_ = response.Body.Close()
 		s.abandonRequest(requestCancel, done)
 		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS returned an unexpected success content type", Retryable: true, ProviderStatus: response.StatusCode}
@@ -450,7 +491,7 @@ func classifyStatus(status int, message string) (string, bool) {
 	}
 }
 
-func (s *ttsStream) beginRequest() (string, context.Context, context.CancelFunc, chan struct{}, error) {
+func (s *ttsStream) beginRequest(input *preparedTTSInput) (string, context.Context, context.CancelFunc, chan struct{}, error) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if s.closed {
@@ -460,6 +501,9 @@ func (s *ttsStream) beginRequest() (string, context.Context, context.CancelFunc,
 		return "", nil, nil, nil, errors.New("hamsa tts previous utterance has not completed")
 	}
 	text := s.pending.String()
+	if input != nil {
+		text = input.text
+	}
 	if strings.TrimSpace(text) == "" {
 		return "", nil, nil, nil, errors.New("hamsa tts has no buffered text to synthesize")
 	}
@@ -537,6 +581,9 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 	reader := &io.LimitedReader{R: response.Body, N: s.maxResponseBytes + 1}
 	buffer := make([]byte, s.audioChunkBytes)
 	var header wavStripper
+	if s.prepared {
+		header.preparedRate = uint32(s.bytesPerSecond / 2)
+	}
 	var carry []byte
 	started := false
 	var total, delivered int64
@@ -612,7 +659,12 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 			s.emit(requestCtx, runtimepkg.ProviderEvent{Billing: snapshot(0, false), Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS completed without returning audio", Retryable: true}})
 			return
 		}
-		// A lone trailing byte is half a sample: unplayable, and dropped.
+		if s.prepared && (len(carry) != 0 || !header.complete(total) || response.ContentLength >= 0 && total != response.ContentLength ||
+			response.ContentLength < 0 && response.ProtoMajor < 2 && !slices.Contains(response.TransferEncoding, "chunked")) {
+			s.emit(requestCtx, runtimepkg.ProviderEvent{Billing: snapshot(delivered, false), Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS returned incomplete PCM audio", Retryable: true}})
+			return
+		}
+		// A lone trailing byte is dropped on the ordinary stream.
 		s.markIdle(done)
 		s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Billing: snapshot(delivered, true)})
 		return
@@ -727,13 +779,18 @@ func (s *ttsStream) waitForRequest(ctx context.Context, done <-chan struct{}) er
 // header, its sample shows `RIFF` with 0xFFFFFFFF sizes); live responses on
 // 2026-10-07 were bare PCM, so the header is tolerated, never required.
 type wavStripper struct {
-	header  []byte
-	decided bool
+	header        []byte
+	decided       bool
+	preparedRate  uint32
+	containerEnd  int64
+	dataRemaining int64
+	finiteData    bool
+	trailer       wavTrailer
 }
 
 func (w *wavStripper) write(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 	if w.decided {
-		return chunk, nil
+		return w.audio(chunk)
 	}
 	w.header = append(w.header, chunk...)
 	// Hold minAudioBytes, not just the 12-byte RIFF preamble, so a short text
@@ -742,12 +799,16 @@ func (w *wavStripper) write(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 		return nil, nil
 	}
 	if string(w.header[0:4]) != "RIFF" || string(w.header[8:12]) != "WAVE" {
+		if w.preparedRate != 0 && string(w.header[0:4]) == "RIFF" {
+			return nil, malformedWAV("Hamsa TTS returned a malformed WAV container")
+		}
 		w.decided = true
 		payload := w.header
 		w.header = nil
 		return payload, nil
 	}
 	cursor := 12
+	sawFormat := false
 	for {
 		if cursor+8 > len(w.header) {
 			if cursor+8 > maxWAVHeaderBytes {
@@ -759,20 +820,120 @@ func (w *wavStripper) write(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 		size := int64(binary.LittleEndian.Uint32(w.header[cursor+4 : cursor+8]))
 		body := cursor + 8
 		if id == "data" {
-			// A streamed header's data size is a placeholder running to the
-			// end of the body.
+			if w.preparedRate != 0 {
+				if !sawFormat || !w.prepareData(body, size) {
+					return nil, malformedWAV("Hamsa TTS returned invalid prepared WAV lengths")
+				}
+			}
 			w.decided = true
-			payload := append([]byte(nil), w.header[body:]...)
+			payload := w.header[body:]
 			w.header = nil
-			return payload, nil
+			return w.audio(payload)
 		}
 		// RIFF chunks are word aligned: an odd size is followed by a pad byte.
 		next := int64(body) + size + (size & 1)
 		if next > maxWAVHeaderBytes {
 			return nil, malformedWAV("Hamsa TTS returned a malformed WAV header")
 		}
+		if w.preparedRate != 0 && id == "fmt " {
+			if sawFormat || size < 16 {
+				return nil, malformedWAV("Hamsa TTS returned an invalid WAV format chunk")
+			}
+			if body+16 > len(w.header) {
+				return nil, nil
+			}
+			if !monoPCM16(w.header[body:body+16], w.preparedRate) {
+				return nil, malformedWAV("Hamsa TTS returned an incompatible WAV format")
+			}
+			sawFormat = true
+		}
 		cursor = int(next)
 	}
+}
+
+func monoPCM16(format []byte, sampleRate uint32) bool {
+	return binary.LittleEndian.Uint16(format[0:2]) == 1 &&
+		binary.LittleEndian.Uint16(format[2:4]) == 1 &&
+		binary.LittleEndian.Uint32(format[4:8]) == sampleRate &&
+		binary.LittleEndian.Uint32(format[8:12]) == sampleRate*2 &&
+		binary.LittleEndian.Uint16(format[12:14]) == 2 &&
+		binary.LittleEndian.Uint16(format[14:16]) == 16
+}
+
+func (w *wavStripper) prepareData(offset int, size int64) bool {
+	const streamingSize = 0xffffffff
+	riffSize := int64(binary.LittleEndian.Uint32(w.header[4:8]))
+	if riffSize != streamingSize {
+		w.containerEnd = riffSize + 8
+	}
+	// Hamsa documents all-ones sizes for streaming. A finite container
+	// cannot honestly contain an unbounded data chunk.
+	if size == streamingSize {
+		return w.containerEnd == 0
+	}
+	if size == 0 || size&1 != 0 || w.containerEnd != 0 && int64(offset)+size > w.containerEnd {
+		return false
+	}
+	w.finiteData = true
+	w.dataRemaining = size
+	return true
+}
+
+func (w *wavStripper) audio(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
+	if !w.finiteData {
+		return chunk, nil
+	}
+	n := min(int64(len(chunk)), w.dataRemaining)
+	w.dataRemaining -= n
+	if !w.trailer.consume(chunk[n:]) {
+		return nil, malformedWAV("Hamsa TTS returned malformed trailing WAV chunks")
+	}
+	return chunk[:n], nil
+}
+
+func (w *wavStripper) complete(bytesRead int64) bool {
+	return w.dataRemaining == 0 && w.trailer.complete() && (w.containerEnd == 0 || bytesRead == w.containerEnd)
+}
+
+// wavTrailer checks RIFF framing after finite audio without buffering metadata.
+type wavTrailer struct {
+	header    [8]byte
+	used      int
+	remaining int64
+}
+
+func (w *wavTrailer) consume(chunk []byte) bool {
+	for len(chunk) > 0 {
+		if w.remaining > 0 {
+			n := min(int64(len(chunk)), w.remaining)
+			w.remaining -= n
+			chunk = chunk[n:]
+			continue
+		}
+		n := copy(w.header[w.used:], chunk)
+		chunk = chunk[n:]
+		w.used += n
+		if w.used < len(w.header) {
+			continue
+		}
+		id := w.header[:4]
+		for _, character := range id {
+			if character < ' ' || character > '~' {
+				return false
+			}
+		}
+		if string(id) == "data" || string(id) == "fmt " {
+			return false
+		}
+		size := int64(binary.LittleEndian.Uint32(w.header[4:]))
+		w.remaining = size + (size & 1)
+		w.used = 0
+	}
+	return true
+}
+
+func (w *wavTrailer) complete() bool {
+	return w.used == 0 && w.remaining == 0
 }
 
 // flush returns bytes still held while undecided. Only a body that ended
