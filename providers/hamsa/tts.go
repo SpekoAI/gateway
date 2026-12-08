@@ -785,11 +785,12 @@ type wavStripper struct {
 	containerEnd  int64
 	dataRemaining int64
 	finiteData    bool
+	trailer       wavTrailer
 }
 
 func (w *wavStripper) write(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 	if w.decided {
-		return w.audio(chunk), nil
+		return w.audio(chunk)
 	}
 	w.header = append(w.header, chunk...)
 	// Hold minAudioBytes, not just the 12-byte RIFF preamble, so a short text
@@ -825,9 +826,9 @@ func (w *wavStripper) write(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 				}
 			}
 			w.decided = true
-			payload := w.audio(w.header[body:])
+			payload := w.header[body:]
 			w.header = nil
-			return payload, nil
+			return w.audio(payload)
 		}
 		// RIFF chunks are word aligned: an odd size is followed by a pad byte.
 		next := int64(body) + size + (size & 1)
@@ -878,18 +879,61 @@ func (w *wavStripper) prepareData(offset int, size int64) bool {
 	return true
 }
 
-func (w *wavStripper) audio(chunk []byte) []byte {
+func (w *wavStripper) audio(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 	if !w.finiteData {
-		return chunk
+		return chunk, nil
 	}
-	// Metadata chunks following finite audio are outside the measured data.
 	n := min(int64(len(chunk)), w.dataRemaining)
 	w.dataRemaining -= n
-	return chunk[:n]
+	if !w.trailer.consume(chunk[n:]) {
+		return nil, malformedWAV("Hamsa TTS returned malformed trailing WAV chunks")
+	}
+	return chunk[:n], nil
 }
 
 func (w *wavStripper) complete(bytesRead int64) bool {
-	return w.dataRemaining == 0 && (w.containerEnd == 0 || bytesRead == w.containerEnd)
+	return w.dataRemaining == 0 && w.trailer.complete() && (w.containerEnd == 0 || bytesRead == w.containerEnd)
+}
+
+// wavTrailer checks RIFF framing after finite audio without buffering metadata.
+type wavTrailer struct {
+	header    [8]byte
+	used      int
+	remaining int64
+}
+
+func (w *wavTrailer) consume(chunk []byte) bool {
+	for len(chunk) > 0 {
+		if w.remaining > 0 {
+			n := min(int64(len(chunk)), w.remaining)
+			w.remaining -= n
+			chunk = chunk[n:]
+			continue
+		}
+		n := copy(w.header[w.used:], chunk)
+		chunk = chunk[n:]
+		w.used += n
+		if w.used < len(w.header) {
+			continue
+		}
+		id := w.header[:4]
+		for _, character := range id {
+			if character < ' ' || character > '~' {
+				return false
+			}
+		}
+		if string(id) == "data" || string(id) == "fmt " {
+			return false
+		}
+		size := int64(binary.LittleEndian.Uint32(w.header[4:]))
+		w.remaining = size + (size & 1)
+		w.used = 0
+	}
+	return true
+}
+
+func (w *wavTrailer) complete() bool {
+	return w.used == 0 && w.remaining == 0
 }
 
 // flush returns bytes still held while undecided. Only a body that ended

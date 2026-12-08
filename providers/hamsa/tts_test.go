@@ -193,14 +193,19 @@ func TestPreparedTTSAcceptsOnlyCompleteCompatibleWAV(t *testing.T) {
 		name             string
 		riff, data, rate uint32
 		format           uint16
+		trailer          string
 		complete         bool
 	}{
-		{"finite", 40, 4, 16_000, 1, true},
-		{"streaming", 0xffffffff, 0xffffffff, 16_000, 1, true},
-		{"short data", 44, 8, 16_000, 1, false},
-		{"short container", 44, 4, 16_000, 1, false},
-		{"wrong rate", 40, 4, 8_000, 1, false},
-		{"wrong format", 40, 4, 16_000, 3, false},
+		{"finite", 40, 4, 16_000, 1, "", true},
+		{"streaming", 0xffffffff, 0xffffffff, 16_000, 1, "", true},
+		{"short data", 44, 8, 16_000, 1, "", false},
+		{"short container", 44, 4, 16_000, 1, "", false},
+		{"wrong rate", 40, 4, 8_000, 1, "", false},
+		{"wrong format", 40, 4, 16_000, 3, "", false},
+		{"trailing metadata", 52, 4, 16_000, 1, "JUNK\x03\x00\x00\x00abc\x00", true},
+		{"short trailing chunk", 52, 4, 16_000, 1, "JUNK\x06\x00\x00\x00abc\x00", false},
+		{"missing trailing pad", 51, 4, 16_000, 1, "JUNK\x03\x00\x00\x00abc", false},
+		{"duplicate data", 52, 4, 16_000, 1, "data\x04\x00\x00\x00abcd", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			header := make([]byte, 44)
@@ -218,7 +223,7 @@ func TestPreparedTTSAcceptsOnlyCompleteCompatibleWAV(t *testing.T) {
 			binary.LittleEndian.PutUint32(header[40:], tc.data)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "audio/wav")
-				_, _ = w.Write(append(header, pcm...))
+				_, _ = w.Write(append(append(header, pcm...), tc.trailer...))
 			}))
 			t.Cleanup(server.Close)
 			adapter, err := NewTTS(TTSConfig{
