@@ -133,16 +133,73 @@ async def test_a_session_id_is_required():
         await client.aclose()
 
 
-async def test_the_llm_client_never_sends_the_evaluation_rendering():
+@pytest.mark.parametrize("attempt_id", [ATTEMPT, None])
+async def test_the_llm_client_never_sends_the_evaluation_rendering(attempt_id):
     client = RelayLLMClient(
         api_key="owned", base_url="http://127.0.0.1:1", session_id="owned"
     )
-    args = registered(request_body='{"stream":false}')
+    args = registered(request_body='{"stream":false}', attempt_id=attempt_id)
     try:
         with pytest.raises(ValueError, match="registered model input is invalid"):
             await client.complete_registered_response(**args)
     finally:
         await client.aclose()
+
+
+async def test_the_evaluation_client_never_sends_a_model_rendering():
+    # A non-attempt model rendering without an attempt id passes the shared
+    # envelope checks: only the evaluation client's own guard refuses it.
+    client = RelayEvaluationClient(
+        api_key="owned", base_url="http://127.0.0.1:1", session_id="owned"
+    )
+    args = registered(rendering="agent-graph/openai-responses/v1", attempt_id=None)
+    try:
+        with pytest.raises(ValueError, match="registered model input is invalid"):
+            await client.evaluate_registered(**args)
+    finally:
+        await client.aclose()
+
+
+ESCAPED_SURROGATE = (
+    '{"routing":{},"state":{},"questions":{"c0":{"x":"' + "\\" + 'ud800"}}}'
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"model":"gpt","messages":[]}',
+        '{"routing":{},"state":{},"questions":{},"model":"gpt"}',
+        '{"routing":{},"questions":{}}',
+        '{"routing":[],"state":{},"questions":{}}',
+        '{"routing":{},"state":{},"questions":[]}',
+        ESCAPED_SURROGATE,
+        '{"routing":{},"state":{"n":1e999},"questions":{}}',
+    ],
+)
+async def test_a_body_that_is_not_an_evaluation_is_refused_before_a_socket(body):
+    client = RelayEvaluationClient(
+        api_key="owned", base_url="http://127.0.0.1:1", session_id="owned"
+    )
+    try:
+        with pytest.raises(ValueError, match="registered model input is invalid"):
+            await client.evaluate_registered(**registered(request_body=body))
+    finally:
+        await client.aclose()
+
+
+async def test_a_200_that_reports_an_error_is_an_error():
+    async def handler(request):
+        return web.json_response(
+            {
+                "error": {"code": "provider_error", "message": "no"},
+                "answers": {"c0": {"type": "noul", "noul": 0.9}},
+            }
+        )
+
+    async with server(handler) as client:
+        with pytest.raises(RelayError):
+            await client.evaluate_registered(**registered())
 
 
 @pytest.mark.parametrize(

@@ -48,6 +48,7 @@ _ATTEMPT_RENDERINGS = {
 # agent-graph-routing-judge-profile.md): a graph's routing work judged by Jev.
 # Always sent with the claimed attempt id, and never to /v1/llm/responses.
 _EVALUATION_RENDERINGS = {"agent-graph-routing/typesafe-systemone/v1"}
+_EVALUATION_FIELDS = {"routing", "state", "questions"}
 _REGISTERED_EVENTS = {
     "response.created",
     "response.item.added",
@@ -302,6 +303,8 @@ class RelayEvaluationClient:
         made. A response is not a cell result commit, settlement or no-I/O
         proof.
         """
+        if not isinstance(rendering, str) or rendering not in _EVALUATION_RENDERINGS:
+            raise ValueError("registered model input is invalid")
         body, headers = _registered_envelope(
             session_id=self._platform_session_id,
             rendering=rendering,
@@ -313,8 +316,6 @@ class RelayEvaluationClient:
             attempt_id=attempt_id,
             attempt_renderings=_EVALUATION_RENDERINGS,
         )
-        if rendering not in _EVALUATION_RENDERINGS:
-            raise ValueError("registered model input is invalid")
         probe = active_probe()
         probe_turn_id = probe.current_turn_id if probe is not None else None
         async with self._session.post(
@@ -327,6 +328,9 @@ class RelayEvaluationClient:
                 error = await _registered_rejection(response)
                 raise error
             decoded = await _decode_json(response, strict=True)
+            if "error" in decoded:
+                # A 200 that reports an error is no evaluation, answers or not.
+                raise _event_error(decoded)
             if not isinstance(decoded.get("answers"), dict):
                 raise RelayError(
                     "Router returned a malformed evaluation response",
@@ -412,7 +416,7 @@ class RelayLLMClient:
         attempt_id: str | None = None,
     ) -> tuple[bytes, dict[str, str]]:
         """Transport only: the cell and native router verify execution authority."""
-        if rendering in _EVALUATION_RENDERINGS:
+        if isinstance(rendering, str) and rendering in _EVALUATION_RENDERINGS:
             # An evaluation rendering goes to /v1/evaluations only.
             raise ValueError("registered model input is invalid")
         return _registered_envelope(
@@ -798,8 +802,8 @@ def _registered_envelope(
 ) -> tuple[bytes, dict[str, str]]:
     """The attempt envelope of one registered request, and its headers.
 
-    `stream`: the body's own `stream` must be this value; None (an evaluation
-    body) means the body has no `stream` field. A rendering in
+    `stream`: the body's own `stream` must be this value; None means an
+    evaluation body: exactly `routing`, `state` and `questions`. A rendering in
     `attempt_renderings` needs an attempt id; any other refuses one.
     """
     if not isinstance(session_id, str) or not re.fullmatch(
@@ -830,19 +834,20 @@ def _registered_envelope(
             raise ValueError()
         # Inspect mode without rewriting a byte of the registered request.
         # Reject ambiguous JSON rather than accepting a last-property wins
-        # interpretation of the stream setting.
-        value = json.loads(
-            request_body,
-            object_pairs_hook=_registered_object,
-            parse_constant=_invalid_registered_constant,
-        )
-        # An evaluation body (`stream` None) has no stream field at all.
-        unexpected = (
-            "stream" in value if stream is None else value.get("stream") is not stream
-        ) if isinstance(value, dict) else True
-        if unexpected:
+        # interpretation of the stream setting, and escaped invalid Unicode or
+        # overflowing numbers the relay would refuse (the response rules).
+        value = _strict_response_json(request_body)
+        if stream is None:
+            # An evaluation body: exactly the profile's top-level fields.
+            if (
+                set(value) != _EVALUATION_FIELDS
+                or not isinstance(value["routing"], dict)
+                or not isinstance(value["questions"], dict)
+            ):
+                raise ValueError()
+        elif value.get("stream") is not stream:
             raise ValueError()
-    except (ValueError, TypeError, RecursionError):
+    except (ValueError, TypeError, RecursionError, OverflowError):
         raise ValueError("registered model input is invalid") from None
     envelope = {
         "speko_work_nonce": work_nonce,
