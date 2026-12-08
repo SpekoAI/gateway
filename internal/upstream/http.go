@@ -2,9 +2,19 @@ package upstream
 
 import (
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
 )
+
+// FullIdentityResponse confirms a full HTTP representation without HTTP
+// content coding or a partial-content range. Callers still validate the media
+// type and check completion of the actual response body.
+func FullIdentityResponse(response *http.Response) bool {
+	return response.StatusCode == http.StatusOK && len(response.Header.Values("Content-Range")) == 0 &&
+		!response.Uncompressed && len(response.Header.Values("Content-Encoding")) <= 1 &&
+		(response.Header.Get("Content-Encoding") == "" || strings.EqualFold(response.Header.Get("Content-Encoding"), "identity"))
+}
 
 // HTTPPolicy is the HTTPS counterpart of WebSocketPolicy: an immutable host
 // allowlist that a batch adapter checks before attaching a credential to a

@@ -577,3 +577,71 @@ func TestPreparedTTSReportsOnlyTheTrimmedVendorCountAfterCleanAudio(t *testing.T
 		}
 	}
 }
+
+func TestPreparedTTSRejectsPartialAndEncodedRepresentations(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		encoding string
+	}{
+		{"partial", http.StatusPartialContent, ""},
+		{"encoded", http.StatusOK, "gzip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "audio/pcm")
+				if tc.encoding != "" {
+					w.Header().Set("Content-Encoding", tc.encoding)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte{1, 2, 3, 4})
+			}))
+			defer server.Close()
+			adapter, err := NewTTS(TTSConfig{AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := ttsRequest(server.URL+speechPath, "qwen3-tts-fast")
+			request.Options.Voice = "diana"
+			prepared, err := adapter.PrepareInput(request, "synthetic source")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if stream, err := adapter.OpenPrepared(ctx, request, prepared); stream != nil || err == nil {
+				t.Fatalf("invalid represented audio was accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestPreparedTTSBoundsAStalledProviderError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Error(err)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	adapter, err := NewTTS(TTSConfig{
+		AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true, HeaderTimeout: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ttsRequest(server.URL+speechPath, "qwen3-tts-fast")
+	prepared, err := adapter.PrepareInput(request, "synthetic source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	stream, err := adapter.OpenPrepared(ctx, request, prepared)
+	var failure *runtimepkg.ProviderError
+	if stream != nil || !errors.As(err, &failure) || failure.Code != "request_timeout" || ctx.Err() != nil {
+		t.Fatalf("expected a startup timeout before the caller deadline, got %v", err)
+	}
+}

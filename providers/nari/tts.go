@@ -327,6 +327,12 @@ func (s *ttsStream) commitText(ctx context.Context, input *preparedTTSInput) err
 		requestCancel()
 	})
 	response, err := s.httpClient.Do(request)
+	var refusal error
+	if err == nil && input != nil && (response.StatusCode < 200 || response.StatusCode > 299) {
+		// Keep the prepared startup deadline active during the bounded
+		// error-body read. The caller cannot yet consume a provider stream.
+		refusal = s.statusError(response)
+	}
 	// Stop reporting false means the callback ran or is running, so the
 	// request context is cancelled even if headers arrived: that context also
 	// carries the audio body, so the response cannot be used.
@@ -348,12 +354,16 @@ func (s *ttsStream) commitText(ctx context.Context, input *preparedTTSInput) err
 		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Nari TTS request could not be sent", Retryable: true, Cause: err}
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		providerErr := s.statusError(response)
+		if refusal == nil {
+			refusal = s.statusError(response)
+		}
 		_ = response.Body.Close()
 		s.abandonRequest(requestCancel, done)
-		return providerErr
+		return refusal
 	}
-	if mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type")); err != nil || !strings.EqualFold(mediaType, "audio/pcm") {
+	mediaType, _, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	fullPCM := input == nil || upstream.FullIdentityResponse(response) && len(response.Header.Values("Content-Type")) == 1
+	if mediaErr != nil || !strings.EqualFold(mediaType, "audio/pcm") || !fullPCM {
 		_ = response.Body.Close()
 		s.abandonRequest(requestCancel, done)
 		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Nari TTS returned an unexpected success content type", Retryable: true, ProviderStatus: response.StatusCode}

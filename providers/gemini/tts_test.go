@@ -956,3 +956,33 @@ func TestPreparedTTSPreservesTheTranscriptAndExistingTokenReport(t *testing.T) {
 		return
 	}
 }
+
+func TestPreparedTTSBoundsAStalledProviderError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Error(err)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	adapter, err := NewTTS(TTSConfig{
+		AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true, PreparedStartupTimeout: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ttsAdapterRequest(server.URL+"/v1beta/models", TTSModelFlash38, "Aoede")
+	prepared, err := adapter.PrepareInput(request, "synthetic source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	stream, err := adapter.OpenPrepared(ctx, request, prepared)
+	var failure *runtimepkg.ProviderError
+	if stream != nil || !errors.As(err, &failure) || failure.Code != "request_timeout" || ctx.Err() != nil {
+		t.Fatalf("expected a startup timeout before the caller deadline, got %v", err)
+	}
+}

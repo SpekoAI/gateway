@@ -430,7 +430,10 @@ func (s *ttsStream) commitText(ctx context.Context, input *preparedTTSInput) err
 		s.abandonRequest(requestCancel, done)
 		return providerErr
 	}
-	if mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type")); err != nil || !strings.HasPrefix(strings.ToLower(mediaType), "audio/") {
+	mediaType, _, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	fullPCM := input == nil || upstream.FullIdentityResponse(response) && len(response.Header.Values("Content-Type")) == 1 &&
+		slices.Contains([]string{"audio/pcm", "audio/wav", "audio/wave", "audio/x-wav"}, mediaType)
+	if mediaErr != nil || !strings.HasPrefix(strings.ToLower(mediaType), "audio/") || !fullPCM {
 		_ = response.Body.Close()
 		s.abandonRequest(requestCancel, done)
 		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS returned an unexpected success content type", Retryable: true, ProviderStatus: response.StatusCode}

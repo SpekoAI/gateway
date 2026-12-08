@@ -554,3 +554,41 @@ func TestPreparedTTSUsesTheExactPayloadAndExistingDurationReport(t *testing.T) {
 		t.Fatalf("audio %v, report %+v", audio, billing)
 	}
 }
+
+func TestPreparedTTSRejectsPartialAndEncodedRepresentations(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		encoding string
+	}{
+		{"partial", http.StatusPartialContent, ""},
+		{"encoded", http.StatusOK, "gzip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "audio/pcm")
+				if tc.encoding != "" {
+					w.Header().Set("Content-Encoding", tc.encoding)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte{1, 2, 3, 4})
+			}))
+			defer server.Close()
+			adapter, err := NewTTS(TTSConfig{AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := ttsRequest(server.URL+ttsEndpointPath, "ar-EG", 16_000)
+			request.Options.Voice = "Salem"
+			prepared, err := adapter.PrepareInput(request, "synthetic source")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if stream, err := adapter.OpenPrepared(ctx, request, prepared); stream != nil || err == nil {
+				t.Fatalf("invalid represented audio was accepted: %v", err)
+			}
+		})
+	}
+}

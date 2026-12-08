@@ -94,8 +94,11 @@ type TTSConfig struct {
 	// GracefulCloseIdleTimeout bounds inactivity after Close begins. It resets
 	// whenever response bytes arrive, so progressing synthesis is not capped.
 	GracefulCloseIdleTimeout time.Duration
-	AllowedEndpointHosts     []string
-	AllowInsecureEndpoint    bool
+	// PreparedStartupTimeout bounds the wait for headers and error bodies
+	// before a prepared call returns a provider stream.
+	PreparedStartupTimeout time.Duration
+	AllowedEndpointHosts   []string
+	AllowInsecureEndpoint  bool
 	// CredentialHeader selects where the plan's credential is placed. Empty
 	// means APIKeyHeader, which is what the AI Studio surface takes — the
 	// same choice, for the same reason, as the STT adapter above.
@@ -109,6 +112,7 @@ type TTSAdapter struct {
 	eventBuffer              int
 	maxResponseBytes         int64
 	gracefulCloseIdleTimeout time.Duration
+	preparedStartupTimeout   time.Duration
 	credentialHeader         string
 	endpointPolicy           upstream.HTTPPolicy
 }
@@ -127,10 +131,13 @@ func NewTTS(config TTSConfig) (*TTSAdapter, error) {
 	if config.GracefulCloseIdleTimeout == 0 {
 		config.GracefulCloseIdleTimeout = defaultTTSCloseIdleTimeout
 	}
+	if config.PreparedStartupTimeout == 0 {
+		config.PreparedStartupTimeout = defaultTTSCloseIdleTimeout
+	}
 	if config.CredentialHeader == "" {
 		config.CredentialHeader = APIKeyHeader
 	}
-	if config.EventBuffer < 1 || config.MaxResponseBytes < 1 || config.GracefulCloseIdleTimeout <= 0 {
+	if config.EventBuffer < 1 || config.MaxResponseBytes < 1 || config.GracefulCloseIdleTimeout <= 0 || config.PreparedStartupTimeout <= 0 {
 		return nil, errors.New("gemini tts: event buffer, response bound and close timeout must be positive")
 	}
 	if config.CredentialHeader != APIKeyHeader && config.CredentialHeader != "authorization" {
@@ -143,8 +150,9 @@ func NewTTS(config TTSConfig) (*TTSAdapter, error) {
 	return &TTSAdapter{
 		id: config.AdapterID, httpClient: config.HTTPClient, eventBuffer: config.EventBuffer,
 		maxResponseBytes: config.MaxResponseBytes, gracefulCloseIdleTimeout: config.GracefulCloseIdleTimeout,
-		credentialHeader: config.CredentialHeader,
-		endpointPolicy:   policy,
+		preparedStartupTimeout: config.PreparedStartupTimeout,
+		credentialHeader:       config.CredentialHeader,
+		endpointPolicy:         policy,
 	}, nil
 }
 
@@ -228,7 +236,8 @@ func (a *TTSAdapter) openTTS(ctx context.Context, request runtimepkg.AdapterRequ
 		events: make(chan runtimepkg.ProviderEvent, a.eventBuffer), responseProgress: make(chan struct{}, 1),
 		httpClient: client, endpoint: endpoint, credential: credential.Value, credentialHeader: a.credentialHeader,
 		maxResponseBytes: a.maxResponseBytes, gracefulCloseIdleTimeout: a.gracefulCloseIdleTimeout,
-		ttsInputSettings: settings,
+		preparedStartupTimeout: a.preparedStartupTimeout,
+		ttsInputSettings:       settings,
 	}, nil
 }
 
@@ -279,6 +288,7 @@ type ttsStream struct {
 	credentialHeader         string
 	maxResponseBytes         int64
 	gracefulCloseIdleTimeout time.Duration
+	preparedStartupTimeout   time.Duration
 	ttsInputSettings
 	prepared bool
 
@@ -382,7 +392,23 @@ func (s *ttsStream) commitText(ctx context.Context, input *preparedTTSInput) err
 	} else {
 		request.Header.Set(APIKeyHeader, s.credential)
 	}
+	var startupTimer *time.Timer
+	if input != nil {
+		startupTimer = time.AfterFunc(s.preparedStartupTimeout, requestCancel)
+	}
 	response, err := s.httpClient.Do(request)
+	var refusal error
+	if err == nil && startupTimer != nil && (response.StatusCode < 200 || response.StatusCode > 299) {
+		refusal = ttsStatusError(response)
+	}
+	if startupTimer != nil && !startupTimer.Stop() {
+		requestCancel()
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		s.abandonRequest(requestCancel, done)
+		return &runtimepkg.ProviderError{Code: "request_timeout", Message: "Gemini TTS response startup timed out", Retryable: true}
+	}
 	if err != nil {
 		s.abandonRequest(requestCancel, done)
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -391,10 +417,17 @@ func (s *ttsStream) commitText(ctx context.Context, input *preparedTTSInput) err
 		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS request could not be sent", Retryable: true, Cause: err}
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		providerErr := ttsStatusError(response)
+		if refusal == nil {
+			refusal = ttsStatusError(response)
+		}
 		_ = response.Body.Close()
 		s.abandonRequest(requestCancel, done)
-		return providerErr
+		return refusal
+	}
+	if input != nil && !upstream.FullIdentityResponse(response) {
+		_ = response.Body.Close()
+		s.abandonRequest(requestCancel, done)
+		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Gemini TTS did not return a full synthesis response", Retryable: true}
 	}
 	s.readers.Add(1)
 	go s.readResponse(requestCtx, response, requestCancel, done, streaming)
