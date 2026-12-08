@@ -581,6 +581,9 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 	reader := &io.LimitedReader{R: response.Body, N: s.maxResponseBytes + 1}
 	buffer := make([]byte, s.audioChunkBytes)
 	var header wavStripper
+	if s.prepared {
+		header.preparedRate = uint32(s.bytesPerSecond / 2)
+	}
 	var carry []byte
 	started := false
 	var total, delivered int64
@@ -656,7 +659,7 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 			s.emit(requestCtx, runtimepkg.ProviderEvent{Billing: snapshot(0, false), Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS completed without returning audio", Retryable: true}})
 			return
 		}
-		if s.prepared && (len(carry) != 0 || response.ContentLength >= 0 && total != response.ContentLength ||
+		if s.prepared && (len(carry) != 0 || !header.complete(total) || response.ContentLength >= 0 && total != response.ContentLength ||
 			response.ContentLength < 0 && response.ProtoMajor < 2 && !slices.Contains(response.TransferEncoding, "chunked")) {
 			s.emit(requestCtx, runtimepkg.ProviderEvent{Billing: snapshot(delivered, false), Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS returned incomplete PCM audio", Retryable: true}})
 			return
@@ -776,13 +779,17 @@ func (s *ttsStream) waitForRequest(ctx context.Context, done <-chan struct{}) er
 // header, its sample shows `RIFF` with 0xFFFFFFFF sizes); live responses on
 // 2026-10-07 were bare PCM, so the header is tolerated, never required.
 type wavStripper struct {
-	header  []byte
-	decided bool
+	header        []byte
+	decided       bool
+	preparedRate  uint32
+	containerEnd  int64
+	dataRemaining int64
+	finiteData    bool
 }
 
 func (w *wavStripper) write(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 	if w.decided {
-		return chunk, nil
+		return w.audio(chunk), nil
 	}
 	w.header = append(w.header, chunk...)
 	// Hold minAudioBytes, not just the 12-byte RIFF preamble, so a short text
@@ -791,12 +798,16 @@ func (w *wavStripper) write(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 		return nil, nil
 	}
 	if string(w.header[0:4]) != "RIFF" || string(w.header[8:12]) != "WAVE" {
+		if w.preparedRate != 0 && string(w.header[0:4]) == "RIFF" {
+			return nil, malformedWAV("Hamsa TTS returned a malformed WAV container")
+		}
 		w.decided = true
 		payload := w.header
 		w.header = nil
 		return payload, nil
 	}
 	cursor := 12
+	sawFormat := false
 	for {
 		if cursor+8 > len(w.header) {
 			if cursor+8 > maxWAVHeaderBytes {
@@ -808,10 +819,13 @@ func (w *wavStripper) write(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 		size := int64(binary.LittleEndian.Uint32(w.header[cursor+4 : cursor+8]))
 		body := cursor + 8
 		if id == "data" {
-			// A streamed header's data size is a placeholder running to the
-			// end of the body.
+			if w.preparedRate != 0 {
+				if !sawFormat || !w.prepareData(body, size) {
+					return nil, malformedWAV("Hamsa TTS returned invalid prepared WAV lengths")
+				}
+			}
 			w.decided = true
-			payload := append([]byte(nil), w.header[body:]...)
+			payload := w.audio(w.header[body:])
 			w.header = nil
 			return payload, nil
 		}
@@ -820,8 +834,62 @@ func (w *wavStripper) write(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 		if next > maxWAVHeaderBytes {
 			return nil, malformedWAV("Hamsa TTS returned a malformed WAV header")
 		}
+		if w.preparedRate != 0 && id == "fmt " {
+			if sawFormat || size < 16 {
+				return nil, malformedWAV("Hamsa TTS returned an invalid WAV format chunk")
+			}
+			if body+16 > len(w.header) {
+				return nil, nil
+			}
+			if !monoPCM16(w.header[body:body+16], w.preparedRate) {
+				return nil, malformedWAV("Hamsa TTS returned an incompatible WAV format")
+			}
+			sawFormat = true
+		}
 		cursor = int(next)
 	}
+}
+
+func monoPCM16(format []byte, sampleRate uint32) bool {
+	return binary.LittleEndian.Uint16(format[0:2]) == 1 &&
+		binary.LittleEndian.Uint16(format[2:4]) == 1 &&
+		binary.LittleEndian.Uint32(format[4:8]) == sampleRate &&
+		binary.LittleEndian.Uint32(format[8:12]) == sampleRate*2 &&
+		binary.LittleEndian.Uint16(format[12:14]) == 2 &&
+		binary.LittleEndian.Uint16(format[14:16]) == 16
+}
+
+func (w *wavStripper) prepareData(offset int, size int64) bool {
+	const streamingSize = 0xffffffff
+	riffSize := int64(binary.LittleEndian.Uint32(w.header[4:8]))
+	if riffSize != streamingSize {
+		w.containerEnd = riffSize + 8
+	}
+	// Hamsa documents all-ones sizes for streaming. A finite container
+	// cannot honestly contain an unbounded data chunk.
+	if size == streamingSize {
+		return w.containerEnd == 0
+	}
+	if size == 0 || size&1 != 0 || w.containerEnd != 0 && int64(offset)+size > w.containerEnd {
+		return false
+	}
+	w.finiteData = true
+	w.dataRemaining = size
+	return true
+}
+
+func (w *wavStripper) audio(chunk []byte) []byte {
+	if !w.finiteData {
+		return chunk
+	}
+	// Metadata chunks following finite audio are outside the measured data.
+	n := min(int64(len(chunk)), w.dataRemaining)
+	w.dataRemaining -= n
+	return chunk[:n]
+}
+
+func (w *wavStripper) complete(bytesRead int64) bool {
+	return w.dataRemaining == 0 && (w.containerEnd == 0 || bytesRead == w.containerEnd)
 }
 
 // flush returns bytes still held while undecided. Only a body that ended

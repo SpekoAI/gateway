@@ -187,6 +187,76 @@ func TestCommitTextStripsALeadingWAVHeader(t *testing.T) {
 	}
 }
 
+func TestPreparedTTSAcceptsOnlyCompleteCompatibleWAV(t *testing.T) {
+	pcm := []byte{9, 8, 7, 6}
+	for _, tc := range []struct {
+		name             string
+		riff, data, rate uint32
+		format           uint16
+		complete         bool
+	}{
+		{"finite", 40, 4, 16_000, 1, true},
+		{"streaming", 0xffffffff, 0xffffffff, 16_000, 1, true},
+		{"short data", 44, 8, 16_000, 1, false},
+		{"short container", 44, 4, 16_000, 1, false},
+		{"wrong rate", 40, 4, 8_000, 1, false},
+		{"wrong format", 40, 4, 16_000, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := make([]byte, 44)
+			copy(header, "RIFF")
+			binary.LittleEndian.PutUint32(header[4:], tc.riff)
+			copy(header[8:], "WAVEfmt ")
+			binary.LittleEndian.PutUint32(header[16:], 16)
+			binary.LittleEndian.PutUint16(header[20:], tc.format)
+			binary.LittleEndian.PutUint16(header[22:], 1)
+			binary.LittleEndian.PutUint32(header[24:], tc.rate)
+			binary.LittleEndian.PutUint32(header[28:], tc.rate*2)
+			binary.LittleEndian.PutUint16(header[32:], 2)
+			binary.LittleEndian.PutUint16(header[34:], 16)
+			copy(header[36:], "data")
+			binary.LittleEndian.PutUint32(header[40:], tc.data)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "audio/wav")
+				_, _ = w.Write(append(header, pcm...))
+			}))
+			t.Cleanup(server.Close)
+			adapter, err := NewTTS(TTSConfig{
+				AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true, AudioChunkBytes: 3,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := ttsRequest(server.URL+ttsEndpointPath, "ar", 16_000)
+			input, err := adapter.PrepareInput(request, "synthetic source")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, err := adapter.OpenPrepared(context.Background(), request, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = stream.(runtimepkg.AbortingProviderStream).Abort(context.Background()) })
+			if tc.complete {
+				audio, billing := drainTTS(t, stream)
+				if !bytes.Equal(audio, pcm) || billing == nil || !billing.Complete || billing.Quantities["duration_seconds"] != 1000 {
+					t.Fatalf("audio %v, billing %+v", audio, billing)
+				}
+				return
+			}
+			for {
+				event := nextTTSEvent(t, stream)
+				if event.Type == protocol.EventAudioDone || event.Billing != nil && event.Billing.Complete {
+					t.Fatalf("invalid WAV produced terminal evidence: %+v", event)
+				}
+				if event.Err != nil {
+					break
+				}
+			}
+		})
+	}
+}
+
 func TestTTSDialectFollowsTheVoicesCatalogTags(t *testing.T) {
 	t.Parallel()
 	for language, want := range map[string]string{
