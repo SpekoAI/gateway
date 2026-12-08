@@ -836,12 +836,11 @@ def _registered_envelope(
             object_pairs_hook=_registered_object,
             parse_constant=_invalid_registered_constant,
         )
-        if not isinstance(value, dict):
-            raise ValueError()
-        if stream is None:
-            if "stream" in value:
-                raise ValueError()
-        elif value.get("stream") is not stream:
+        # An evaluation body (`stream` None) has no stream field at all.
+        unexpected = (
+            "stream" in value if stream is None else value.get("stream") is not stream
+        ) if isinstance(value, dict) else True
+        if unexpected:
             raise ValueError()
     except (ValueError, TypeError, RecursionError):
         raise ValueError("registered model input is invalid") from None
