@@ -44,6 +44,11 @@ _ATTEMPT_RENDERINGS = {
     "agent-graph-localize-say/chat-completions/v1",
     "agent-graph-collect-ahead/chat-completions/v1",
 }
+# Renderings of the Router's /v1/evaluations body (contracts
+# agent-graph-routing-judge-profile.md): a graph's routing work judged by Jev.
+# Always sent with the claimed attempt id, and never to /v1/llm/responses.
+_EVALUATION_RENDERINGS = {"agent-graph-routing/typesafe-systemone/v1"}
+_EVALUATION_FIELDS = {"routing", "state", "questions"}
 _REGISTERED_EVENTS = {
     "response.created",
     "response.item.added",
@@ -278,6 +283,62 @@ class RelayEvaluationClient:
                 )
             return decoded  # type: ignore[return-value]
 
+    async def evaluate_registered(
+        self,
+        *,
+        rendering: str,
+        request_body: str,
+        work_nonce: str,
+        input_blinder: str,
+        idempotency_key: str,
+        attempt_id: str,
+    ) -> EvaluationResponse:
+        """Send one cell-rendered evaluation body under this work's bearer.
+
+        The registered-request counterpart of `evaluate` (contracts
+        agent-graph-routing-judge-profile.md): the exact request string, nonce,
+        private blinder, retry key and acquired attempt id come from the
+        caller's registered work, in the attempt envelope of
+        graph-model-request-binding.md. No retry, fallback or redirect is
+        made. A response is not a cell result commit, settlement or no-I/O
+        proof.
+        """
+        if not isinstance(rendering, str) or rendering not in _EVALUATION_RENDERINGS:
+            raise ValueError("registered model input is invalid")
+        body, headers = _registered_envelope(
+            session_id=self._platform_session_id,
+            rendering=rendering,
+            request_body=request_body,
+            work_nonce=work_nonce,
+            input_blinder=input_blinder,
+            idempotency_key=idempotency_key,
+            stream=None,
+            attempt_id=attempt_id,
+            attempt_renderings=_EVALUATION_RENDERINGS,
+        )
+        probe = active_probe()
+        probe_turn_id = probe.current_turn_id if probe is not None else None
+        async with self._session.post(
+            f"{self._base_url}/v1/evaluations",
+            data=body,
+            headers=headers,
+            allow_redirects=False,
+        ) as response:
+            if response.status != 200:
+                error = await _registered_rejection(response)
+                raise error
+            decoded = await _decode_json(response, strict=True)
+            if "error" in decoded:
+                # A 200 that reports an error is no evaluation, answers or not.
+                raise _event_error(decoded)
+            if not isinstance(decoded.get("answers"), dict):
+                raise RelayError(
+                    "Router returned a malformed evaluation response",
+                    retryable=False,
+                )
+            _report_evaluation_leg(response, probe, probe_turn_id)
+            return decoded  # type: ignore[return-value]
+
 
 class RelayLLMClient:
     """Own one authenticated HTTPS transport to the hosted Speko Router."""
@@ -355,62 +416,20 @@ class RelayLLMClient:
         attempt_id: str | None = None,
     ) -> tuple[bytes, dict[str, str]]:
         """Transport only: the cell and native router verify execution authority."""
-        if not isinstance(self._platform_session_id, str) or not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}", self._platform_session_id
-        ):
-            raise ValueError(
-                "a valid session_id is required for registered model input"
-            )
-        if not _registered_idempotency_key(idempotency_key):
-            raise ValueError("a bounded explicit idempotency_key is required")
-        try:
-            if (
-                not isinstance(rendering, str)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", rendering)
-                or not isinstance(work_nonce, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", work_nonce)
-                or not isinstance(input_blinder, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", input_blinder)
-                or not isinstance(request_body, str)
-                or not 0 < len(request_body.encode("utf-8")) <= 262144
-            ):
-                raise ValueError()
-            if rendering in _ATTEMPT_RENDERINGS:
-                if not isinstance(attempt_id, str) or not re.fullmatch(
-                    r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}",
-                    attempt_id,
-                ):
-                    raise ValueError()
-            elif attempt_id is not None:
-                raise ValueError()
-            # Inspect mode without rewriting a byte of the registered request.
-            # Reject ambiguous JSON rather than accepting a last-property wins
-            # interpretation of the stream setting.
-            value = json.loads(
-                request_body,
-                object_pairs_hook=_registered_object,
-                parse_constant=_invalid_registered_constant,
-            )
-            if not isinstance(value, dict) or value.get("stream") is not stream:
-                raise ValueError()
-        except (ValueError, TypeError, RecursionError):
-            raise ValueError("registered model input is invalid") from None
-        envelope = {
-            "speko_work_nonce": work_nonce,
-            "speko_input_blinder": input_blinder,
-            "speko_model_rendering": rendering,
-            "speko_model_request": request_body,
-        }
-        if attempt_id is not None:
-            envelope["speko_model_attempt_id"] = attempt_id
-        return json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode(
-            "utf-8"
-        ), {
-            "Idempotency-Key": idempotency_key,
-            "Speko-Client-Session-ID": self._platform_session_id,
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream" if stream else "application/json",
-        }
+        if isinstance(rendering, str) and rendering in _EVALUATION_RENDERINGS:
+            # An evaluation rendering goes to /v1/evaluations only.
+            raise ValueError("registered model input is invalid")
+        return _registered_envelope(
+            session_id=self._platform_session_id,
+            rendering=rendering,
+            request_body=request_body,
+            work_nonce=work_nonce,
+            input_blinder=input_blinder,
+            idempotency_key=idempotency_key,
+            stream=stream,
+            attempt_id=attempt_id,
+            attempt_renderings=_ATTEMPT_RENDERINGS,
+        )
 
     async def complete_registered_response(
         self,
@@ -767,6 +786,85 @@ def _strict_response_json(data: str | bytes) -> dict[str, Any]:
     # the original values: raw tool arguments remain unparsed string content.
     json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
     return value
+
+
+def _registered_envelope(
+    *,
+    session_id: object,
+    rendering: str,
+    request_body: str,
+    work_nonce: str,
+    input_blinder: str,
+    idempotency_key: str,
+    stream: bool | None,
+    attempt_id: str | None,
+    attempt_renderings: set[str],
+) -> tuple[bytes, dict[str, str]]:
+    """The attempt envelope of one registered request, and its headers.
+
+    `stream`: the body's own `stream` must be this value; None means an
+    evaluation body: exactly `routing`, `state` and `questions`. A rendering in
+    `attempt_renderings` needs an attempt id; any other refuses one.
+    """
+    if not isinstance(session_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}", session_id
+    ):
+        raise ValueError("a valid session_id is required for registered model input")
+    if not _registered_idempotency_key(idempotency_key):
+        raise ValueError("a bounded explicit idempotency_key is required")
+    try:
+        if (
+            not isinstance(rendering, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", rendering)
+            or not isinstance(work_nonce, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", work_nonce)
+            or not isinstance(input_blinder, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", input_blinder)
+            or not isinstance(request_body, str)
+            or not 0 < len(request_body.encode("utf-8")) <= 262144
+        ):
+            raise ValueError()
+        if rendering in attempt_renderings:
+            if not isinstance(attempt_id, str) or not re.fullmatch(
+                r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}",
+                attempt_id,
+            ):
+                raise ValueError()
+        elif attempt_id is not None:
+            raise ValueError()
+        # Inspect mode without rewriting a byte of the registered request.
+        # Reject ambiguous JSON rather than accepting a last-property wins
+        # interpretation of the stream setting, and escaped invalid Unicode or
+        # overflowing numbers the relay would refuse (the response rules).
+        value = _strict_response_json(request_body)
+        if stream is None:
+            # An evaluation body: exactly the profile's top-level fields.
+            if (
+                set(value) != _EVALUATION_FIELDS
+                or not isinstance(value["routing"], dict)
+                or not isinstance(value["questions"], dict)
+            ):
+                raise ValueError()
+        elif value.get("stream") is not stream:
+            raise ValueError()
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        raise ValueError("registered model input is invalid") from None
+    envelope = {
+        "speko_work_nonce": work_nonce,
+        "speko_input_blinder": input_blinder,
+        "speko_model_rendering": rendering,
+        "speko_model_request": request_body,
+    }
+    if attempt_id is not None:
+        envelope["speko_model_attempt_id"] = attempt_id
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    ), {
+        "Idempotency-Key": idempotency_key,
+        "Speko-Client-Session-ID": session_id,
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream" if stream else "application/json",
+    }
 
 
 async def _registered_rejection(response: aiohttp.ClientResponse) -> RelayError:

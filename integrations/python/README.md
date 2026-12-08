@@ -885,6 +885,14 @@ has prepared and registered for one piece of work. Use the first for a
   response. An event after the terminal event, an unknown event, or bare CR
   line endings fail the stream.
 
+`RelayEvaluationClient.evaluate_registered` sends a registered evaluation body
+the same way, with one `POST /v1/evaluations`. It takes the same arguments.
+The rendering must be `agent-graph-routing/typesafe-systemone/v1` (a graph's
+routing work judged by Jev), and `attempt_id` is required. The body must be a
+JSON object with no `stream` field. The response is read under the same 1 MiB
+and strict JSON rules and must carry `answers`. Redirects are not followed.
+`RelayLLMClient` refuses that rendering.
+
 ## Rules
 
 - `RelaySpeechClient`, `RelayTTSClient` and the registered-request methods
