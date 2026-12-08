@@ -239,7 +239,7 @@ func TestPreparedTTSAcceptsOnlyCompleteCompatibleWAV(t *testing.T) {
 			t.Cleanup(func() { _ = stream.(runtimepkg.AbortingProviderStream).Abort(context.Background()) })
 			if tc.complete {
 				audio, billing := drainTTS(t, stream)
-				if !bytes.Equal(audio, pcm) || billing == nil || !billing.Complete || billing.Quantities["duration_seconds"] != 1000 {
+				if string(audio) != string(pcm) || billing == nil || !billing.Complete || billing.Quantities["duration_seconds"] != 1000 {
 					t.Fatalf("audio %v, billing %+v", audio, billing)
 				}
 				return
