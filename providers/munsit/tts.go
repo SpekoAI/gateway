@@ -182,7 +182,8 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 	client := noRedirectClient(a.httpClient)
 	streamCtx, cancel := context.WithCancel(context.Background())
 	return &ttsStream{
-		ctx: streamCtx, cancel: cancel, events: make(chan runtimepkg.ProviderEvent, a.eventBuffer), responseProgress: make(chan struct{}, 1),
+		beginBilling: request.BeginBilling,
+		ctx:          streamCtx, cancel: cancel, events: make(chan runtimepkg.ProviderEvent, a.eventBuffer), responseProgress: make(chan struct{}, 1),
 		httpClient: client, endpoint: endpoint.String(), credential: strings.TrimSpace(credential.Value),
 		audioChunkBytes: a.audioChunkBytes, maxResponseBytes: a.maxResponseBytes, maxErrorBytes: a.maxErrorBytes,
 		gracefulCloseIdleTimeout: a.gracefulCloseIdleTimeout, headerTimeout: a.headerTimeout, model: model,
@@ -222,6 +223,7 @@ func noRedirectClient(client *http.Client) *http.Client {
 }
 
 type ttsStream struct {
+	beginBilling     func(protocol.BillingObservation)
 	ctx              context.Context
 	cancel           context.CancelFunc
 	events           chan runtimepkg.ProviderEvent
@@ -327,6 +329,11 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		headerTimedOut.Store(true)
 		requestCancel()
 	})
+	if s.beginBilling != nil {
+		started := billing.Clone()
+		started.Quantities = map[string]int64{}
+		s.beginBilling(started)
+	}
 	response, err := s.httpClient.Do(request)
 	// Stop reporting false means the callback ran or is running, so the
 	// request context is cancelled even if headers arrived: that context also

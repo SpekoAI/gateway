@@ -70,4 +70,6 @@
 // and reports that as its credit quantity.
 //
 // No route is routable until its live canary passes.
+//
+// Native synthesis marks a purchase pending before the HTTP request. A closing speech duration must identify the opened session and wire model, and fit the PCM sent to that session.
 package munsit

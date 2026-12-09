@@ -14,4 +14,6 @@
 //
 // Both directions bill 3 credits per minute of audio, rounded up to a whole
 // second per request, so each adapter reports duration_seconds at that grain.
+//
+// Native call streams record the synthesis before dispatch and require complete PCM or a valid mono PCM WAV at the negotiated rate before finalizing duration.
 package hamsa

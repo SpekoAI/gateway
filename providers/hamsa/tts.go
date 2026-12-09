@@ -221,7 +221,8 @@ func (a *TTSAdapter) open(ctx context.Context, request runtimepkg.AdapterRequest
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
 	return &ttsStream{
-		ctx: streamCtx, cancel: cancel, events: make(chan runtimepkg.ProviderEvent, a.eventBuffer), responseProgress: make(chan struct{}, 1),
+		beginBilling: request.BeginBilling,
+		ctx:          streamCtx, cancel: cancel, events: make(chan runtimepkg.ProviderEvent, a.eventBuffer), responseProgress: make(chan struct{}, 1),
 		httpClient: noRedirectClient(a.httpClient), endpoint: endpoint.String(), credential: credential,
 		audioChunkBytes: a.audioChunkBytes, maxResponseBytes: a.maxResponseBytes, maxErrorBytes: a.maxErrorBytes,
 		gracefulCloseIdleTimeout: a.gracefulCloseIdleTimeout, headerTimeout: a.headerTimeout,
@@ -277,6 +278,7 @@ func noRedirectClient(client *http.Client) *http.Client {
 }
 
 type ttsStream struct {
+	beginBilling     func(protocol.BillingObservation)
 	ctx              context.Context
 	cancel           context.CancelFunc
 	events           chan runtimepkg.ProviderEvent
@@ -392,7 +394,7 @@ func (s *ttsStream) commitText(ctx context.Context, input *preparedTTSInput) err
 	}
 	request.Header.Set("Authorization", "Token "+s.credential)
 	request.Header.Set("Content-Type", "application/json")
-	if input != nil {
+	if input != nil || s.beginBilling != nil {
 		request.GetBody = nil
 		request.Header.Set("Accept-Encoding", "identity")
 	}
@@ -403,6 +405,13 @@ func (s *ttsStream) commitText(ctx context.Context, input *preparedTTSInput) err
 		headerTimedOut.Store(true)
 		requestCancel()
 	})
+	billing := &protocol.BillingObservation{
+		OperationID: fmt.Sprintf("synthesis-%d", s.billingSequence.Add(1)), Model: s.model,
+		Mode: "streaming", Quantities: map[string]int64{"duration_seconds": 0},
+	}
+	if s.beginBilling != nil {
+		s.beginBilling(billing.Clone())
+	}
 	response, err := s.httpClient.Do(request)
 	// Stop reporting false means the callback ran or is running, so the
 	// request context is cancelled even if headers arrived: that context also
@@ -431,18 +440,18 @@ func (s *ttsStream) commitText(ctx context.Context, input *preparedTTSInput) err
 		return providerErr
 	}
 	mediaType, _, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	fullPCM := input == nil || upstream.FullIdentityResponse(response) && len(response.Header.Values("Content-Type")) == 1 &&
+	fullPCM := input == nil && s.beginBilling == nil || upstream.FullIdentityResponse(response) && len(response.Header.Values("Content-Type")) == 1 &&
 		slices.Contains([]string{"audio/pcm", "audio/wav", "audio/wave", "audio/x-wav"}, mediaType)
 	if mediaErr != nil || !strings.HasPrefix(strings.ToLower(mediaType), "audio/") || !fullPCM {
 		_ = response.Body.Close()
 		s.abandonRequest(requestCancel, done)
 		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS returned an unexpected success content type", Retryable: true, ProviderStatus: response.StatusCode}
 	}
-	billing := &protocol.BillingObservation{
-		OperationID:       fmt.Sprintf("synthesis-%d", s.billingSequence.Add(1)),
-		ProviderRequestID: strings.TrimSpace(response.Header.Get("X-Request-Id")),
-		Model:             s.model, Mode: "streaming",
-		Quantities: map[string]int64{"duration_seconds": 0},
+	billing.ProviderRequestID = strings.TrimSpace(response.Header.Get("X-Request-Id"))
+	if len(billing.ProviderRequestID) > 512 && s.beginBilling != nil {
+		_ = response.Body.Close()
+		s.abandonRequest(requestCancel, done)
+		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa returned an oversized request ID"}
 	}
 	s.readers.Add(1)
 	go s.readResponse(requestCtx, response, requestCancel, done, billing)
@@ -581,7 +590,7 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 	reader := &io.LimitedReader{R: response.Body, N: s.maxResponseBytes + 1}
 	buffer := make([]byte, s.audioChunkBytes)
 	var header wavStripper
-	if s.prepared {
+	if s.prepared || s.beginBilling != nil {
 		header.preparedRate = uint32(s.bytesPerSecond / 2)
 	}
 	var carry []byte
@@ -659,12 +668,12 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 			s.emit(requestCtx, runtimepkg.ProviderEvent{Billing: snapshot(0, false), Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS completed without returning audio", Retryable: true}})
 			return
 		}
-		if s.prepared && (len(carry) != 0 || !header.complete(total) || response.ContentLength >= 0 && total != response.ContentLength ||
+		if (s.prepared || s.beginBilling != nil) && (len(carry) != 0 || !header.complete(total) || response.ContentLength >= 0 && total != response.ContentLength ||
 			response.ContentLength < 0 && response.ProtoMajor < 2 && !slices.Contains(response.TransferEncoding, "chunked")) {
 			s.emit(requestCtx, runtimepkg.ProviderEvent{Billing: snapshot(delivered, false), Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS returned incomplete PCM audio", Retryable: true}})
 			return
 		}
-		// A lone trailing byte is dropped on the ordinary stream.
+		// Direct streams without native billing retain their historical byte handling.
 		s.markIdle(done)
 		s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Billing: snapshot(delivered, true)})
 		return

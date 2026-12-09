@@ -19,7 +19,7 @@ import (
 
 const (
 	openMetadata    = `{"type":"Metadata","session_id":"sess-1","correlation_id":null,"model":"munsit-v2","protocol_version":1,"channels":1,"sample_rate":16000}`
-	closingMetadata = `{"type":"Metadata","session_id":"sess-1","audio_seconds_billed":3.56,"turn_count":1}`
+	closingMetadata = `{"type":"Metadata","session_id":"sess-1","audio_seconds_billed":0.02,"turn_count":1}`
 )
 
 // fakeListen stands in for wss://api.munsit.com/api/v1/listen: it records
@@ -311,7 +311,7 @@ func TestTurnMapsCumulativePartialsFinalAndUtteranceEnd(t *testing.T) {
 		t.Fatalf("speech.ended = %v", data)
 	}
 	billing := events[7].Billing
-	if billing == nil || !billing.Complete || billing.Quantities["duration_seconds"] != 3560 || billing.OperationID != "stream" || billing.ProviderRequestID != "sess-1" || billing.Language != "ar" {
+	if billing == nil || !billing.Complete || billing.Quantities["duration_seconds"] != 20 || billing.OperationID != "stream" || billing.ProviderRequestID != "sess-1" || billing.Language != "ar" {
 		t.Fatalf("closing billing = %+v", billing)
 	}
 	if merged, err := protocol.MergeBillingObservation(*events[1].Billing, *billing); err != nil || !merged.Complete {
@@ -672,6 +672,28 @@ func TestOpenNeverSendsOnEvents(t *testing.T) {
 			var providerErr *runtimepkg.ProviderError
 			if !errors.As(failure, &providerErr) || providerErr.Code != "provider_unavailable" || !providerErr.Retryable {
 				t.Fatalf("failure = %#v, want a retryable close", failure)
+			}
+		})
+	}
+}
+
+func TestClosingBilledSecondsRequireTheSameSessionModelAndSentAudio(t *testing.T) {
+	for _, tc := range []struct {
+		name, session, model, seconds string
+		closed, complete              bool
+	}{
+		{"exact", "id", "munsit-en-ar-v1", "0.02", true, true},
+		{"before close", "id", "munsit-en-ar-v1", "0.02", false, false},
+		{"different session", "other", "munsit-en-ar-v1", "0.02", true, false},
+		{"different model", "id", "munsit-v2", "0.02", true, false},
+		{"over sent audio", "id", "munsit-en-ar-v1", "0.021", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := sttStream{model: "munsit-en-ar", language: "en", sessionID: "id", serveModel: "munsit-en-ar-v1", bytesPerSecond: 32000, audioBytes: 640, closeSent: tc.closed}
+			msg := serverMessage{SessionID: tc.session, Model: tc.model}
+			o := s.closingBilling(msg, []byte(`{"audio_seconds_billed":`+tc.seconds+`}`))
+			if o.Complete != tc.complete || (!tc.complete && len(o.Quantities) != 0) {
+				t.Fatal(o)
 			}
 		})
 	}

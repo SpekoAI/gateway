@@ -667,3 +667,63 @@ func TestPreparedTTSRejectsPartialAndEncodedRepresentations(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeCommitRecordsUncertainPurchaseBeforeHeaders(t *testing.T) {
+	observed := make(chan protocol.BillingObservation, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case o := <-observed:
+			if o.Complete || o.OperationID != "synthesis-1" {
+				t.Errorf("dispatch observation = %+v", o)
+			}
+		default:
+			t.Error("provider I/O preceded billing marker")
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+	req := ttsRequest(server.URL, "ar", 16000)
+	req.BeginBilling = func(o protocol.BillingObservation) { observed <- o }
+	stream := openTTS(t, server, req)
+	if err := stream.AppendText(context.Background(), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CommitText(context.Background()); err == nil {
+		t.Fatal("missing header failure")
+	}
+}
+
+func TestNativeIncompletePCMLeavesSynthesisUnresolved(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "audio/pcm")
+		_, _ = w.Write(make([]byte, 33))
+	}))
+	defer server.Close()
+	req := ttsRequest(server.URL, "ar", 16000)
+	req.BeginBilling = func(protocol.BillingObservation) {}
+	stream := openTTS(t, server, req)
+	if err := stream.AppendText(context.Background(), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CommitText(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case event, ok := <-stream.Events():
+			if !ok || event.Billing != nil && event.Billing.Complete {
+				t.Fatal("truncated PCM finalized")
+			}
+			if event.Err != nil {
+				return
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("truncated PCM did not terminate")
+		}
+	}
+}

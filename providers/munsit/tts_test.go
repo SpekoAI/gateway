@@ -697,3 +697,33 @@ func requestDoneOf(provider runtimepkg.ProviderStream) chan struct{} {
 	defer tts.stateMu.Unlock()
 	return tts.requestDone
 }
+
+func TestNativeCommitRecordsUncertainPurchaseBeforeHeaders(t *testing.T) {
+	observed := make(chan protocol.BillingObservation, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case o := <-observed:
+			if o.Complete || o.OperationID != "synthesis-1" {
+				t.Errorf("dispatch observation = %+v", o)
+			}
+		default:
+			t.Error("provider I/O preceded billing marker")
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+	req := ttsRequest(server.URL, "ar", 16000)
+	req.BeginBilling = func(o protocol.BillingObservation) { observed <- o }
+	stream := openTTS(t, server, req, TTSConfig{})
+	if err := stream.AppendText(context.Background(), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CommitText(context.Background()); err == nil {
+		t.Fatal("missing header failure")
+	}
+}

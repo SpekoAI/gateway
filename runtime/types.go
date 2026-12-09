@@ -169,6 +169,10 @@ func ProviderPhysicalDeadline(ctx context.Context) time.Time {
 
 // AdapterRequest contains the concrete, already-validated execution choice.
 type AdapterRequest struct {
+	// BeginBilling records an incomplete synthesis immediately before provider I/O.
+	// A relay can retain the operation even when headers and audio never arrive.
+	// Subsequent ProviderEvents carry the same operation ID and measured quantities.
+	BeginBilling func(protocol.BillingObservation)
 	// Continuation requests a stable ResumableProviderStream event source.
 	Continuation bool
 	// PhysicalDeadline is an optional monotonic cap derived by the Engine from
