@@ -1,12 +1,12 @@
-// Package azure is the relay's integration for Microsoft's in-house MAI
-// speech models on Azure. It carries three adapters:
+// Package azure is the relay's integration for Microsoft's Azure Speech and Foundry
+// speech models. It carries three adapters:
 //
 //   - BatchAdapter: MAI-Transcribe-2 and MAI-Transcribe-2.5 prerecorded
 //     speech-to-text through the Azure Speech fast-transcription REST endpoint
 //     in "enhanced mode" (batch.go; wire facts below).
 //   - RealtimeAdapter: MAI-Transcribe-2-Streaming realtime speech-to-text
 //     through the Microsoft Foundry Realtime API (realtime.go).
-//   - TTSAdapter: MAI-Voice-2.1 and MAI-Voice-2.1-Flash text-to-speech
+//   - TTSAdapter: DragonHDLatestNeural, MAI-Voice-2.1 and MAI-Voice-2.1-Flash synthesis
 //     through the Speech service's SSML REST action (tts.go).
 //
 // The batch and TTS adapters authenticate with an Azure Speech resource key;
@@ -40,6 +40,14 @@
 //     batch table (tl, no; no as/bn/gu/ml/or/pa/te/yue). Served globally from
 //     swedencentral, centralus, southindia/southeastasia (eastus2 coming).
 //     Introductory price $0.54 per audio hour through 2026-12-31.
+//
+// # Dragon HD synthesis
+//
+// DragonHDLatestNeural uses the Azure Speech SSML REST action with a
+// subscription key. Omitted voices select en-US-Ava. The SSML voice ends
+// in :DragonHDLatestNeural, including when a caller supplies a bare persona.
+// A voice from another tier is refused before synthesis. The managed Speech
+// key is populated; its live access to Dragon HD has not been verified.
 //
 // # MAI-Voice-2.1 wire facts
 //

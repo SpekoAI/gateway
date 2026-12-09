@@ -148,6 +148,9 @@ func TestTTSPostsSSMLAndStreamsSampleAlignedPCM(t *testing.T) {
 func TestSSMLVoiceNameMakesTheRoutedModelAuthoritative(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct{ voice, model, want string }{
+		{"", TTSModelDragonHD, "en-US-Ava:DragonHDLatestNeural"},
+		{"en-US-Andrew", TTSModelDragonHD, "en-US-Andrew:DragonHDLatestNeural"},
+		{"en-US-Ava:DragonHDLatestNeural", TTSModelDragonHD, "en-US-Ava:DragonHDLatestNeural"},
 		{"", TTSModelMAIVoice21, "en-US-Harper:MAI-Voice-2.1"},
 		{"en-IN-Priya", TTSModelMAIVoice21, "en-IN-Priya:MAI-Voice-2.1"},
 		{"en-US-Harper:MAI-Voice-2", TTSModelMAIVoice21Flash, "en-US-Harper:MAI-Voice-2.1-Flash"},
@@ -165,6 +168,31 @@ func TestSSMLVoiceNameMakesTheRoutedModelAuthoritative(t *testing.T) {
 		if !errors.As(err, &providerErr) || providerErr.Code != "invalid_request" {
 			t.Fatalf("SSMLVoiceName(%q) err = %v, want invalid_request", voice, err)
 		}
+	}
+}
+
+func TestTTSDragonHDBindsTheSSMLTier(t *testing.T) {
+	server, captured := newFakeSynthesis(t, http.StatusOK, "audio/pcm", []byte{0, 0})
+	adapter := ttsAdapterFor(t, server)
+	for _, voice := range []string{"en-US-Harper:MAI-Voice-2.1", "en-US-Ava:DragonHDFlashLatestNeural"} {
+		if _, err := adapter.Open(context.Background(), ttsRequest(server.URL, TTSModelDragonHD, voice)); err == nil {
+			t.Fatal("accepted another voice tier")
+		}
+	}
+	stream, err := adapter.Open(context.Background(), ttsRequest(server.URL, TTSModelDragonHD, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close(context.Background())
+	if err := stream.AppendText(context.Background(), "Hello"); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CommitText(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	request := <-captured
+	if request.path != ttsPath || request.outputFormat != "raw-24khz-16bit-mono-pcm" || !strings.Contains(request.body, "en-US-Ava:DragonHDLatestNeural") {
+		t.Fatal("Dragon default did not reach the existing SSML action")
 	}
 }
 
