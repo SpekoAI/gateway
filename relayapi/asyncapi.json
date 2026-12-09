@@ -1293,6 +1293,11 @@
           "turn_silence_updates": {
             "type": "boolean",
             "description": "True when the routed provider takes a session.update turn_silence mid-session. Absent means the server ignores one, and the session keeps the silences it opened with. Sent only as true."
+          },
+          "lease_expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339 UTC instant when a non-extendable slot-backed stream's lease ends, so persistent STT clients can roll over at a turn boundary before the edge closes the stream. Absent on extendable sessions and older relays."
           }
         },
         "required": [

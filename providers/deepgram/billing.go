@@ -33,29 +33,28 @@ const multilingualLanguage = "multi"
 // determined at request time at all. A caller that names a language gets a
 // priced request; one that does not gets a flagged, unpriced one.
 //
-// smart_format, filler_words and profanity_filter are base keys on both
-// paths: they change how the transcript is written, and Deepgram does not
-// sell them. Its price list names what is "billed on top of transcription"
-// (redaction, keyterm prompting, entity detection and, on streaming, speaker
-// diarization) and says "Smart formatting is included at no cost"; filler
-// words and profanity filtering are not on that list (deepgram.com/pricing,
-// read 2026-12-06). A request that sets one is billed as the same variant as
-// one that does not.
+// smart_format, punctuate, numerals, filler_words, profanity_filter,
+// endpointing and utterance_end_ms are base keys: they control formatting and
+// silence endpointing, and Deepgram does not sell them as add-ons. Its price
+// list names what is "billed on top of transcription" (redaction, keyterm
+// prompting, entity detection and, on streaming, speaker diarization) and says
+// "Smart formatting is included at no cost"; punctuation, numerals, filler
+// words, profanity filtering and endpointing are not on that list. A request
+// that sets them is billed as the same variant as one that does not.
 var streamingBaseQueryKeys = map[string]bool{
 	"model": true, "encoding": true, "sample_rate": true, "channels": true,
-	"interim_results": true, "endpointing": true, "language": true,
+	"interim_results": true, "endpointing": true, "utterance_end_ms": true,
+	"language": true, "punctuate": true, "numerals": true,
 	"smart_format": true, "filler_words": true, "profanity_filter": true,
 	"tag": true, "extra": true, mipOptOutParam: true,
 }
 
-// punctuate, smart_format and utterances are base keys on the prerecorded
-// path because this adapter sets all three on EVERY request (batch.go). No
-// caller can make a Deepgram batch request without them, so they cannot be
-// what "before add-ons" excludes — the published prerecorded rate would
-// describe no request this adapter is able to send.
+// punctuate, numerals, smart_format and utterances are base keys on the
+// prerecorded path; batch.go sets punctuate, smart_format and utterances on
+// EVERY request.
 var batchBaseQueryKeys = map[string]bool{
-	"model": true, "language": true, "punctuate": true, "smart_format": true,
-	"filler_words": true, "profanity_filter": true,
+	"model": true, "language": true, "punctuate": true, "numerals": true,
+	"smart_format": true, "filler_words": true, "profanity_filter": true,
 	"utterances": true, "extra": true, mipOptOutParam: true,
 }
 

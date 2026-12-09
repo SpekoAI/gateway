@@ -382,6 +382,12 @@ class RelaySpeechClient:
                     "turn_events": turn_events and ready.get("turn_events") is True,
                     "turn_silence_updates": config.kind == "stt"
                     and ready.get("turn_silence_updates") is True,
+                    **(
+                        {"lease_expires_at": ready["lease_expires_at"]}
+                        if isinstance(ready.get("lease_expires_at"), str)
+                        and ready["lease_expires_at"]
+                        else {}
+                    ),
                 },
                 text_limit=text_limit,
                 commit_ids=ready.get("commit_ids") is True,

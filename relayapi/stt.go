@@ -505,6 +505,11 @@ type STTSessionReady struct {
 	// session.update turn_silence mid-session. Absent means the server
 	// ignores one: the session keeps the silences it opened with.
 	TurnSilenceUpdates bool `json:"turn_silence_updates,omitempty"`
+	// LeaseExpiresAt is the RFC 3339 UTC instant when a non-extendable
+	// slot-backed stream's lease ends, so persistent STT clients can roll over
+	// cleanly at a turn boundary before the edge closes the stream. Absent on
+	// extendable sessions and older relays.
+	LeaseExpiresAt string `json:"lease_expires_at,omitempty"`
 }
 
 // Validate checks the frame tag, request id, and route.
