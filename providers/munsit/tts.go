@@ -330,6 +330,8 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		requestCancel()
 	})
 	if s.beginBilling != nil {
+		request.GetBody = nil
+		request.Header.Set("Accept-Encoding", "identity")
 		started := billing.Clone()
 		started.Quantities = map[string]int64{}
 		s.beginBilling(started)
@@ -365,6 +367,11 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		_ = response.Body.Close()
 		s.abandonRequest(requestCancel, done)
 		return providerErr
+	}
+	if s.beginBilling != nil && (!upstream.FullIdentityResponse(response) || len(response.Header.Values("Content-Type")) != 1) {
+		_ = response.Body.Close()
+		s.abandonRequest(requestCancel, done)
+		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit returned an incomplete or encoded representation", Retryable: true, ProviderStatus: response.StatusCode}
 	}
 	if err := s.checkFormat(response.Header.Get("Content-Type")); err != nil {
 		err.ProviderStatus = response.StatusCode
@@ -527,6 +534,10 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 		}
 		if !started {
 			finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS completed without returning audio", Retryable: true}})
+			return
+		}
+		if s.beginBilling != nil && (len(carry) != 0 || !upstream.CompleteBody(response, total)) {
+			finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit returned incomplete PCM audio", Retryable: true}})
 			return
 		}
 		completeBilling := *billing

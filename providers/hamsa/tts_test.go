@@ -727,3 +727,56 @@ func TestNativeIncompletePCMLeavesSynthesisUnresolved(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeBillingQualifiesResponseBeforeCompleting(t *testing.T) {
+	for _, tc := range []struct {
+		name, media, body            string
+		headerFailure, confirmedZero bool
+	}{
+		{"wrong rate", "audio/pcm;rate=8000", "0123456789012345", true, false},
+		{"wrong channels", "audio/pcm;channels=2", "0123456789012345", true, false},
+		{"wrong codec", "audio/wav;codec=opus", "0123456789012345", true, false},
+		{"big endian WAV", "audio/wav", "RIFX0000WAVE1234", false, false},
+		{"unknown token", "audio/wav", "unknown", false, false},
+		{"truncated WAV", "audio/wav", "RIFF", false, false},
+		{"verified rejection", "audio/wav", "aborted", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.media)
+				w.Header().Set("X-Request-ID", "vendor-42")
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			req := ttsRequest(server.URL, "ar", 16000)
+			var marked []protocol.BillingObservation
+			req.BeginBilling = func(o protocol.BillingObservation) { marked = append(marked, o) }
+			stream := openTTS(t, server, req)
+			if err := stream.AppendText(context.Background(), "text"); err != nil {
+				t.Fatal(err)
+			}
+			err := stream.CommitText(context.Background())
+			if len(marked) != 2 || marked[0].OperationID != marked[1].OperationID || marked[0].ProviderRequestID != "" || marked[1].ProviderRequestID != "vendor-42" || marked[1].Complete {
+				t.Fatalf("billing before body = %+v", marked)
+			}
+			if (err != nil) != tc.headerFailure {
+				t.Fatalf("commit error %v", err)
+			}
+			if tc.headerFailure {
+				return
+			}
+			for {
+				e := nextTTSEvent(t, stream)
+				if len(e.Audio) > 0 || e.Type == protocol.EventAudioDone {
+					t.Fatal("invalid response played as audio")
+				}
+				if e.Err != nil {
+					if e.Billing == nil || e.Billing.Complete != tc.confirmedZero || e.Billing.ProviderRequestID != "vendor-42" || e.Billing.Quantities["duration_seconds"] != 0 {
+						t.Fatalf("terminal billing = %+v", e.Billing)
+					}
+					return
+				}
+			}
+		})
+	}
+}

@@ -127,6 +127,4 @@
 // stance every sibling takes toward provider-side idle and lifetime limits:
 // the socket simply ends, and the runtime's lease machinery is the layer that
 // owns session duration.
-//
-// With MultiUtterance, a call opens a new vendor socket for each utterance and drains committed audio on close.
 package gradium

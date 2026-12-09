@@ -727,3 +727,60 @@ func TestNativeCommitRecordsUncertainPurchaseBeforeHeaders(t *testing.T) {
 		t.Fatal("missing header failure")
 	}
 }
+
+func TestNativeBillingRequiresFullAlignedResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status, size int
+		complete     bool
+	}{
+		{"partial", http.StatusPartialContent, 4, false},
+		{"half sample", http.StatusOK, 3, false},
+		{"whole samples", http.StatusOK, 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "audio/raw;codec=pcm16;rate=16000;channels=1")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write(make([]byte, tc.size))
+			}))
+			defer server.Close()
+			req := ttsRequest(server.URL, "ar", 16000)
+			var started protocol.BillingObservation
+			req.BeginBilling = func(o protocol.BillingObservation) { started = o }
+			stream := openTTS(t, server, req, TTSConfig{})
+			if err := stream.AppendText(context.Background(), "abc"); err != nil {
+				t.Fatal(err)
+			}
+			err := stream.CommitText(context.Background())
+			if started.OperationID == "" || started.Complete || len(started.Quantities) > 0 {
+				t.Fatalf("dispatch record = %+v", started)
+			}
+			if tc.status != http.StatusOK {
+				if err == nil {
+					t.Fatal("partial representation accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for {
+				select {
+				case e, ok := <-stream.Events():
+					if !ok {
+						t.Fatal("stream closed before terminal evidence")
+					}
+					if e.Type == protocol.EventAudioDone || e.Err != nil {
+						if e.Billing == nil || e.Billing.OperationID != started.OperationID || e.Billing.Complete != tc.complete || (e.Type == protocol.EventAudioDone) != tc.complete {
+							t.Fatalf("terminal event = %+v", e)
+						}
+						return
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("no terminal evidence")
+				}
+			}
+		})
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -433,29 +434,59 @@ func (s *ttsStream) commitText(ctx context.Context, input *preparedTTSInput) err
 		}
 		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS request could not be sent", Retryable: true, Cause: err}
 	}
+	billing.ProviderRequestID = strings.TrimSpace(response.Header.Get("X-Request-Id"))
+	if s.beginBilling != nil && billing.ProviderRequestID != "" {
+		if len(billing.ProviderRequestID) > 512 || len(response.Header.Values("X-Request-Id")) != 1 {
+			_ = response.Body.Close()
+			s.abandonRequest(requestCancel, done)
+			return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa returned an invalid request ID"}
+		}
+		s.beginBilling(billing.Clone())
+	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		providerErr := s.statusError(response, requestCancel)
 		_ = response.Body.Close()
 		s.abandonRequest(requestCancel, done)
 		return providerErr
 	}
-	mediaType, _, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	mediaType, params, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	fullPCM := input == nil && s.beginBilling == nil || upstream.FullIdentityResponse(response) && len(response.Header.Values("Content-Type")) == 1 &&
 		slices.Contains([]string{"audio/pcm", "audio/wav", "audio/wave", "audio/x-wav"}, mediaType)
+	if s.beginBilling != nil && !pcmParameters(params, s.bytesPerSecond/2) {
+		fullPCM = false
+	}
 	if mediaErr != nil || !strings.HasPrefix(strings.ToLower(mediaType), "audio/") || !fullPCM {
 		_ = response.Body.Close()
 		s.abandonRequest(requestCancel, done)
 		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS returned an unexpected success content type", Retryable: true, ProviderStatus: response.StatusCode}
 	}
-	billing.ProviderRequestID = strings.TrimSpace(response.Header.Get("X-Request-Id"))
-	if len(billing.ProviderRequestID) > 512 && s.beginBilling != nil {
-		_ = response.Body.Close()
-		s.abandonRequest(requestCancel, done)
-		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa returned an oversized request ID"}
-	}
 	s.readers.Add(1)
 	go s.readResponse(requestCtx, response, requestCancel, done, billing)
 	return nil
+}
+
+// Bare media types are common. For declared parameters, qualify only the
+// sample format the request can actually play and measure.
+func pcmParameters(params map[string]string, rate int64) bool {
+	for key, value := range params {
+		switch key {
+		case "rate":
+			if value != strconv.FormatInt(rate, 10) {
+				return false
+			}
+		case "codec":
+			if !strings.EqualFold(value, "pcm16") && !strings.EqualFold(value, "pcm_s16le") {
+				return false
+			}
+		case "channels":
+			if value != "1" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // statusError reads the error body under the header timeout: the runtime holds
@@ -649,6 +680,10 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 		// A short body that reads as text is a rejection Hamsa sent with a 200
 		// and did not charge for, never audio.
 		if total < minAudioBytes && !started && textBody(header.header) {
+			if s.beginBilling != nil && (!bytes.Equal(header.header, []byte("aborted")) || !upstream.CompleteBody(response, total)) {
+				s.emit(requestCtx, runtimepkg.ProviderEvent{Billing: snapshot(0, false), Err: malformedWAV("Hamsa returned an unconfirmed synthesis response")})
+				return
+			}
 			reason := strings.TrimSpace(string(header.header))
 			s.emit(requestCtx, runtimepkg.ProviderEvent{Billing: snapshot(0, true), Err: &runtimepkg.ProviderError{Code: "invalid_request", Message: fmt.Sprintf("Hamsa TTS returned %q instead of audio; check that the speaker exists in the form given (voice name or catalog UUID)", reason)}})
 			return
@@ -668,8 +703,7 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 			s.emit(requestCtx, runtimepkg.ProviderEvent{Billing: snapshot(0, false), Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS completed without returning audio", Retryable: true}})
 			return
 		}
-		if (s.prepared || s.beginBilling != nil) && (len(carry) != 0 || !header.complete(total) || response.ContentLength >= 0 && total != response.ContentLength ||
-			response.ContentLength < 0 && response.ProtoMajor < 2 && !slices.Contains(response.TransferEncoding, "chunked")) {
+		if (s.prepared || s.beginBilling != nil) && (len(carry) != 0 || !header.complete(total) || !upstream.CompleteBody(response, total)) {
 			s.emit(requestCtx, runtimepkg.ProviderEvent{Billing: snapshot(delivered, false), Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa TTS returned incomplete PCM audio", Retryable: true}})
 			return
 		}
@@ -808,7 +842,7 @@ func (w *wavStripper) write(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 		return nil, nil
 	}
 	if string(w.header[0:4]) != "RIFF" || string(w.header[8:12]) != "WAVE" {
-		if w.preparedRate != 0 && string(w.header[0:4]) == "RIFF" {
+		if w.preparedRate != 0 && unsupportedAudioContainer(w.header) {
 			return nil, malformedWAV("Hamsa TTS returned a malformed WAV container")
 		}
 		w.decided = true
@@ -858,6 +892,18 @@ func (w *wavStripper) write(chunk []byte) ([]byte, *runtimepkg.ProviderError) {
 		}
 		cursor = int(next)
 	}
+}
+
+// These file signatures denote containers whose bytes are not raw PCM.
+func unsupportedAudioContainer(b []byte) bool {
+	if len(b) < 4 {
+		return false
+	}
+	switch string(b[:4]) {
+	case "RIFF", "RIFX", "RF64", "BW64", "FORM", "OggS", "fLaC", ".snd", "caff":
+		return true
+	}
+	return bytes.HasPrefix(b, []byte("ID3")) || len(b) >= 8 && string(b[4:8]) == "ftyp"
 }
 
 func monoPCM16(format []byte, sampleRate uint32) bool {
@@ -955,7 +1001,7 @@ func (w *wavStripper) flush() ([]byte, *runtimepkg.ProviderError) {
 	w.decided = true
 	payload := w.header
 	w.header = nil
-	if len(payload) >= minAudioBytes || bytes.HasPrefix(payload, []byte("RIFF")) {
+	if len(payload) >= minAudioBytes || bytes.HasPrefix(payload, []byte("RIFF")) || w.preparedRate != 0 && unsupportedAudioContainer(payload) {
 		return nil, malformedWAV("Hamsa TTS returned a WAV header with no data chunk")
 	}
 	return payload, nil

@@ -16,4 +16,6 @@
 // second per request, so each adapter reports duration_seconds at that grain.
 //
 // Native call streams record the synthesis before dispatch and require complete PCM or a valid mono PCM WAV at the negotiated rate before finalizing duration.
+// A native stream retains the request ID on headers. Only a fully framed, exact
+// aborted response confirms zero work. Other ambiguous bodies stay unresolved.
 package hamsa

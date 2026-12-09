@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -14,6 +15,14 @@ func FullIdentityResponse(response *http.Response) bool {
 	return response.StatusCode == http.StatusOK && len(response.Header.Values("Content-Range")) == 0 &&
 		!response.Uncompressed && len(response.Header.Values("Content-Encoding")) <= 1 &&
 		(response.Header.Get("Content-Encoding") == "" || strings.EqualFold(response.Header.Get("Content-Encoding"), "identity"))
+}
+
+// CompleteBody reports whether a clean EOF proves the full body was received.
+func CompleteBody(response *http.Response, received int64) bool {
+	if response.ContentLength >= 0 {
+		return received == response.ContentLength
+	}
+	return response.ProtoMajor >= 2 || slices.Contains(response.TransferEncoding, "chunked")
 }
 
 // HTTPPolicy is the HTTPS counterpart of WebSocketPolicy: an immutable host

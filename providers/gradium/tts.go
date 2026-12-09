@@ -28,8 +28,6 @@ const (
 // always come from the signed session plan and its provider-neutral request
 // options, never from this configuration.
 type TTSConfig struct {
-	// MultiUtterance keeps a call open across vendor end_of_stream frames.
-	MultiUtterance        bool
 	AdapterID             string
 	HTTPClient            *http.Client
 	EventBuffer           int
@@ -40,7 +38,6 @@ type TTSConfig struct {
 
 // TTSAdapter implements Gradium's /api/speech/tts WebSocket API.
 type TTSAdapter struct {
-	multiUtterance  bool
 	id              string
 	httpClient      *http.Client
 	eventBuffer     int
@@ -71,7 +68,6 @@ func NewTTS(config TTSConfig) (*TTSAdapter, error) {
 	}
 	return &TTSAdapter{
 		id:              config.AdapterID,
-		multiUtterance:  config.MultiUtterance,
 		httpClient:      config.HTTPClient,
 		eventBuffer:     config.EventBuffer,
 		maxMessageBytes: config.MaxMessageBytes,
@@ -86,17 +82,6 @@ func (a *TTSAdapter) ID() string { return a.id }
 // "Session not found. Send setup first." (code 1002), so setup cannot be
 // deferred to the first AppendText.
 func (a *TTSAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (runtimepkg.ProviderStream, error) {
-	first, err := a.openSocket(ctx, request)
-	if err != nil {
-		return nil, err
-	}
-	if !a.multiUtterance {
-		return first, nil
-	}
-	return newCallStream(a, request, first), nil
-}
-
-func (a *TTSAdapter) openSocket(ctx context.Context, request runtimepkg.AdapterRequest) (*ttsStream, error) {
 	if request.Kind != protocol.SessionKindTTS {
 		return nil, fmt.Errorf("gradium supports tts sessions, got %q", request.Kind)
 	}
