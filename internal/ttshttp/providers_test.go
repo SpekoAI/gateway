@@ -2,6 +2,7 @@ package ttshttp_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -111,9 +112,15 @@ func TestPreparedProvidersReportSentScalarsOnlyOnCleanCompletion(t *testing.T) {
 				{name: "wrong type", contentType: "text/html", body: provider.audio},
 			}
 			if provider.name == "inworld" {
+				partial := strings.Replace(provider.audio, ":8,", ":4,", 1)
+				wavHeader := base64.StdEncoding.EncodeToString([]byte("RIFF\x04\x00\x00\x00WAVE"))
 				cases = append(cases,
 					responseCase{name: "late provider error", contentType: provider.contentType, body: provider.audio + "\n" + `{"error":{"code":13}}`},
 					responseCase{name: "vendor unit mismatch", contentType: provider.contentType, body: strings.Replace(provider.audio, ":8,", ":16,", 1)},
+					responseCase{name: "fragmented counts", contentType: provider.contentType, body: partial + "\n" + partial},
+					responseCase{name: "repeated positive count", contentType: provider.contentType, body: provider.audio + "\n" + provider.audio},
+					responseCase{name: "zero follow-up count", contentType: provider.contentType, body: provider.audio + "\n" + `{"result":{"usage":{"processedCharactersCount":0}}}`, complete: true},
+					responseCase{name: "WAV header only", contentType: provider.contentType, body: strings.Replace(provider.audio, "AQIDBA==", wavHeader, 1)},
 				)
 			}
 			for _, tc := range cases {

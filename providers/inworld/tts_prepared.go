@@ -138,7 +138,7 @@ type preparedHTTPReply struct {
 func (p preparedTTSInput) readNDJSON(reader io.Reader, emit func([]byte) bool) error {
 	lines := bufio.NewScanner(reader)
 	lines.Buffer(make([]byte, 32<<10), 8<<20)
-	var units int64
+	countConfirmed := false
 	for lines.Scan() {
 		line := bytes.TrimSpace(lines.Bytes())
 		if len(line) == 0 {
@@ -155,16 +155,26 @@ func (p preparedTTSInput) readNDJSON(reader io.Reader, emit func([]byte) bool) e
 			}
 			if usage.Units != nil {
 				count := *usage.Units
-				if count < 0 || count > p.utf16Units-units {
-					return errors.New("inworld: prepared TTS response exceeds expected units")
+				if count < 0 || count > 0 && (countConfirmed || count != p.utf16Units) {
+					return errors.New("inworld: prepared TTS response has conflicting input counts")
 				}
-				units += count
+				if count > 0 {
+					countConfirmed = true
+				}
 			}
 		}
 		if result.Audio != "" {
 			audio, err := base64.StdEncoding.Strict().DecodeString(result.Audio)
 			if err != nil {
 				return errors.New("inworld: malformed prepared TTS audio")
+			}
+			// Inworld places a complete WAV header at the start of a chunk
+			// for WAV and LINEAR16. Prepared speech requests raw PCM.
+			if len(audio) >= 12 && string(audio[8:12]) == "WAVE" {
+				switch string(audio[:4]) {
+				case "RIFF", "RIFX", "RF64":
+					return errors.New("inworld: unexpected WAV container in prepared PCM")
+				}
 			}
 			if !emit(audio) {
 				return context.Canceled
@@ -174,7 +184,7 @@ func (p preparedTTSInput) readNDJSON(reader io.Reader, emit func([]byte) bool) e
 	if err := lines.Err(); err != nil {
 		return err
 	}
-	if units != p.utf16Units {
+	if !countConfirmed {
 		return errors.New("inworld: prepared TTS response lacks its input count")
 	}
 	return nil
