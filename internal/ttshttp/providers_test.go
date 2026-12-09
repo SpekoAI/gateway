@@ -42,7 +42,7 @@ func exercise[Input preparedInput](t *testing.T, a adapter[Input], request runti
 	changed := request
 	changed.Options.Voice = "different-voice"
 	if stream, err := a.OpenPrepared(t.Context(), changed, input); err == nil {
-		_ = stream.Abort(t.Context())
+		_ = stream.Cancel(t.Context())
 		t.Fatal("changed granted voice was accepted")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -181,5 +181,41 @@ func TestPreparedPlainTextRoutesRefuseMarkupAndOversizedUTF16(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPreparedProviderCancellationKeepsPartialSpeechPending(t *testing.T) {
+	for _, provider := range fixtures() {
+		if provider.name != "xai" {
+			continue
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+			w.Header().Set("Content-Type", "audio/pcm")
+			_, _ = w.Write([]byte{1, 2})
+			_ = http.NewResponseController(w).Flush()
+			<-request.Context().Done()
+		}))
+		defer server.Close()
+		stream, err := provider.start(t, provider.request(server.URL+provider.path), "Hello")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		sawAudio := false
+		for event := range stream.Events() {
+			if event.Billing != nil && event.Billing.Complete {
+				t.Fatal("cancellation produced a final character report")
+			}
+			if event.Type == protocol.EventAudioFrame {
+				sawAudio = true
+				if err := stream.Cancel(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if !sawAudio {
+			t.Fatal("test did not observe partial audio")
+		}
 	}
 }
