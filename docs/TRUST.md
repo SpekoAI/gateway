@@ -406,6 +406,20 @@ provider operation.
   streaming and unary synthesis. A failed or incomplete response cannot
   supply final usage by falling back to the relay's input count.
 
+### Prepared Inworld, xAI and Speechify speech
+
+- The relay prepares one private JSON body for the exact route and voice.
+  Each adapter compares the prepared body with the funded settings before
+  sending a single POST to its validated endpoint. The connector key is sent
+  in the authorization header. The client refuses redirects and body replay.
+- Inworld and Speechify accept plain text only in prepared speech. Inworld
+  requires a matching UTF-16 input report, with at most two vendor units per
+  Unicode scalar. Speechify receives no markup or pronunciation expansions.
+  Speko absorbs any excess vendor units over the scalar count.
+- The connector reports sent Unicode scalars only after complete, nonempty,
+  framed PCM. A truncated, failed or cancelled response leaves usage
+  unknown. Usage evidence does not contain the text or voice identifier.
+
 ### Munsit transcription and synthesis
 
 - Requests carry the delegated key in an `x-api-key` header on the validated
