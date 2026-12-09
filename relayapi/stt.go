@@ -505,6 +505,17 @@ type STTSessionReady struct {
 	// session.update turn_silence mid-session. Absent means the server
 	// ignores one: the session keeps the silences it opened with.
 	TurnSilenceUpdates bool `json:"turn_silence_updates,omitempty"`
+	// LeaseExpiresAt is the RFC 3339 UTC instant when a non-extendable
+	// slot-backed stream's lease ends (or when a connected-time slot's funded
+	// clock closes), so persistent STT clients can roll over cleanly before
+	// the edge closes the stream. Absent on extendable sessions and older relays.
+	LeaseExpiresAt string `json:"lease_expires_at,omitempty"`
+	// FundedDurationMS is the funded stt_duration ceiling in milliseconds for
+	// a non-extendable slot-backed stream, so persistent STT clients can roll
+	// over before exhausting the slot's duration budget (including fast audio
+	// bursts and per-utterance rounded billing). Absent on extendable sessions
+	// and older relays.
+	FundedDurationMS int64 `json:"funded_duration_ms,omitempty"`
 }
 
 // Validate checks the frame tag, request id, and route.
@@ -517,6 +528,9 @@ func (e STTSessionReady) Validate() error {
 	}
 	if err := e.Route.Validate(); err != nil {
 		return fmt.Errorf("route: %w", err)
+	}
+	if e.FundedDurationMS < 0 {
+		return fmt.Errorf("funded_duration_ms: must not be negative")
 	}
 	return nil
 }

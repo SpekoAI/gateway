@@ -34,8 +34,8 @@ func TestStreamingMetadataCarriesBillableDuration(t *testing.T) {
 		{name: "mono", sendMetadata: true, language: "en-US", wantDuration: 12_500, wantComplete: true},
 		{name: "multilingual", sendMetadata: true, language: multilingualLanguage, wantDuration: 12_500, wantComplete: true, wantLanguage: multilingualLanguage},
 		{name: "add-on fails closed", sendMetadata: true, language: "en-US", providerKeys: map[string]any{"summarize": "v2", "redact": "pci"}, wantDuration: 12_500, wantComplete: true, wantFeatures: []string{"redact", "summarize"}},
-		// The three formatting flags reach the vendor and stay the base variant.
-		{name: "formatting flags are not add-ons", sendMetadata: true, language: "en-US", providerKeys: map[string]any{"smart_format": true, "filler_words": true, "profanity_filter": false}, wantDuration: 12_500, wantComplete: true},
+		// The formatting and endpointing flags reach the vendor and stay the base variant.
+		{name: "formatting flags are not add-ons", sendMetadata: true, language: "en-US", providerKeys: map[string]any{"smart_format": true, "punctuate": true, "numerals": true, "filler_words": true, "profanity_filter": false, "endpointing": 25, "utterance_end_ms": 1000}, wantDuration: 12_500, wantComplete: true},
 		{name: "no metadata frame", sendMetadata: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -261,11 +261,11 @@ func TestBillingDimensionsReadTheExecutedQuery(t *testing.T) {
 	if language != "" || !slices.Equal(features, []string{"diarize", "keyterm"}) {
 		t.Fatalf("language=%q features=%v", language, features)
 	}
-	// Formatting flags are base on both paths; every other caller key is still a feature.
+	// Formatting flags are base on both paths; other caller keys (e.g. dictation) remain features.
 	for _, base := range []map[string]bool{streamingBaseQueryKeys, batchBaseQueryKeys} {
-		_, features = billingDimensions(url.Values{"model": {"nova-3"}, "smart_format": {"true"}, "filler_words": {"true"}, "profanity_filter": {"true"}, "numerals": {"true"}}, base)
-		if !slices.Equal(features, []string{"numerals"}) {
-			t.Fatalf("features=%v, want only numerals", features)
+		_, features = billingDimensions(url.Values{"model": {"nova-3"}, "smart_format": {"true"}, "punctuate": {"true"}, "numerals": {"true"}, "filler_words": {"true"}, "profanity_filter": {"true"}, "dictation": {"true"}}, base)
+		if !slices.Equal(features, []string{"dictation"}) {
+			t.Fatalf("features=%v, want only dictation", features)
 		}
 	}
 }

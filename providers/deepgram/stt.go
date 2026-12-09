@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/metering"
@@ -25,9 +26,10 @@ const (
 	AdapterID        = "deepgram.stt.v1"
 	extensionID      = "deepgram.com/v1"
 	fluxExtensionID  = "deepgram.com/v2"
-	officialAPIHost  = "api.deepgram.com"
-	fluxEnglishModel = "flux-general-en"
-	fluxMultilingual = "flux-general-multi"
+	officialAPIHost          = "api.deepgram.com"
+	fluxEnglishModel         = "flux-general-en"
+	fluxMultilingual         = "flux-general-multi"
+	defaultKeepAliveInterval = 5 * time.Second
 )
 
 // Config controls local transport limits. Credentials and provider selection
@@ -39,17 +41,22 @@ type Config struct {
 	MaxMessageBytes       int64
 	AllowedEndpointHosts  []string
 	AllowInsecureEndpoint bool
+	// KeepAliveInterval bounds silence on /v1/listen before sending a Deepgram
+	// KeepAlive frame so idle persistent streams avoid NET-0001 timeouts.
+	// Zero uses defaultKeepAliveInterval (5s); negative disables keepalives.
+	KeepAliveInterval time.Duration
 }
 
 // Adapter implements Deepgram's /v1/listen transcription API and the
 // turn-aware Flux /v2/listen API. The two paths share authentication and audio
 // framing but deliberately keep separate query and event mappings.
 type Adapter struct {
-	id              string
-	httpClient      *http.Client
-	eventBuffer     int
-	maxMessageBytes int64
-	endpointPolicy  upstream.WebSocketPolicy
+	id                string
+	httpClient        *http.Client
+	eventBuffer       int
+	maxMessageBytes   int64
+	endpointPolicy    upstream.WebSocketPolicy
+	keepAliveInterval time.Duration
 }
 
 // New creates an STT adapter with bounded provider-event buffering.
@@ -73,12 +80,17 @@ func New(config Config) (*Adapter, error) {
 	if err != nil {
 		return nil, err
 	}
+	keepAliveInterval := config.KeepAliveInterval
+	if keepAliveInterval == 0 {
+		keepAliveInterval = defaultKeepAliveInterval
+	}
 	return &Adapter{
-		id:              config.AdapterID,
-		httpClient:      config.HTTPClient,
-		eventBuffer:     config.EventBuffer,
-		maxMessageBytes: config.MaxMessageBytes,
-		endpointPolicy:  endpointPolicy,
+		id:                config.AdapterID,
+		httpClient:        config.HTTPClient,
+		eventBuffer:       config.EventBuffer,
+		maxMessageBytes:   config.MaxMessageBytes,
+		endpointPolicy:    endpointPolicy,
+		keepAliveInterval: keepAliveInterval,
 	}, nil
 }
 
@@ -173,8 +185,11 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 	if parsed, parseErr := url.Parse(endpoint); parseErr == nil {
 		stream.billingLanguage, stream.billingFeatures = billingDimensions(parsed.Query(), streamingBaseQueryKeys)
 	}
+	stream.lastWriteUnixNano.Store(time.Now().UnixNano())
 	if stream.flux {
 		stream.extension = fluxExtensionID
+	} else if a.keepAliveInterval > 0 {
+		go stream.keepAliveLoop(a.keepAliveInterval)
 	}
 	go stream.readLoop()
 	return stream, nil
@@ -310,11 +325,12 @@ type stream struct {
 	cancel context.CancelFunc
 	events chan runtimepkg.ProviderEvent
 
-	writeMu      sync.Mutex
-	gracefulOnce sync.Once
-	abortOnce    sync.Once
-	closed       atomic.Bool
-	closeErr     error
+	writeMu           sync.Mutex
+	gracefulOnce      sync.Once
+	abortOnce         sync.Once
+	closed            atomic.Bool
+	closeErr          error
+	lastWriteUnixNano atomic.Int64
 
 	requestID string
 	flux      bool
@@ -441,7 +457,39 @@ func (s *stream) write(ctx context.Context, messageType websocket.MessageType, p
 			Cause:     err,
 		}
 	}
+	s.lastWriteUnixNano.Store(time.Now().UnixNano())
 	return nil
+}
+
+// keepAliveLoop sends Deepgram's /v1/listen KeepAlive control frame whenever no
+// audio or control frame has been sent for interval, preventing NET-0001 idle
+// disconnects on persistent session streams (e.g., mute, hold, or quiet turns).
+func (s *stream) keepAliveLoop(interval time.Duration) {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case now := <-timer.C:
+			if s.closed.Load() {
+				return
+			}
+			elapsed := now.Sub(time.Unix(0, s.lastWriteUnixNano.Load()))
+			if elapsed < interval {
+				timer.Reset(interval - elapsed)
+				continue
+			}
+			writeTimeout := max(interval, defaultKeepAliveInterval)
+			writeCtx, cancel := context.WithTimeout(s.ctx, writeTimeout)
+			err := s.writeJSON(writeCtx, map[string]string{"type": "KeepAlive"})
+			cancel()
+			if err != nil {
+				return
+			}
+			timer.Reset(interval)
+		}
+	}
 }
 
 func writeControl(ctx context.Context, conn *websocket.Conn, value any) error {
@@ -453,6 +501,7 @@ func writeControl(ctx context.Context, conn *websocket.Conn, value any) error {
 }
 
 func (s *stream) readLoop() {
+	defer s.cancel()
 	defer close(s.events)
 	for {
 		messageType, payload, err := s.conn.Read(s.ctx)

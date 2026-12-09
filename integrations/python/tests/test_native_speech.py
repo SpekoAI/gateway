@@ -305,10 +305,10 @@ async def test_consumer_pause_does_not_leave_an_io_timer_active_across_yield():
         await response.write_eof()
         return response
 
-    async with server(handle, io_timeout=0.05) as (client, _):
+    async with server(handle, io_timeout=0.2) as (client, _):
         iterator = client.synthesize(REQUEST, idempotency_key="original-work")
         assert await anext(iterator) == b"a"
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0.25)
         # Consumer work may outlive the network wait budget without a pending
         # SDK timer cancelling it or poisoning a later ready audio read.
         releases[0].set()

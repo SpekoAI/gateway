@@ -621,3 +621,57 @@ func TestNovaChunkFinalDoesNotFinalizeUtterance(t *testing.T) {
 	default:
 	}
 }
+
+func TestListenSendsKeepAliveWhenIdle(t *testing.T) {
+	t.Parallel()
+	keepAliveSeen := make(chan struct{}, 1)
+	server := newListenServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
+		for {
+			messageType, payload, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			if messageType != websocket.MessageText {
+				continue
+			}
+			var msg struct {
+				Type string `json:"type"`
+			}
+			if err := json.Unmarshal(payload, &msg); err != nil {
+				continue
+			}
+			if msg.Type == "KeepAlive" {
+				select {
+				case keepAliveSeen <- struct{}{}:
+				default:
+				}
+			}
+			if msg.Type == "CloseStream" {
+				_ = conn.Close(websocket.StatusNormalClosure, "")
+				return
+			}
+		}
+	})
+	defer server.Close()
+
+	cfg := testConfig(server.URL)
+	cfg.KeepAliveInterval = 25 * time.Millisecond
+	adapter, err := New(cfg)
+	if err != nil {
+		t.Fatalf("new adapter: %v", err)
+	}
+	stream, err := adapter.Open(context.Background(), adapterRequest(server.URL, protocol.RequestOptions{Language: "en-US"}))
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	select {
+	case <-keepAliveSeen:
+	case <-time.After(time.Second):
+		t.Fatal("expected Deepgram KeepAlive frame during idle silence")
+	}
+	if err := stream.Close(context.Background()); err != nil {
+		t.Fatalf("close stream: %v", err)
+	}
+	for range stream.Events() {
+	}
+}

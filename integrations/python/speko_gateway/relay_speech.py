@@ -382,6 +382,19 @@ class RelaySpeechClient:
                     "turn_events": turn_events and ready.get("turn_events") is True,
                     "turn_silence_updates": config.kind == "stt"
                     and ready.get("turn_silence_updates") is True,
+                    **(
+                        {"lease_expires_at": ready["lease_expires_at"]}
+                        if isinstance(ready.get("lease_expires_at"), str)
+                        and ready["lease_expires_at"]
+                        else {}
+                    ),
+                    **(
+                        {"funded_duration_ms": ready["funded_duration_ms"]}
+                        if isinstance(ready.get("funded_duration_ms"), int)
+                        and not isinstance(ready.get("funded_duration_ms"), bool)
+                        and ready["funded_duration_ms"] > 0
+                        else {}
+                    ),
                 },
                 text_limit=text_limit,
                 commit_ids=ready.get("commit_ids") is True,
@@ -453,6 +466,19 @@ class RelaySpeechClient:
                 "session_id": self._platform_session_id,
                 "request_id": ready["request_id"],
                 "route": dict(ready["route"]),
+                **(
+                    {"lease_expires_at": ready["lease_expires_at"]}
+                    if isinstance(ready.get("lease_expires_at"), str)
+                    and ready["lease_expires_at"]
+                    else {}
+                ),
+                **(
+                    {"funded_duration_ms": ready["funded_duration_ms"]}
+                    if isinstance(ready.get("funded_duration_ms"), int)
+                    and not isinstance(ready.get("funded_duration_ms"), bool)
+                    and ready["funded_duration_ms"] > 0
+                    else {}
+                ),
             },
             sample_rate=media["sample_rate_hz"],
             channels=media["channels"],

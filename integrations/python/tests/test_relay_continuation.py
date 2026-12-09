@@ -70,6 +70,10 @@ class FakeRelay:
     commit_ids: bool = True
     # Seconds a dial waits before session.ready, by dial index.
     ready_delay: Callable[[int], float] = lambda _: 0.0
+    # Optional lease_expires_at timestamp sent on session.ready, by connection index.
+    lease_expires_at: Callable[[int], str | None] = lambda _: None
+    # Optional funded_duration_ms ceiling sent on session.ready, by connection index.
+    funded_duration_ms: Callable[[int], int | None] = lambda _: None
     # Per connection: ("bytes", monotonic time, total) and ("commit", total).
     received: dict[int, list[tuple]] = field(default_factory=dict)
     dials: list[Dial] = field(default_factory=list)
@@ -117,6 +121,10 @@ class FakeRelay:
             await asyncio.sleep(delay)
         if confirmed:
             ready["continuation"] = True
+        if (lease := self.lease_expires_at(connection)):
+            ready["lease_expires_at"] = lease
+        if (funded := self.funded_duration_ms(connection)):
+            ready["funded_duration_ms"] = funded
         await ws.send_json(ready)
         received, buffer, pending, finals = 0, b"", [], 0
 
@@ -2844,4 +2852,41 @@ async def test_an_untimed_old_final_never_removes_timed_new_words():
     events = session._on_final({"text": "go now", "segments": [seg("go now", 1_200, 1_600)]})
     assert [event.type for event in events] == ["session.gap", "transcript.final"]
     assert events[1].data["text"] == "go now"
+    await session.aclose()
+
+
+async def test_continuing_session_preserves_and_updates_lease_expires_at():
+    fake = FakeRelay(
+        lease_expires_at=lambda conn: "2026-12-09T12:00:00Z" if conn == 0 else None,
+        funded_duration_ms=lambda conn: 90_000 if conn == 0 else None,
+    )
+    async with relay(fake) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture",
+            session_id="00000000-0000-4000-8000-000000000000",
+            base_url=origin,
+        )
+        try:
+            session = await client.open(config())
+            assert isinstance(session, ContinuingSpeechSession)
+            assert session.metadata.get("lease_expires_at") == "2026-12-09T12:00:00Z"
+            assert session.metadata.get("funded_duration_ms") == 90_000
+            await session.aclose()
+        finally:
+            await client.aclose()
+
+    # Replacement readiness updates lease_expires_at and funded_duration_ms when present and clears them when absent.
+    session = stub_session(StubSocket())
+    session.metadata["lease_expires_at"] = "2026-12-09T12:00:00Z"
+    session.metadata["funded_duration_ms"] = 90_000
+    await resume(
+        session,
+        0,
+        {**READY, "lease_expires_at": "2026-12-09T12:02:00Z", "funded_duration_ms": 120_000},
+    )
+    assert session.metadata.get("lease_expires_at") == "2026-12-09T12:02:00Z"
+    assert session.metadata.get("funded_duration_ms") == 120_000
+    await resume(session, 0, READY)
+    assert "lease_expires_at" not in session.metadata
+    assert "funded_duration_ms" not in session.metadata
     await session.aclose()

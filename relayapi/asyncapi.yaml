@@ -1,5 +1,5 @@
-# json-mirror: asyncapi.json sha256:249cacecec9a89b43f1702bd21e071d6eac828513577a9b983669b0f2d06ccce
-# yaml-body: sha256:7466604fc148bd6c7e5df0086b7150c7e11cb8c70bf089970d17b8177d32aae9
+# json-mirror: asyncapi.json sha256:db06726ac723f620f43cd7faa806e9823fbbf770b02aea589c1636d3d8e4b446
+# yaml-body: sha256:f1eb9195ef8e5546814f71357a2fe9ef79fe86ce192295443b1a507424b53477
 #
 # This YAML document is the hand-authored, human-readable source of the
 # WebSocket contract. asyncapi.json is its checked-in JSON mirror: the same
@@ -1337,6 +1337,22 @@ components:
             True when the routed provider takes a session.update turn_silence
             mid-session. Absent means the server ignores one, and the session
             keeps the silences it opened with. Sent only as true.
+        lease_expires_at:
+          type: string
+          format: date-time
+          description: >-
+            RFC 3339 UTC instant when a non-extendable slot-backed stream's
+            lease ends (or when a connected-time slot's funded clock closes),
+            so persistent STT clients can roll over before the edge closes
+            the stream. Absent on extendable sessions and older relays.
+        funded_duration_ms:
+          type: integer
+          minimum: 0
+          description: >-
+            Funded stt_duration ceiling in milliseconds for a non-extendable
+            slot-backed stream, so persistent STT clients can roll over
+            before exhausting the slot's duration budget. Absent on
+            extendable sessions and older relays.
       required:
         - type
         - request_id

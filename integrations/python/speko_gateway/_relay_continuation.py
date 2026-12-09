@@ -1585,11 +1585,26 @@ class ContinuingSpeechSession:
             self._session_start_ms = self._ms(start)
             self._base = 0 if confirmed else start
             self._delivered = self._writing = start
-            self.metadata = {
+            updated_metadata = {
                 **self.metadata,
                 "request_id": ready["request_id"],
                 "route": dict(ready["route"]),
             }
+            lease_expires_at = ready.get("lease_expires_at")
+            if isinstance(lease_expires_at, str) and lease_expires_at:
+                updated_metadata["lease_expires_at"] = lease_expires_at
+            else:
+                updated_metadata.pop("lease_expires_at", None)
+            funded_duration_ms = ready.get("funded_duration_ms")
+            if (
+                isinstance(funded_duration_ms, int)
+                and not isinstance(funded_duration_ms, bool)
+                and funded_duration_ms > 0
+            ):
+                updated_metadata["funded_duration_ms"] = funded_duration_ms
+            else:
+                updated_metadata.pop("funded_duration_ms", None)
+            self.metadata = updated_metadata
             # Old finals that may hold words inside the replay. Without them
             # the replay repeats nothing already delivered.
             start_ms = self._ms(start)
