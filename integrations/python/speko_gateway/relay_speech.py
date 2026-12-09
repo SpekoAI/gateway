@@ -388,6 +388,13 @@ class RelaySpeechClient:
                         and ready["lease_expires_at"]
                         else {}
                     ),
+                    **(
+                        {"funded_duration_ms": ready["funded_duration_ms"]}
+                        if isinstance(ready.get("funded_duration_ms"), int)
+                        and not isinstance(ready.get("funded_duration_ms"), bool)
+                        and ready["funded_duration_ms"] > 0
+                        else {}
+                    ),
                 },
                 text_limit=text_limit,
                 commit_ids=ready.get("commit_ids") is True,
@@ -463,6 +470,13 @@ class RelaySpeechClient:
                     {"lease_expires_at": ready["lease_expires_at"]}
                     if isinstance(ready.get("lease_expires_at"), str)
                     and ready["lease_expires_at"]
+                    else {}
+                ),
+                **(
+                    {"funded_duration_ms": ready["funded_duration_ms"]}
+                    if isinstance(ready.get("funded_duration_ms"), int)
+                    and not isinstance(ready.get("funded_duration_ms"), bool)
+                    and ready["funded_duration_ms"] > 0
                     else {}
                 ),
             },

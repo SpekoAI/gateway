@@ -290,6 +290,14 @@ class LiveKitSTTStream:
         value = self._session.metadata.get("lease_expires_at")
         return value if isinstance(value, str) else ""
 
+    @property
+    def funded_duration_ms(self) -> int | None:
+        """Funded stt_duration ceiling in milliseconds for a slot stream, or None."""
+        value = self._session.metadata.get("funded_duration_ms")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        return None
+
     async def update_turn_silence(self, min_ms: int, max_ms: int) -> bool:
         """Change the provider's end-of-turn silences on the open stream.
         False, with nothing sent, on a session that does not offer it (a

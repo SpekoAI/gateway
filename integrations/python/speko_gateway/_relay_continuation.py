@@ -1595,6 +1595,15 @@ class ContinuingSpeechSession:
                 updated_metadata["lease_expires_at"] = lease_expires_at
             else:
                 updated_metadata.pop("lease_expires_at", None)
+            funded_duration_ms = ready.get("funded_duration_ms")
+            if (
+                isinstance(funded_duration_ms, int)
+                and not isinstance(funded_duration_ms, bool)
+                and funded_duration_ms > 0
+            ):
+                updated_metadata["funded_duration_ms"] = funded_duration_ms
+            else:
+                updated_metadata.pop("funded_duration_ms", None)
             self.metadata = updated_metadata
             # Old finals that may hold words inside the replay. Without them
             # the replay repeats nothing already delivered.

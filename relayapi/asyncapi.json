@@ -1297,7 +1297,12 @@
           "lease_expires_at": {
             "type": "string",
             "format": "date-time",
-            "description": "RFC 3339 UTC instant when a non-extendable slot-backed stream's lease ends, so persistent STT clients can roll over at a turn boundary before the edge closes the stream. Absent on extendable sessions and older relays."
+            "description": "RFC 3339 UTC instant when a non-extendable slot-backed stream's lease ends (or when a connected-time slot's funded clock closes), so persistent STT clients can roll over before the edge closes the stream. Absent on extendable sessions and older relays."
+          },
+          "funded_duration_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Funded stt_duration ceiling in milliseconds for a non-extendable slot-backed stream, so persistent STT clients can roll over before exhausting the slot's duration budget. Absent on extendable sessions and older relays."
           }
         },
         "required": [
