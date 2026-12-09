@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	// TTSAdapterID identifies the MAI-Voice text-to-speech implementation.
+	// TTSAdapterID identifies Azure Speech SSML synthesis.
 	TTSAdapterID = "azure.tts.v1"
+	// TTSModelDragonHD is the Dragon HD voice suffix selected by a bare legacy Azure pin.
+	TTSModelDragonHD = "DragonHDLatestNeural"
 	// TTSModelMAIVoice21 is the long-form, highest-fidelity MAI voice model.
 	TTSModelMAIVoice21 = "MAI-Voice-2.1"
 	// TTSModelMAIVoice21Flash is the low-latency MAI voice model Microsoft
@@ -56,11 +58,12 @@ const (
 	ttsResponseRequestIDHeaderName = "X-RequestId"
 )
 
-// ttsModels are the MAI voice models this adapter dials. The model is not a
+// ttsModels are the SSML voice models this adapter dials. The model is not a
 // request field on this endpoint: it is the suffix of the SSML voice name
 // (`en-US-Harper:MAI-Voice-2.1`), so the set is what keeps a route from
 // naming a tier the catalog never priced.
 var ttsModels = map[string]struct{}{
+	TTSModelDragonHD:        {},
 	TTSModelMAIVoice21:      {},
 	TTSModelMAIVoice21Flash: {},
 }
@@ -206,31 +209,33 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 	}, nil
 }
 
-// SSMLVoiceName renders the SSML voice name for a MAI-Voice route. The route
-// model is authoritative: Azure picks the model from the voice-name suffix,
-// so a caller's `en-US-Harper:MAI-Voice-2` on a MAI-Voice-2.1-Flash route
-// would otherwise synthesize — and be billed — as a different model than the
-// one routed. A bare persona gets the model appended, a MAI-Voice suffix is
-// rewritten to the model, and any other suffix (a Dragon HD voice) is
-// refused because it names a different product.
+// SSMLVoiceName binds the SSML suffix to the routed model. MAI personas
+// support both MAI generations. A Dragon route accepts a bare persona or a
+// voice explicitly naming that same Dragon tier.
 func SSMLVoiceName(voice, model string) (string, error) {
 	voice = strings.TrimSpace(voice)
+	dragon := model == TTSModelDragonHD
 	if voice == "" {
 		voice = DefaultTTSPersona
+		if dragon {
+			voice = "en-US-Ava"
+		}
 	}
 	persona, suffix, hasSuffix := strings.Cut(voice, ":")
-	if hasSuffix && !strings.HasPrefix(strings.ToLower(suffix), ttsMAIVoiceSuffixPrefix) {
-		return "", &runtimepkg.ProviderError{
-			Code:    "invalid_request",
-			Message: fmt.Sprintf("Azure voice %q names model %q, which is not the routed %s", voice, suffix, model),
-			Hint:    "Pass the voice persona alone (for example en-US-Harper); the route's model is appended.",
+	if hasSuffix {
+		matches := strings.HasPrefix(strings.ToLower(suffix), ttsMAIVoiceSuffixPrefix)
+		if dragon {
+			matches = strings.EqualFold(suffix, model)
+		}
+		if !matches {
+			return "", &runtimepkg.ProviderError{Code: "invalid_request", Message: fmt.Sprintf("Azure voice %q names model %q, which is not the routed %s", voice, suffix, model), Hint: "Pass a prebuilt voice persona for the routed model."}
 		}
 	}
 	if !ttsPersonaPattern.MatchString(persona) {
 		return "", &runtimepkg.ProviderError{
 			Code:    "invalid_request",
 			Message: fmt.Sprintf("Azure voice %q is not a prebuilt voice name", voice),
-			Hint:    "Use a MAI-Voice persona such as en-US-Harper.",
+			Hint:    "Use a prebuilt Azure voice persona for the routed model.",
 		}
 	}
 	return persona + ":" + model, nil
