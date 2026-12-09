@@ -123,14 +123,67 @@ func (a *Adapter) OpenPrepared(ctx context.Context, request runtimepkg.AdapterRe
 }
 
 type preparedHTTPReply struct {
-	Error  *rpcStatus `json:"error"`
-	Result *struct {
-		Audio string `json:"audioContent"`
-		Usage *struct {
-			Units *int64 `json:"processedCharactersCount"`
-			Model string `json:"modelId"`
-		} `json:"usage"`
-	} `json:"result"`
+	Error  *rpcStatus
+	Result *preparedHTTPResult
+}
+
+type preparedHTTPResult struct {
+	Audio string
+	Usage *preparedHTTPUsage
+}
+
+type preparedHTTPUsage struct {
+	Units *int64
+	Model string
+}
+
+func (r *preparedHTTPReply) UnmarshalJSON(data []byte) error {
+	return decodePreparedObject(data, map[string]any{"error": &r.Error, "result": &r.Result})
+}
+
+func (r *preparedHTTPResult) UnmarshalJSON(data []byte) error {
+	return decodePreparedObject(data, map[string]any{"audioContent": &r.Audio, "usage": &r.Usage})
+}
+
+func (u *preparedHTTPUsage) UnmarshalJSON(data []byte) error {
+	return decodePreparedObject(data, map[string]any{"processedCharactersCount": &u.Units, "modelId": &u.Model})
+}
+
+// Completion fields must occur at most once and use their documented names.
+// Unknown fields can be added by the provider without changing the evidence.
+func decodePreparedObject(data []byte, fields map[string]any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if opening, err := decoder.Token(); err != nil || opening != json.Delim('{') {
+		return errors.New("inworld: expected a prepared TTS response object")
+	}
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		name, ok := key.(string)
+		if !ok {
+			return errors.New("inworld: invalid prepared TTS response field")
+		}
+		var ignored json.RawMessage
+		var target any = &ignored
+		for canonical, destination := range fields {
+			if !strings.EqualFold(name, canonical) {
+				continue
+			}
+			if name != canonical || destination == nil {
+				return errors.New("inworld: ambiguous prepared TTS response field")
+			}
+			target = destination
+			fields[canonical] = nil
+			break
+		}
+		if err := decoder.Decode(target); err != nil {
+			return err
+		}
+	}
+	_, err := decoder.Token()
+	return err
 }
 
 // The documented count is carried once, with zeroes on subsequent chunks.
@@ -170,11 +223,8 @@ func (p preparedTTSInput) readNDJSON(reader io.Reader, emit func([]byte) bool) e
 			}
 			// Inworld places a complete WAV header at the start of a chunk
 			// for WAV and LINEAR16. Prepared speech requests raw PCM.
-			if len(audio) >= 12 && string(audio[8:12]) == "WAVE" {
-				switch string(audio[:4]) {
-				case "RIFF", "RIFX", "RF64":
-					return errors.New("inworld: unexpected WAV container in prepared PCM")
-				}
+			if ttshttp.IsWAVEContainer(audio) {
+				return errors.New("inworld: unexpected WAV container in prepared PCM")
 			}
 			if !emit(audio) {
 				return context.Canceled

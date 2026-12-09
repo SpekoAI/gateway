@@ -99,11 +99,13 @@ func (p checkProvider) request(endpoint string) runtimepkg.AdapterRequest {
 
 func TestPreparedProvidersReportSentScalarsOnlyOnCleanCompletion(t *testing.T) {
 	const text = " A😀é! " // Seven scalars, eight UTF-16 units.
+	const wavHeader = "RIFF\x04\x00\x00\x00WAVE"
 	for _, provider := range fixtures() {
 		t.Run(provider.name, func(t *testing.T) {
 			type responseCase struct {
 				name, contentType, body string
 				truncate, complete      bool
+				forbidAudio             bool
 			}
 			cases := []responseCase{
 				{name: "clean", contentType: provider.contentType, body: provider.audio, complete: true},
@@ -113,15 +115,25 @@ func TestPreparedProvidersReportSentScalarsOnlyOnCleanCompletion(t *testing.T) {
 			}
 			if provider.name == "inworld" {
 				partial := strings.Replace(provider.audio, ":8,", ":4,", 1)
-				wavHeader := base64.StdEncoding.EncodeToString([]byte("RIFF\x04\x00\x00\x00WAVE"))
+				wav := base64.StdEncoding.EncodeToString([]byte(wavHeader))
+				first := base64.StdEncoding.EncodeToString([]byte(wavHeader[:6]))
+				last := base64.StdEncoding.EncodeToString([]byte(wavHeader[6:]))
+				splitWAV := strings.Replace(provider.audio, "AQIDBA==", first, 1) + "\n" +
+					fmt.Sprintf(`{"result":{"audioContent":%q}}`, last)
 				cases = append(cases,
 					responseCase{name: "late provider error", contentType: provider.contentType, body: provider.audio + "\n" + `{"error":{"code":13}}`},
 					responseCase{name: "vendor unit mismatch", contentType: provider.contentType, body: strings.Replace(provider.audio, ":8,", ":16,", 1)},
 					responseCase{name: "fragmented counts", contentType: provider.contentType, body: partial + "\n" + partial},
 					responseCase{name: "repeated positive count", contentType: provider.contentType, body: provider.audio + "\n" + provider.audio},
 					responseCase{name: "zero follow-up count", contentType: provider.contentType, body: provider.audio + "\n" + `{"result":{"usage":{"processedCharactersCount":0}}}`, complete: true},
-					responseCase{name: "WAV header only", contentType: provider.contentType, body: strings.Replace(provider.audio, "AQIDBA==", wavHeader, 1)},
+					responseCase{name: "WAV header only", contentType: provider.contentType, body: strings.Replace(provider.audio, "AQIDBA==", wav, 1), forbidAudio: true},
+					responseCase{name: "split WAV header", contentType: provider.contentType, body: splitWAV, forbidAudio: true},
+					responseCase{name: "duplicate count field", contentType: provider.contentType, body: strings.Replace(provider.audio, `"processedCharactersCount":8`, `"processedCharactersCount":99,"processedCharactersCount":8`, 1), forbidAudio: true},
+					responseCase{name: "count field alias", contentType: provider.contentType, body: strings.Replace(provider.audio, `"processedCharactersCount":8`, `"ProcessedCharactersCount":8`, 1), forbidAudio: true},
+					responseCase{name: "duplicate result", contentType: provider.contentType, body: `{"result":{"usage":{"processedCharactersCount":99}},` + provider.audio[1:], forbidAudio: true},
 				)
+			} else {
+				cases = append(cases, responseCase{name: "WAV mislabeled as PCM", contentType: provider.contentType, body: wavHeader, forbidAudio: true})
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
@@ -153,6 +165,9 @@ func TestPreparedProvidersReportSentScalarsOnlyOnCleanCompletion(t *testing.T) {
 					}
 					var complete int
 					for event := range stream.Events() {
+						if tc.forbidAudio && (event.Type == protocol.EventAudioStarted || event.Type == protocol.EventAudioFrame) {
+							t.Fatal("invalid response emitted PCM")
+						}
 						if event.Billing != nil && event.Billing.Complete {
 							complete++
 							if event.Type != protocol.EventAudioDone || event.Billing.Quantities["characters"] != 7_000 ||
@@ -176,14 +191,20 @@ func TestPreparedPlainTextRoutesRefuseMarkupAndOversizedUTF16(t *testing.T) {
 			continue
 		}
 		t.Run(provider.name, func(t *testing.T) {
-			request := provider.request("")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				t.Error("unsafe text reached the provider")
+				w.WriteHeader(http.StatusBadRequest)
+			}))
+			defer server.Close()
+			request := provider.request(server.URL + provider.path)
 			request.Options.MaxInputCharacters = 20_000
 			inputs := []string{`<speak><sub alias="longer">x</sub></speak>`, "&lt;sub&gt;", "&#60;sub>"}
 			if provider.name == "inworld" {
 				inputs = append(inputs, strings.Repeat("😀", 2_001))
 			}
 			for _, input := range inputs {
-				if _, err := provider.start(t, request, input); err == nil {
+				if stream, err := provider.start(t, request, input); err == nil {
+					_ = stream.Cancel(t.Context())
 					t.Fatal("unsafe text was accepted")
 				}
 			}
@@ -198,7 +219,7 @@ func TestPreparedProviderCancellationKeepsPartialSpeechPending(t *testing.T) {
 		}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 			w.Header().Set("Content-Type", "audio/pcm")
-			_, _ = w.Write([]byte{1, 2})
+			_, _ = w.Write([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
 			_ = http.NewResponseController(w).Flush()
 			<-request.Context().Done()
 		}))

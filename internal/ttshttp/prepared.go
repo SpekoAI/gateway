@@ -218,7 +218,7 @@ func (s *stream) run(config Config, client *http.Client, post *http.Request, inp
 		readAudio = readPCM
 	}
 	if err := readAudio(reader, audio.write); err != nil || !reader.eof ||
-		response.ContentLength >= 0 && reader.total != response.ContentLength || !audio.started || len(audio.tail) != 0 {
+		response.ContentLength >= 0 && reader.total != response.ContentLength || !audio.finish() {
 		s.fail(0, "TTS response did not complete with valid PCM")
 		return
 	}
@@ -272,11 +272,45 @@ func readPCM(reader io.Reader, emit func([]byte) bool) error {
 type pcmOutput struct {
 	stream  *stream
 	data    json.RawMessage
+	prefix  []byte
 	tail    []byte
 	started bool
 }
 
+// IsWAVEContainer identifies a WAVE form in a raw PCM response prefix.
+func IsWAVEContainer(audio []byte) bool {
+	if len(audio) < 12 || string(audio[8:12]) != "WAVE" {
+		return false
+	}
+	switch string(audio[:4]) {
+	case "RIFF", "RIFX", "RF64":
+		return true
+	}
+	return false
+}
+
 func (o *pcmOutput) write(chunk []byte) bool {
+	if !o.started {
+		if len(o.prefix) != 0 {
+			chunk = append(o.prefix, chunk...)
+		}
+		if len(chunk) < 12 {
+			o.prefix = slices.Clone(chunk)
+			return true
+		}
+		o.prefix = nil
+		if IsWAVEContainer(chunk) {
+			return false
+		}
+	}
+	return o.writeSamples(chunk)
+}
+
+func (o *pcmOutput) finish() bool {
+	return o.writeSamples(o.prefix) && o.started && len(o.tail) == 0
+}
+
+func (o *pcmOutput) writeSamples(chunk []byte) bool {
 	if len(chunk) == 0 {
 		return true
 	}
