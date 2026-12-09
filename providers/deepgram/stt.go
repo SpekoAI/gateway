@@ -465,17 +465,19 @@ func (s *stream) write(ctx context.Context, messageType websocket.MessageType, p
 // audio or control frame has been sent for interval, preventing NET-0001 idle
 // disconnects on persistent session streams (e.g., mute, hold, or quiet turns).
 func (s *stream) keepAliveLoop(interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case now := <-ticker.C:
+		case now := <-timer.C:
 			if s.closed.Load() {
 				return
 			}
-			if now.Sub(time.Unix(0, s.lastWriteUnixNano.Load())) < interval {
+			elapsed := now.Sub(time.Unix(0, s.lastWriteUnixNano.Load()))
+			if elapsed < interval {
+				timer.Reset(interval - elapsed)
 				continue
 			}
 			writeTimeout := max(interval, defaultKeepAliveInterval)
@@ -485,6 +487,7 @@ func (s *stream) keepAliveLoop(interval time.Duration) {
 			if err != nil {
 				return
 			}
+			timer.Reset(interval)
 		}
 	}
 }

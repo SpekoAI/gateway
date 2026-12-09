@@ -459,6 +459,12 @@ class RelaySpeechClient:
                 "session_id": self._platform_session_id,
                 "request_id": ready["request_id"],
                 "route": dict(ready["route"]),
+                **(
+                    {"lease_expires_at": ready["lease_expires_at"]}
+                    if isinstance(ready.get("lease_expires_at"), str)
+                    and ready["lease_expires_at"]
+                    else {}
+                ),
             },
             sample_rate=media["sample_rate_hz"],
             channels=media["channels"],
