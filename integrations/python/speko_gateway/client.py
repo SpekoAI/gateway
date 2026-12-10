@@ -77,6 +77,8 @@ class CanonicalEvent:
     sequence: int = 0
     audio: bytes | None = None
     extensions: dict[str, Any] = field(default_factory=dict)
+    # Process-local identity of the physical STT socket, never a field decoded from the relay wire.
+    speaker_scope: str | None = field(default=None, repr=False, compare=False)
 
 
 class GatewayClient:

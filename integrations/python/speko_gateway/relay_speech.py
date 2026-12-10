@@ -594,6 +594,7 @@ class RelaySpeechSession:
         close_timeout: float = CLOSE_TIMEOUT_SECONDS,
     ) -> None:
         self._websocket, self._kind, self.metadata = websocket, kind, metadata
+        self._speaker_scope = uuid.uuid4().hex if kind == "stt" else None
         self._close_timeout = check_close_timeout(close_timeout)
         self._close_task: asyncio.Future[None] | None = None
         # A reader is iterating the socket now: a close waits for it to see the
@@ -905,7 +906,9 @@ class RelaySpeechSession:
                 ):
                     data["audio_start_ms"] = segments[0].get("start_ms")
                     data["audio_end_ms"] = segments[-1].get("end_ms")
-                yield CanonicalEvent(type=_EVENT_NAMES.get(event, event), data=data)
+                yield CanonicalEvent(
+                    type=_EVENT_NAMES.get(event, event), data=data, speaker_scope=self._speaker_scope
+                )
             if not self._terminal and not self._closed and not self._closing:
                 raise GatewayError(
                     "Relay speech ended without final usage", retryable=False

@@ -40,6 +40,7 @@ class LiveKitSpeechEvent:
     # provider identified none (a session pinned to one language).
     language: str = ""
     speaker_id: str | None = None
+    speaker_scope: str | None = None
     # A segmented native final carries its complete text on its last part.
     # Empty strings mark earlier parts; None preserves standalone event fakes.
     canonical_text: str | None = None
@@ -455,6 +456,7 @@ def _speech_events(
         provider_request_id=str(data.get("provider_request_id", "")),
         language=str(data.get("language", "")),
         speaker_id=_speaker(data.get("speaker"), local_speakers=local_speakers),
+        speaker_scope=getattr(event, "speaker_scope", None),
         canonical_text=str(data.get("text", ""))
         if event.type == "transcript.final"
         else None,

@@ -940,10 +940,17 @@ class NativeSpeechStream(stt.RecognizeStream):
             # A single whole-final label covers this physical request. These
             # are captured request bounds, never invented provider word times.
             start, end = 0.0, (capture_end - self._request_start_sample) / self._sample_rate
+        scope = event.speaker_scope or self._speaker_scope
+
+        def speaker(part: LiveKitSpeechEvent) -> str | None:
+            if part.speaker_id is None:
+                return None
+            return f"{part.speaker_scope or self._speaker_scope}:{part.speaker_id}"
+
         data = NativeSpeechData(
             language=event.language or self._language,
             text=event.text,
-            speaker_id=f"{self._speaker_scope}:{event.speaker_id}" if event.speaker_id is not None else None,
+            speaker_id=speaker(event),
             start_time=self._source_time(offset + Fraction(str(start)))
             if start is not None
             else 0.0,
@@ -953,7 +960,11 @@ class NativeSpeechStream(stt.RecognizeStream):
         )
         data.canonical_text = event.canonical_text
         data.provider_speaker_id = event.speaker_id
-        data._native_speaker_scope = self._speaker_scope
+        data._native_speaker_scope = scope
+        data.speaker_segments = tuple(
+            stt.SpeechData(language=part.language or self._language, text=part.text, speaker_id=speaker(part))
+            for part in event.speaker_segments
+        )
         data.timing_source = "captured_request" if whole and start is not None else "provider" if start is not None and end is not None else None
         data._native_timing_unavailable = whole and start is None
         if start is not None and end is not None:
@@ -1240,10 +1251,11 @@ class NativeSpeechStream(stt.RecognizeStream):
             # checks the text the framework is handed.
             canonical = [event.text if event.canonical_text is None else event.canonical_text for event in self._finals]
             joined = " ".join(text for text in canonical if text)
-            speakers = {event.speaker_id for event in self._finals}
+            speakers = {(event.speaker_scope, event.speaker_id) for event in self._finals}
+            segments = tuple(self._finals) if any(speaker for _, speaker in speakers) else ()
             first, last = self._finals[0], self._finals[-1]
             self._finals = [replace(
-                first, text=joined, canonical_text=joined, end_time=last.end_time, speaker_segments=(),
+                first, text=joined, canonical_text=joined, end_time=last.end_time, speaker_segments=segments,
                 speaker_id=first.speaker_id if len(speakers) == 1 else None,
             )] if joined else []
         owns_open = open_before and self._speech_generation == generation_before
