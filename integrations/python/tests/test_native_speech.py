@@ -305,10 +305,13 @@ async def test_consumer_pause_does_not_leave_an_io_timer_active_across_yield():
         await response.write_eof()
         return response
 
-    async with server(handle, io_timeout=0.2) as (client, _):
+    # CI can spend more than 200 ms on the first loopback read before the
+    # consumer pause even starts. Keep the pause longer than the I/O budget.
+    io_timeout = 2.0
+    async with server(handle, io_timeout=io_timeout) as (client, _):
         iterator = client.synthesize(REQUEST, idempotency_key="original-work")
         assert await anext(iterator) == b"a"
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(io_timeout + 0.25)
         # Consumer work may outlive the network wait budget without a pending
         # SDK timer cancelling it or poisoning a later ready audio read.
         releases[0].set()
