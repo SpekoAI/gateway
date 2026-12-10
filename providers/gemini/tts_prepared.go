@@ -51,7 +51,7 @@ func geminiTTSBody(settings ttsInputSettings, part map[string]any) ([]byte, erro
 // Their direction rides in speechMetadata.style, outside the transcript.
 func (a *TTSAdapter) PrepareInput(request runtimepkg.AdapterRequest, text string) (PreparedTTSInput, error) {
 	settings, err := geminiTTSSettings(request)
-	if a == nil || err != nil || !utf8.ValidString(text) || strings.TrimSpace(text) == "" {
+	if a == nil || err != nil || !utf8.ValidString(text) || !utf8.ValidString(settings.instructions) || strings.TrimSpace(text) == "" {
 		return nil, errors.New("gemini tts: invalid prepared input")
 	}
 	if _, ok := ttsStyleModels[settings.model]; !ok {
