@@ -936,7 +936,7 @@ func TestPreparedTTSPreservesTheTranscriptAndExistingTokenReport(t *testing.T) {
 	request := ttsAdapterRequest(server.URL+"/v1beta/models", TTSModelFlash38, "Aoede")
 	request.Options.TTS = &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{"gemini": {"instructions": style}}}
 	prepared, err := adapter.PrepareInput(request, line)
-	if err != nil || prepared.Text() != line {
+	if err != nil || prepared.Text() != line || prepared.Style() != style {
 		t.Fatalf("prepare: %v", err)
 	}
 	stream, err := adapter.OpenPrepared(context.Background(), request, prepared)
