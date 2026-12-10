@@ -796,8 +796,8 @@ func TestPreparedCompletionSurvivesLastPlaybackFrameBlocked(t *testing.T) {
 			t.Error("prepared request did not negotiate HTTP/2")
 		}
 		writer.Header().Set("Content-Type", rawContentType(24_000))
-		writer.Header().Set("Content-Length", "4")
-		_, _ = writer.Write([]byte{1, 2, 3, 4})
+		writer.Header().Set("Content-Length", "16")
+		_, _ = writer.Write(bytes.Repeat([]byte{1, 2}, 8))
 	}))
 	server.EnableHTTP2 = true
 	server.StartTLS()
