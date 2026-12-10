@@ -375,6 +375,7 @@ async def test_registered_stream_never_hides_malformed_or_post_terminal_frames(
             async for event, _ in client.stream_registered_response(**arguments(True)):
                 if event == "response.completed":
                     terminals.append(event)
+        assert not failure.value.incomplete_stream
         assert failure.value.__cause__ is None and failure.value.__context__ is None
         assert "owned-private-wire-marker" not in "".join(
             traceback.format_exception(failure.value)
