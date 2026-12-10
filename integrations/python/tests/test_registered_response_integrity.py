@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 from aiohttp import web
+from aiohttp.http_exceptions import LineTooLong
 
 import speko_gateway.relay as relay_sdk
 from speko_gateway.relay import RelayError, RelayLLMClient
@@ -512,10 +513,21 @@ async def test_registered_socket_abort_withholds_success_and_keeps_issued_id(
     assert failure.value.incomplete_stream is not finished
 
 
-async def test_registered_stream_never_marks_an_overlong_line_as_connection_loss():
+async def test_registered_stream_never_marks_an_overlong_line_as_connection_loss(
+    monkeypatch,
+):
+    async def line_overrun(_response, *, strict=False):
+        assert strict
+        yield "response.created", {"response_id": "resp_owned"}
+        raise LineTooLong("SSE line", 100_000)
+
+    # aiohttp versions have different default line limits. Exercise the same
+    # exception reliably while retaining the registered HTTP response path.
+    monkeypatch.setattr(relay_sdk, "_sse_events", line_overrun)
+
     async def handler(_request):
         return web.Response(
-            text=": " + "a" * 200_000 + "\n\n",
+            text=": owned stream\n\n",
             content_type="text/event-stream",
             headers={"Speko-Request-ID": "issued-overlong"},
         )
