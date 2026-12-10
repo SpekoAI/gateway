@@ -327,7 +327,9 @@ type stream struct {
 	billingSequence  uint64
 	billingSubmitted int
 	billingFinished  bool
+	billingStopped   bool
 	billingChunks    map[string]billingChunk
+	billingOwners    map[string]uint64
 	billingInvalid   bool
 	eventsMu         sync.RWMutex
 	conn             *websocket.Conn
@@ -432,6 +434,10 @@ func (s *stream) AppendText(ctx context.Context, text string) error {
 		return err
 	}
 	s.stateMu.Lock()
+	if s.billingStopped || s.closed.Load() || s.closing.Load() || !s.taskActive || s.taskCommit {
+		s.stateMu.Unlock()
+		return runtimepkg.ErrSessionClosed
+	}
 	s.billingSubmitted++
 	s.stateMu.Unlock()
 	return s.writeJSON(ctx, taskContinue{Event: eventTaskContinue, Text: text})
@@ -443,7 +449,7 @@ func (s *stream) AppendText(ctx context.Context, text string) error {
 // and will absorb the task_started acknowledgement.
 func (s *stream) ensureTask(ctx context.Context) error {
 	s.stateMu.Lock()
-	if s.closed.Load() || s.closing.Load() {
+	if s.billingStopped || s.closed.Load() || s.closing.Load() {
 		s.stateMu.Unlock()
 		return runtimepkg.ErrSessionClosed
 	}
@@ -554,6 +560,7 @@ func (s *stream) Abort(context.Context) error { return s.abort() }
 func (s *stream) abort() error {
 	s.abortOnce.Do(func() {
 		s.closed.Store(true)
+		s.stopBilling()
 		s.cancel()
 		if err := s.conn.CloseNow(); err != nil && s.closeErr == nil {
 			s.closeErr = err
@@ -680,7 +687,7 @@ func (s *stream) readLoop() {
 	for {
 		messageType, payload, err := s.conn.Read(s.ctx)
 		if err != nil {
-			if s.ctx.Err() == nil && !s.billingTaskFinished() {
+			if finished := s.stopBilling(); s.ctx.Err() == nil && !finished {
 				_ = s.emitTerminalBilling()
 			}
 			if !s.closed.Load() && s.ctx.Err() == nil && !isNormalClose(err) {
@@ -692,7 +699,7 @@ func (s *stream) readLoop() {
 			continue
 		}
 		if err := s.handleMessage(payload); err != nil {
-			if !s.billingTaskFinished() {
+			if !s.stopBilling() {
 				_ = s.emitTerminalBilling()
 			}
 			s.emit(runtimepkg.ProviderEvent{Err: err})
@@ -970,6 +977,7 @@ func (m inbound) err(raw json.RawMessage) *runtimepkg.ProviderError {
 type billingChunk struct {
 	characters int64
 	final      bool
+	invalid    bool
 }
 
 func (s *stream) observeBillingChunk(message inbound) {
@@ -979,8 +987,11 @@ func (s *stream) observeBillingChunk(message inbound) {
 		return
 	}
 	n := *message.ExtraInfo.UsageCharacters
-	if message.TraceID == "" || len(message.TraceID) > 512 || n < 0 || n > math.MaxInt64/1000 {
+	if message.TraceID == "" || len(message.TraceID) > 512 {
 		s.billingInvalid = true
+		return
+	}
+	if owner, seen := s.billingOwners[message.TraceID]; seen && owner != s.billingSequence {
 		return
 	}
 	if s.billingChunks == nil {
@@ -991,16 +1002,22 @@ func (s *stream) observeBillingChunk(message inbound) {
 		s.billingInvalid = true
 		return
 	}
-	if exists && (n < previous.characters || (previous.final && n != previous.characters)) {
-		s.billingInvalid = true
+	if s.billingOwners == nil {
+		s.billingOwners = make(map[string]uint64)
+	}
+	s.billingOwners[message.TraceID] = s.billingSequence
+	if previous.invalid || n < 0 || n > math.MaxInt64/1000 || message.err(nil) != nil ||
+		exists && (n < previous.characters || previous.final && n != previous.characters) {
+		s.billingChunks[message.TraceID] = billingChunk{invalid: true}
 		return
 	}
-	s.billingChunks[message.TraceID] = billingChunk{characters: n, final: previous.final || (message.IsFinal && message.err(nil) == nil)}
+	s.billingChunks[message.TraceID] = billingChunk{characters: n, final: previous.final || message.IsFinal}
 }
 
-func (s *stream) billingTaskFinished() bool {
+func (s *stream) stopBilling() bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	s.billingStopped = true
 	return s.billingFinished
 }
 

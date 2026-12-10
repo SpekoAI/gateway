@@ -2,6 +2,7 @@ package minimax
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
@@ -76,9 +77,10 @@ func TestInterruptedTaskRetainsCompletedChunks(t *testing.T) {
 }
 
 func TestConflictingTraceKeepsTaskUnresolved(t *testing.T) {
-	s := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 16), model: DefaultModel, billingSequence: 1, billingSubmitted: 1}
+	s := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 16), model: DefaultModel, billingSequence: 1, billingSubmitted: 2}
 	for _, body := range []string{
 		`{"event":"task_continued","trace_id":"one","is_final":true,"extra_info":{"usage_characters":7}}`,
+		`{"event":"task_continued","trace_id":"two","is_final":true,"extra_info":{"usage_characters":3}}`,
 		`{"event":"task_continued","trace_id":"one","is_final":true,"extra_info":{"usage_characters":9}}`,
 	} {
 		if err := s.handleMessage([]byte(body)); err != nil {
@@ -86,8 +88,29 @@ func TestConflictingTraceKeepsTaskUnresolved(t *testing.T) {
 		}
 	}
 	observations := s.AbortBilling()
-	if len(observations) != 1 || observations[0].Complete || len(observations[0].Quantities) != 0 {
+	if len(observations) != 2 || !observations[0].Complete || observations[0].ProviderRequestID != "two" ||
+		observations[0].Quantities["characters"] != 3000 || observations[1].Complete || len(observations[1].Quantities) != 0 {
 		t.Fatalf("conflicting task: %+v", observations)
+	}
+}
+
+func TestBillingKeepsPriorTraceOwnershipAfterRestart(t *testing.T) {
+	s := &stream{billingSequence: 1, billingSubmitted: 1}
+	first, second := inbound{}, inbound{}
+	if err := json.Unmarshal([]byte(`{"trace_id":"first","is_final":true,"extra_info":{"usage_characters":7}}`), &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"trace_id":"second","is_final":true,"extra_info":{"usage_characters":7}}`), &second); err != nil {
+		t.Fatal(err)
+	}
+	s.observeBillingChunk(first)
+	s.billingSequence++
+	s.billingChunks = nil
+	s.observeBillingChunk(first)
+	s.observeBillingChunk(second)
+	billing := s.AbortBilling()
+	if len(billing) != 2 || billing[0].ProviderRequestID != "second" || billing[1].Complete {
+		t.Fatalf("previous trace reappeared after restart: %+v", billing)
 	}
 }
 
