@@ -3,6 +3,7 @@ package deepgram
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,48 @@ import (
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 	"github.com/coder/websocket"
 )
+
+func TestListenLivenessEndsBeforeBlockedTerminalDelivery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	server := newListenServer(t, func(_ context.Context, _ *http.Request, conn *websocket.Conn) {
+		for _, frame := range []map[string]any{
+			{"type": "SpeechStarted", "timestamp": 0.25},
+			{"type": "Error", "description": "stream ended"},
+		} {
+			if err := writeJSON(ctx, conn, frame); err != nil {
+				t.Errorf("write vendor event: %v", err)
+				return
+			}
+		}
+	})
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.EventBuffer = 1
+	adapter, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := adapter.Open(ctx, adapterRequest(server.URL, protocol.RequestOptions{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.(runtimepkg.AbortingProviderStream).Abort(ctx)
+	liveness := provider.(runtimepkg.STTLivenessProviderStream).STTLiveness()
+	select {
+	case <-ctx.Done():
+		t.Fatal("terminal proof waited on the output queue")
+	case <-liveness.Done():
+	}
+	if err := liveness.Probe(ctx); !errors.Is(err, runtimepkg.ErrSessionClosed) {
+		t.Fatalf("ended provider satisfied the probe: %v", err)
+	}
+	events := collectProviderEvents(t, provider.Events(), 2)
+	if events[0].Type != protocol.EventSpeechStarted || events[1].Err == nil {
+		t.Fatalf("unexpected provider events: %+v", events)
+	}
+}
 
 func TestAdapterUsesDeepgramWireContractAndMapsEvents(t *testing.T) {
 	t.Parallel()

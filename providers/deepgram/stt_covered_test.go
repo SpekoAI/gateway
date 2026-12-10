@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/SpekoAI/gateway/protocol"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
@@ -93,7 +94,7 @@ func TestCoveredMSOnlyOnMonoListen(t *testing.T) {
 
 	flux := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 4), flux: true, mono: true, extension: fluxExtensionID}
 	turn := `{"type":"TurnInfo","event":"EndOfTurn","transcript":"hi","audio_window_start":0,"audio_window_end":1}`
-	if err := flux.handleMessage([]byte(turn)); err != nil {
+	if err := flux.handleMessage([]byte(turn), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	close(flux.events)

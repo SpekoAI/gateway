@@ -23,9 +23,9 @@ import (
 
 const (
 	// AdapterID is the identifier returned by a Deepgram STT session plan.
-	AdapterID        = "deepgram.stt.v1"
-	extensionID      = "deepgram.com/v1"
-	fluxExtensionID  = "deepgram.com/v2"
+	AdapterID                = "deepgram.stt.v1"
+	extensionID              = "deepgram.com/v1"
+	fluxExtensionID          = "deepgram.com/v2"
 	officialAPIHost          = "api.deepgram.com"
 	fluxEnglishModel         = "flux-general-en"
 	fluxMultilingual         = "flux-general-multi"
@@ -320,10 +320,11 @@ func deepgramEncoding(encoding string) (string, error) {
 }
 
 type stream struct {
-	conn   *websocket.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
-	events chan runtimepkg.ProviderEvent
+	conn     *websocket.Conn
+	ctx      context.Context
+	cancel   context.CancelFunc
+	events   chan runtimepkg.ProviderEvent
+	liveness runtimepkg.STTLiveness
 
 	writeMu           sync.Mutex
 	gracefulOnce      sync.Once
@@ -362,6 +363,8 @@ type stream struct {
 }
 
 func (s *stream) Events() <-chan runtimepkg.ProviderEvent { return s.events }
+
+func (s *stream) STTLiveness() *runtimepkg.STTLiveness { return &s.liveness }
 
 func (s *stream) WriteAudio(ctx context.Context, audio []byte) error {
 	if len(audio) == 0 {
@@ -408,6 +411,7 @@ func (s *stream) Cancel(ctx context.Context) error {
 func (s *stream) Abort(context.Context) error { return s.abort() }
 
 func (s *stream) Close(ctx context.Context) error {
+	s.liveness.End()
 	s.gracefulOnce.Do(func() {
 		s.closed.Store(true)
 		s.writeMu.Lock()
@@ -423,6 +427,7 @@ func (s *stream) Close(ctx context.Context) error {
 }
 
 func (s *stream) abort() error {
+	s.liveness.End()
 	s.abortOnce.Do(func() {
 		s.cancel()
 		if err := s.conn.CloseNow(); err != nil && s.closeErr == nil {
@@ -503,9 +508,12 @@ func writeControl(ctx context.Context, conn *websocket.Conn, value any) error {
 func (s *stream) readLoop() {
 	defer s.cancel()
 	defer close(s.events)
+	defer s.liveness.End()
 	for {
 		messageType, payload, err := s.conn.Read(s.ctx)
+		receivedAt := time.Now()
 		if err != nil {
+			s.liveness.End()
 			if !s.closed.Load() && !isNormalClose(err) && s.ctx.Err() == nil {
 				s.emit(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{
 					Code:      "provider_unavailable",
@@ -519,14 +527,15 @@ func (s *stream) readLoop() {
 		if messageType != websocket.MessageText {
 			continue
 		}
-		if err := s.handleMessage(payload); err != nil {
+		if err := s.handleMessage(payload, receivedAt); err != nil {
+			s.liveness.End()
 			s.emit(runtimepkg.ProviderEvent{Err: err})
 			return
 		}
 	}
 }
 
-func (s *stream) handleMessage(payload []byte) error {
+func (s *stream) handleMessage(payload []byte, receivedAt time.Time) error {
 	var message inboundMessage
 	if err := json.Unmarshal(payload, &message); err != nil {
 		return &runtimepkg.ProviderError{
@@ -534,6 +543,19 @@ func (s *stream) handleMessage(payload []byte) error {
 			Message:   "Deepgram sent malformed streaming JSON",
 			Retryable: true,
 			Cause:     err,
+		}
+	}
+	// Observe the native frame before an unrelated output frame can block.
+	if message.Type == "Error" || (!s.flux && message.Type == "Metadata") {
+		s.liveness.End()
+	} else if s.flux {
+		if message.Type == "Connected" || message.Type == "TurnInfo" {
+			s.liveness.Observe(receivedAt)
+		}
+	} else {
+		switch message.Type {
+		case "SpeechStarted", "UtteranceEnd", "Results":
+			s.liveness.Observe(receivedAt)
 		}
 	}
 	raw := json.RawMessage(append([]byte(nil), payload...))
