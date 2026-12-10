@@ -790,15 +790,15 @@ func TestPreparedSpeechSendsExactBoundTextOnce(t *testing.T) {
 
 }
 
-func TestPreparedCompletionSurvivesLastPlaybackFrameBlocked(t *testing.T) {
+func TestPreparedCompletionSurvivesBlockedPlayback(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.ProtoMajor != 2 {
 			t.Error("prepared request did not negotiate HTTP/2")
 		}
 		writer.Header().Set("Content-Type", rawContentType(24_000))
-		writer.Header().Set("Content-Length", "16")
-		_, _ = writer.Write(bytes.Repeat([]byte{1, 2}, 8))
+		writer.Header().Set("Content-Length", "128")
+		_, _ = writer.Write(bytes.Repeat([]byte{1, 2}, 64))
 	}))
 	server.EnableHTTP2 = true
 	server.StartTLS()
@@ -807,12 +807,13 @@ func TestPreparedCompletionSurvivesLastPlaybackFrameBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter, err := NewTTS(TTSConfig{HTTPClient: server.Client(), EventBuffer: 1, AllowedEndpointHosts: []string{parsed.Hostname()}})
+	adapter, err := NewTTS(TTSConfig{HTTPClient: server.Client(), EventBuffer: 1, AudioChunkBytes: 16, AllowedEndpointHosts: []string{parsed.Hostname()}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	request := ttsRequest(server.URL+ttsPath, "ar", 24_000)
-	input, err := adapter.PrepareInput(request, "أ")
+	request.Options.MaxInputCharacters = 6_000
+	input, err := adapter.PrepareInput(request, strings.Repeat("أ", 6_000))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -822,9 +823,15 @@ func TestPreparedCompletionSurvivesLastPlaybackFrameBlocked(t *testing.T) {
 	}
 	stream := provider.(*ttsStream)
 	t.Cleanup(func() { _ = stream.Abort(context.Background()) })
-	// Leave audio.started in the buffer so the last audio frame cannot send.
+	// Leave audio.started in the buffer so audio playback cannot fill the queue.
 	deadline := time.Now().Add(2 * time.Second)
-	for len(stream.Events()) == 0 {
+	for {
+		stream.stateMu.Lock()
+		observed := len(stream.completedBilling) == 1
+		stream.stateMu.Unlock()
+		if observed {
+			break
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("the provider did not return its final audio frame")
 		}
@@ -834,11 +841,11 @@ func TestPreparedCompletionSurvivesLastPlaybackFrameBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	billing := stream.TakeCompletedBilling()
-	if len(billing) != 1 || !billing[0].Complete || billing[0].Quantities["credits"] != 2000 {
+	if len(billing) != 1 || !billing[0].Complete || billing[0].Quantities["credits"] != 12_000_000 {
 		t.Fatalf("lost completion before playback: %+v", billing)
 	}
 	started := <-stream.Events()
-	if started.Type != protocol.EventAudioStarted || started.Billing == nil || len(started.Billing.Quantities) != 0 {
+	if started.Type != protocol.EventUsageObserved || started.Billing == nil || len(started.Billing.Quantities) != 0 {
 		t.Fatalf("incomplete report = %+v", started.Billing)
 	}
 }

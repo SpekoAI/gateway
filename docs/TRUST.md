@@ -453,7 +453,8 @@ request memory and out of durable records and logs.
   refused. A prepared graph request checks its immutable payload against
   the funded settings and sends it once, with body replay disabled.
 - A prepared synthesis reports credits only after a fully framed mono PCM16
-  response. The connector retains verified completion independently of
+  response within the output budget. Prepared playback starts after the
+  bounded response is verified. The connector retains completion independently of
   playback delivery and carries a valid provider request ID on an accepted
   audio response. Rejected status or format does not have this attribution.
 - Billing observations hold an opaque operation ID, the Munsit session or

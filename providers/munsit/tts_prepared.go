@@ -43,7 +43,7 @@ func (a *TTSAdapter) PrepareInput(request runtimepkg.AdapterRequest, text string
 	}
 	characters := int64(utf8.RuneCountInString(text))
 	limit := request.Options.MaxInputCharacters
-	if characters > maxInputRunes || limit < 0 || limit > 0 && characters > limit {
+	if limit <= 0 || characters > limit {
 		return nil, errors.New("munsit tts prepared text exceeds its allowance")
 	}
 	payload, err := json.Marshal(speechRequest{
