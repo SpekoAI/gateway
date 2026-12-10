@@ -2,12 +2,14 @@ package minimax
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -245,7 +247,7 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		_ = stream.abort()
 		return nil, err
 	}
-	_ = stream.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Billing: stream.billingObservation(false)})
+	_ = stream.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Billing: stream.billingPending()})
 	go stream.readLoop()
 	return stream, nil
 }
@@ -324,7 +326,10 @@ func acceptableCredentialKind(route protocol.ProviderRoute, kind protocol.Creden
 type stream struct {
 	billingSequence  uint64
 	billingSubmitted int
+	billingFinished  bool
+	billingStopped   bool
 	billingChunks    map[string]billingChunk
+	billingOwners    map[string]uint64
 	billingInvalid   bool
 	conn             *websocket.Conn
 	ctx              context.Context
@@ -379,6 +384,7 @@ func (s *stream) handshake(ctx context.Context) error {
 	s.stateMu.Lock()
 	s.billingSequence++
 	s.billingSubmitted = 0
+	s.billingFinished = false
 	s.billingChunks = make(map[string]billingChunk)
 	s.billingInvalid = false
 	s.taskActive = true
@@ -427,6 +433,10 @@ func (s *stream) AppendText(ctx context.Context, text string) error {
 		return err
 	}
 	s.stateMu.Lock()
+	if s.billingStopped || s.closed.Load() || s.closing.Load() || !s.taskActive || s.taskCommit {
+		s.stateMu.Unlock()
+		return runtimepkg.ErrSessionClosed
+	}
 	s.billingSubmitted++
 	s.stateMu.Unlock()
 	return s.writeJSON(ctx, taskContinue{Event: eventTaskContinue, Text: text})
@@ -438,7 +448,7 @@ func (s *stream) AppendText(ctx context.Context, text string) error {
 // and will absorb the task_started acknowledgement.
 func (s *stream) ensureTask(ctx context.Context) error {
 	s.stateMu.Lock()
-	if s.closed.Load() || s.closing.Load() {
+	if s.billingStopped || s.closed.Load() || s.closing.Load() {
 		s.stateMu.Unlock()
 		return runtimepkg.ErrSessionClosed
 	}
@@ -452,6 +462,7 @@ func (s *stream) ensureTask(ctx context.Context) error {
 	}
 	s.billingSequence++
 	s.billingSubmitted = 0
+	s.billingFinished = false
 	s.billingChunks = make(map[string]billingChunk)
 	s.billingInvalid = false
 	s.taskActive = true
@@ -460,9 +471,8 @@ func (s *stream) ensureTask(ctx context.Context) error {
 	s.audioStarted = false
 	s.taskAck = make(chan struct{})
 	s.stateMu.Unlock()
-	if err := s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Billing: s.billingObservation(false)}); err != nil {
-		return err
-	}
+	// The reader owns publication after the handshake. A restarted task
+	// appears in the terminal snapshot even if writing its start fails.
 	return s.writeJSON(ctx, s.taskStart())
 }
 
@@ -548,6 +558,7 @@ func (s *stream) Abort(context.Context) error { return s.abort() }
 func (s *stream) abort() error {
 	s.abortOnce.Do(func() {
 		s.closed.Store(true)
+		s.stopBilling()
 		s.cancel()
 		if err := s.conn.CloseNow(); err != nil && s.closeErr == nil {
 			s.closeErr = err
@@ -672,6 +683,9 @@ func (s *stream) readLoop() {
 	for {
 		messageType, payload, err := s.conn.Read(s.ctx)
 		if err != nil {
+			if finished := s.stopBilling(); s.ctx.Err() == nil && !finished {
+				_ = s.emitTerminalBilling()
+			}
 			if !s.closed.Load() && s.ctx.Err() == nil && !isNormalClose(err) {
 				s.emit(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "MiniMax streaming read failed", Retryable: true, Cause: err}})
 			}
@@ -681,6 +695,9 @@ func (s *stream) readLoop() {
 			continue
 		}
 		if err := s.handleMessage(payload); err != nil {
+			if !s.stopBilling() {
+				_ = s.emitTerminalBilling()
+			}
 			s.emit(runtimepkg.ProviderEvent{Err: err})
 			return
 		}
@@ -693,11 +710,8 @@ func (s *stream) handleMessage(payload []byte) error {
 		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "MiniMax sent malformed streaming JSON", Retryable: true, Cause: err}
 	}
 	raw := json.RawMessage(append([]byte(nil), payload...))
-	if message.ExtraInfo != nil && message.ExtraInfo.UsageCharacters != nil {
+	if message.Event == eventTaskContinued && message.ExtraInfo != nil && message.ExtraInfo.UsageCharacters != nil {
 		s.observeBillingChunk(message)
-		if err := s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Billing: s.billingObservation(false)}); err != nil {
-			return err
-		}
 	}
 
 	if message.TraceID != "" && s.setTraceID(message.TraceID) {
@@ -715,15 +729,21 @@ func (s *stream) handleMessage(payload []byte) error {
 	case eventTaskContinued:
 		return s.handleAudio(message, raw)
 	case eventTaskFinished:
-		billing := s.billingObservation(true)
-		canceled := s.finishTask()
-		if canceled {
-			_ = s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Billing: billing})
-			// A cancelled utterance is not a completed one; emitting audio.done
-			// would tell the caller a barge-in actually played to the end.
+		s.stateMu.Lock()
+		if s.billingFinished {
+			s.stateMu.Unlock()
 			return nil
 		}
-		return s.emit(runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: s.contextData(), Extensions: extension(raw), Billing: billing})
+		s.billingFinished = true
+		s.stateMu.Unlock()
+		if err := s.emitTerminalBilling(); err != nil {
+			return err
+		}
+		if s.finishTask() {
+			// A cancelled utterance is not a completed one; audio.done would say it played.
+			return nil
+		}
+		return s.emit(runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: s.contextData(), Extensions: extension(raw)})
 	case eventTaskStarted, eventConnectedSuccess:
 		// Acknowledgements for a restarted task carry no caller-visible state.
 		return nil
@@ -948,44 +968,102 @@ func (m inbound) err(raw json.RawMessage) *runtimepkg.ProviderError {
 type billingChunk struct {
 	characters int64
 	final      bool
+	invalid    bool
 }
 
 func (s *stream) observeBillingChunk(message inbound) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	if s.billingFinished {
+		return
+	}
 	n := *message.ExtraInfo.UsageCharacters
-	if message.TraceID == "" || n < 0 || n > math.MaxInt64/1000 {
+	if message.TraceID == "" || len(message.TraceID) > 512 {
 		s.billingInvalid = true
+		return
+	}
+	if owner, seen := s.billingOwners[message.TraceID]; seen && owner != s.billingSequence {
 		return
 	}
 	if s.billingChunks == nil {
 		s.billingChunks = make(map[string]billingChunk)
 	}
 	previous, exists := s.billingChunks[message.TraceID]
-	if exists && (n < previous.characters || (previous.final && n != previous.characters)) {
+	if !exists && len(s.billingChunks) >= s.billingSubmitted {
 		s.billingInvalid = true
 		return
 	}
-	s.billingChunks[message.TraceID] = billingChunk{characters: n, final: previous.final || (message.IsFinal && message.err(nil) == nil)}
+	if s.billingOwners == nil {
+		s.billingOwners = make(map[string]uint64)
+	}
+	s.billingOwners[message.TraceID] = s.billingSequence
+	if previous.invalid || n < 0 || n > math.MaxInt64/1000 || message.err(nil) != nil ||
+		exists && (n < previous.characters || previous.final && n != previous.characters) {
+		s.billingChunks[message.TraceID] = billingChunk{invalid: true}
+		return
+	}
+	s.billingChunks[message.TraceID] = billingChunk{characters: n, final: previous.final || message.IsFinal}
 }
 
-func (s *stream) billingObservation(complete bool) *protocol.BillingObservation {
+func (s *stream) stopBilling() bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	result := &protocol.BillingObservation{OperationID: fmt.Sprintf("task-%d", s.billingSequence), Model: s.model, Mode: "streaming", Quantities: map[string]int64{}}
-	var total int64
-	allFinal := true
-	for _, chunk := range s.billingChunks {
-		if chunk.characters > math.MaxInt64/1000-total {
-			s.billingInvalid = true
-			return result
+	s.billingStopped = true
+	return s.billingFinished
+}
+
+// The task marker carries no attributed characters. It stays incomplete while
+// text may have reached MiniMax without a final per-trace observation.
+func (s *stream) billingPending() *protocol.BillingObservation {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.billingMarkerLocked()
+}
+
+func (s *stream) billingMarkerLocked() *protocol.BillingObservation {
+	return &protocol.BillingObservation{OperationID: fmt.Sprintf("task-%d", s.billingSequence), Model: s.model, Mode: "streaming"}
+}
+
+// AbortBilling returns typed evidence even when cancellation closed the event
+// channel. Each provider-final chunk is independent of unknown later text.
+func (s *stream) AbortBilling() []*protocol.BillingObservation {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.billingSequence == 0 {
+		return nil
+	}
+	marker := s.billingMarkerLocked()
+	if s.billingInvalid {
+		return []*protocol.BillingObservation{marker}
+	}
+	traces := make([]string, 0, len(s.billingChunks))
+	for trace, chunk := range s.billingChunks {
+		if chunk.final {
+			traces = append(traces, trace)
 		}
-		total += chunk.characters
-		allFinal = allFinal && chunk.final
 	}
-	if len(s.billingChunks) > 0 {
-		result.Quantities["characters"] = total * 1000
-		result.Complete = complete && !s.billingInvalid && allFinal && len(s.billingChunks) == s.billingSubmitted
+	slices.Sort(traces)
+	observations := make([]*protocol.BillingObservation, 0, len(traces)+1)
+	for _, trace := range traces {
+		hash := sha256.Sum256([]byte(trace))
+		observations = append(observations, &protocol.BillingObservation{
+			OperationID: fmt.Sprintf("%s:%x", marker.OperationID, hash), ProviderRequestID: trace,
+			Model: s.model, Mode: "streaming", Complete: true,
+			Quantities: map[string]int64{"characters": s.billingChunks[trace].characters * 1000},
+		})
 	}
-	return result
+	if s.billingSubmitted == 0 || (s.billingFinished && len(traces) == s.billingSubmitted) {
+		marker.Complete = true
+		marker.Quantities = map[string]int64{"characters": 0}
+	}
+	return append(observations, marker)
+}
+
+func (s *stream) emitTerminalBilling() error {
+	for _, observation := range s.AbortBilling() {
+		if err := s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Billing: observation}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
