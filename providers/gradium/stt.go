@@ -46,7 +46,9 @@ const (
 // language Gradium cannot transcribe deserves a failed session rather than
 // confident nonsense in another one.
 var sttLanguages = map[string]struct{}{
-	"en": {}, "fr": {}, "de": {}, "es": {}, "pt": {}, sttAnyLanguage: {},
+	"en": {}, "fr": {}, "de": {}, "es": {}, "pt": {},
+	"ar": {}, "nl": {}, "fi": {}, "hi": {}, "it": {},
+	"ja": {}, "ko": {}, "no": {}, "pl": {}, "sv": {}, sttAnyLanguage: {},
 }
 
 // sttAnyLanguage asks Gradium to auto-detect. Gradium rejects a setup whose
@@ -599,6 +601,9 @@ func transcriptionLanguage(language string) (string, error) {
 	base := strings.ToLower(trimmed)
 	if index := strings.IndexAny(base, "-_"); index > 0 {
 		base = base[:index]
+	}
+	if base == "nb" || base == "nn" {
+		base = "no"
 	}
 	if _, ok := sttLanguages[base]; !ok {
 		return "", fmt.Errorf("gradium does not support language %q", language)

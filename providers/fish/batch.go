@@ -20,7 +20,7 @@ import (
 const (
 	// BatchAdapterID identifies the Fish Audio file-transcription implementation.
 	BatchAdapterID = "fish.stt.batch.v1"
-	// BatchEndpoint is Fish's synchronous ASR endpoint. Both models share it;
+	// BatchEndpoint is Fish's synchronous ASR endpoint. All file models share it;
 	// the model travels in the `model` HTTP header, never in the body.
 	BatchEndpoint = "https://api.fish.audio/v1/asr"
 	// BatchModel is the multi-speaker model: inline <|speaker:N|> markers and
@@ -29,6 +29,8 @@ const (
 	// BatchModelStandard is the general model Fish serves when the header is
 	// omitted.
 	BatchModelStandard = "transcribe-1"
+	// BatchModelPro2 is the file model replacing transcribe-1 from 2027-01-01.
+	BatchModelPro2 = "transcribe-2-pro"
 	// BatchMaxDurationSeconds is deliberately below what Fish accepts. The
 	// service refuses more than 600 s (400 APEX_ASR_MAX_AUDIO_SECONDS), but
 	// measured on 2026-09-28 it silently returns no segments from roughly
@@ -51,7 +53,7 @@ const (
 	proTextCapRunes = 5040
 )
 
-var batchModels = map[string]struct{}{BatchModel: {}, BatchModelStandard: {}}
+var batchModels = map[string]struct{}{BatchModel: {}, BatchModelStandard: {}, BatchModelPro2: {}}
 
 var (
 	speakerMarker = regexp.MustCompile(`<\|speaker:(\d+)\|>`)
@@ -107,10 +109,12 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 		return nil, fmt.Errorf("fish batch adapter cannot serve provider %q", request.Plan.Route.Provider)
 	}
 	// An unknown `model` header is not rejected: Fish silently runs
-	// transcribe-1 and bills it. Only the two published ids leave here.
+	// the default and bills it. Send only known file models. The planner
+	// resolves dated retirements before admission, so the signed plan, vendor
+	// request and billing observation all name the same model.
 	model := strings.TrimSpace(request.Plan.Route.Model)
 	if _, ok := batchModels[model]; !ok {
-		return nil, fmt.Errorf("fish batch adapter requires %s or %s, got %q", BatchModelStandard, BatchModel, model)
+		return nil, fmt.Errorf("fish batch adapter requires %s, %s or %s, got %q", BatchModelStandard, BatchModel, BatchModelPro2, model)
 	}
 	if request.AudioBytes > BatchMaxAudioBytes {
 		return nil, &runtimepkg.ProviderError{Code: batchhttp.CodeInputTooLarge, Message: "the upload exceeds Fish Audio's ASR body limit"}
@@ -347,8 +351,8 @@ func alignedSegments(turns []turn, words []batchhttp.Word, diarize bool) ([]runt
 func checkOptions(model string, options protocol.RequestOptions) error {
 	stt := options.STT
 	switch {
-	case stt.Diarize() && model != BatchModel:
-		return &runtimepkg.ProviderError{Code: batchhttp.CodeInvalidRequest, Message: "Fish transcribe-1 does not label speakers", Hint: "Use transcribe-1-pro, or drop the diarization option."}
+	case stt.Diarize() && model == BatchModelStandard:
+		return &runtimepkg.ProviderError{Code: batchhttp.CodeInvalidRequest, Message: "Fish transcribe-1 does not label speakers", Hint: "Use transcribe-2-pro or transcribe-1-pro, or drop the diarization option."}
 	case len(stt.GetKeywords()) > 0:
 		return &runtimepkg.ProviderError{Code: batchhttp.CodeInvalidRequest, Message: "Fish ASR takes no keyword list", Hint: "Drop the keywords option or choose a provider that supports vocabulary biasing."}
 	case stt.ReduceNoise():
