@@ -1,6 +1,7 @@
 package munsit
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
