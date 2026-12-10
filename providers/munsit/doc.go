@@ -71,6 +71,7 @@
 //
 // No route is routable until its live canary passes.
 //
-// Native synthesis marks a purchase pending before the HTTP request. A closing speech duration must identify the opened session and wire model, and fit the PCM sent to that session.
-// Native synthesis confirms credits after a full identity response ends on a PCM sample boundary.
+// A closing STT duration must identify the opened session and wire model and
+// fit the PCM sent before CloseStream. A native call TTS route would also need
+// to retain confirmed synthesis evidence independently of audio cancellation.
 package munsit

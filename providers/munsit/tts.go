@@ -182,8 +182,7 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 	client := noRedirectClient(a.httpClient)
 	streamCtx, cancel := context.WithCancel(context.Background())
 	return &ttsStream{
-		beginBilling: request.BeginBilling,
-		ctx:          streamCtx, cancel: cancel, events: make(chan runtimepkg.ProviderEvent, a.eventBuffer), responseProgress: make(chan struct{}, 1),
+		ctx: streamCtx, cancel: cancel, events: make(chan runtimepkg.ProviderEvent, a.eventBuffer), responseProgress: make(chan struct{}, 1),
 		httpClient: client, endpoint: endpoint.String(), credential: strings.TrimSpace(credential.Value),
 		audioChunkBytes: a.audioChunkBytes, maxResponseBytes: a.maxResponseBytes, maxErrorBytes: a.maxErrorBytes,
 		gracefulCloseIdleTimeout: a.gracefulCloseIdleTimeout, headerTimeout: a.headerTimeout, model: model,
@@ -223,7 +222,6 @@ func noRedirectClient(client *http.Client) *http.Client {
 }
 
 type ttsStream struct {
-	beginBilling     func(protocol.BillingObservation)
 	ctx              context.Context
 	cancel           context.CancelFunc
 	events           chan runtimepkg.ProviderEvent
@@ -329,13 +327,6 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		headerTimedOut.Store(true)
 		requestCancel()
 	})
-	if s.beginBilling != nil {
-		request.GetBody = nil
-		request.Header.Set("Accept-Encoding", "identity")
-		started := billing.Clone()
-		started.Quantities = map[string]int64{}
-		s.beginBilling(started)
-	}
 	response, err := s.httpClient.Do(request)
 	// Stop reporting false means the callback ran or is running, so the
 	// request context is cancelled even if headers arrived: that context also
@@ -367,11 +358,6 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		_ = response.Body.Close()
 		s.abandonRequest(requestCancel, done)
 		return providerErr
-	}
-	if s.beginBilling != nil && (!upstream.FullIdentityResponse(response) || len(response.Header.Values("Content-Type")) != 1) {
-		_ = response.Body.Close()
-		s.abandonRequest(requestCancel, done)
-		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit returned an incomplete or encoded representation", Retryable: true, ProviderStatus: response.StatusCode}
 	}
 	if err := s.checkFormat(response.Header.Get("Content-Type")); err != nil {
 		err.ProviderStatus = response.StatusCode
@@ -534,10 +520,6 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 		}
 		if !started {
 			finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS completed without returning audio", Retryable: true}})
-			return
-		}
-		if s.beginBilling != nil && (len(carry) != 0 || !upstream.CompleteBody(response, total)) {
-			finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit returned incomplete PCM audio", Retryable: true}})
 			return
 		}
 		completeBilling := *billing

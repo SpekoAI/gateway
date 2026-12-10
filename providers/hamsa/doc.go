@@ -15,7 +15,7 @@
 // Both directions bill 3 credits per minute of audio, rounded up to a whole
 // second per request, so each adapter reports duration_seconds at that grain.
 //
-// Native call streams record the synthesis before dispatch and require complete PCM or a valid mono PCM WAV at the negotiated rate before finalizing duration.
-// A native stream retains the request ID on headers. Only a fully framed, exact
-// aborted response confirms zero work. Other ambiguous bodies stay unresolved.
+// Native call TTS requires confirmed duration to survive cancellation, a bounded
+// request ID even at header timeout, and a reliable PCM format check. Receipt
+// rollover must resume only unsent text under a new admission.
 package hamsa
