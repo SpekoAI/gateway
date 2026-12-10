@@ -393,6 +393,18 @@ provider operation.
   text or voice content.
 - Incomplete synthesized audio leaves incomplete billing evidence.
 
+### Rendered graph speech
+
+For a cell-authorized rendered speech leg, the SDK sends the effective text to
+the hosted Router with an exact provider, model and style in
+`speko_rendered_input`, alongside the work nonce and private blinder. The
+router verifies the signed work and strips all three fields before forwarding.
+The provider receives the prepared text and its effective style, where
+supported. The observation probe receives only the correlated Router request
+ID. The cell and Router can retain the nonce and MAC as admission evidence.
+Within Speko, the blinder, raw rendered marker and raw request body stay in
+request memory and out of durable records and logs.
+
 ### Prepared Nari, Hamsa and Gemini speech
 
 - Each preparer captures private vendor JSON before I/O and checks the funded

@@ -14,16 +14,19 @@ import (
 // PreparedTTSInput holds an immutable Gemini content part and request body.
 type PreparedTTSInput interface {
 	Text() string
+	Style() string
 	preparedTTSInput()
 }
 
 type preparedTTSInput struct {
 	text    string
+	style   string
 	payload string
 	model   string
 }
 
 func (p preparedTTSInput) Text() string    { return p.text }
+func (p preparedTTSInput) Style() string   { return p.style }
 func (preparedTTSInput) preparedTTSInput() {}
 
 func geminiTTSBody(settings ttsInputSettings, part map[string]any) ([]byte, error) {
@@ -48,7 +51,7 @@ func geminiTTSBody(settings ttsInputSettings, part map[string]any) ([]byte, erro
 // Their direction rides in speechMetadata.style, outside the transcript.
 func (a *TTSAdapter) PrepareInput(request runtimepkg.AdapterRequest, text string) (PreparedTTSInput, error) {
 	settings, err := geminiTTSSettings(request)
-	if a == nil || err != nil || !utf8.ValidString(text) || strings.TrimSpace(text) == "" {
+	if a == nil || err != nil || !utf8.ValidString(text) || !utf8.ValidString(settings.instructions) || strings.TrimSpace(text) == "" {
 		return nil, errors.New("gemini tts: invalid prepared input")
 	}
 	if _, ok := ttsStyleModels[settings.model]; !ok {
@@ -67,7 +70,7 @@ func (a *TTSAdapter) PrepareInput(request runtimepkg.AdapterRequest, text string
 	if err != nil {
 		return nil, errors.New("gemini tts: could not prepare body")
 	}
-	return preparedTTSInput{text: text, payload: string(payload), model: settings.model}, nil
+	return preparedTTSInput{text: text, style: settings.instructions, payload: string(payload), model: settings.model}, nil
 }
 
 // OpenPrepared preserves the existing SSE vs unary operation choice and

@@ -93,6 +93,37 @@ async def test_exact_unicode_bound_request_and_audio_are_transported_once():
     assert calls == ["/v1/tts/speech"]
 
 
+async def test_rendered_binding_keeps_exact_style_and_the_explicit_route():
+    request = {
+        **REQUEST,
+        "routing": {"mode": "explicit", "provider": "gemini", "model": "test-tts"},
+    }
+    style = "Speak softly, then pause."
+    binding = {"work_nonce": "a" * 64, "input_blinder": "b" * 64}
+
+    async def handle(http_request, _):
+        assert await http_request.json() == {
+            **request,
+            "speko_work_nonce": binding["work_nonce"],
+            "speko_input_blinder": binding["input_blinder"],
+            "speko_rendered_input": {
+                "provider": "gemini",
+                "model": "test-tts",
+                "style": style,
+            },
+        }
+        return web.Response(body=b"audio", content_type="audio/pcm")
+
+    async with server(handle) as (client, calls):
+        with pytest.raises(ValueError, match="invalid Router speech request"):
+            await collect(client, request, rendered_style=style)
+        assert calls == []
+        assert (
+            await collect(client, request, rendered_style=style, **binding) == b"audio"
+        )
+    assert calls == ["/v1/tts/speech"]
+
+
 @pytest.mark.parametrize(
     "key", ["k" * 256, "é" * 128, "opaque retry 漢🙂", "inner\tkey"]
 )

@@ -35,6 +35,7 @@ def _request(
     idempotency_key: str,
     work_nonce: str | None,
     input_blinder: str | None,
+    rendered_style: str | None,
 ) -> bytes:
     body = None
     try:
@@ -58,6 +59,26 @@ def _request(
             frozen.update(
                 speko_work_nonce=work_nonce, speko_input_blinder=input_blinder
             )
+        if rendered_style is not None:
+            routing = frozen.get("routing")
+            if (
+                work_nonce is None
+                or input_blinder is None
+                or not isinstance(rendered_style, str)
+                or len(rendered_style) > 2_000
+                or type(routing) is not dict
+                or routing.get("mode") != "explicit"
+                or not all(
+                    isinstance(routing.get(key), str) and routing[key]
+                    for key in ("provider", "model")
+                )
+            ):
+                raise ValueError()
+            frozen["speko_rendered_input"] = {
+                "provider": routing["provider"],
+                "model": routing["model"],
+                "style": rendered_style,
+            }
         candidate = json.dumps(
             frozen, ensure_ascii=False, allow_nan=False, separators=(",", ":")
         ).encode("utf-8")
@@ -182,6 +203,7 @@ class RelayTTSClient:
         idempotency_key: str,
         work_nonce: str | None = None,
         input_blinder: str | None = None,
+        rendered_style: str | None = None,
         report_failures: bool = False,
     ) -> AsyncIterator[bytes]:
         """Freeze before I/O; bound network waits without a timer across yields.
@@ -190,7 +212,9 @@ class RelayTTSClient:
         excluding time in consumer code. max_audio_bytes bounds delivered bytes.
         Neither interruption nor a failed response permits an automatic retry.
         """
-        body = _request(request, idempotency_key, work_nonce, input_blinder)
+        body = _request(
+            request, idempotency_key, work_nonce, input_blinder, rendered_style
+        )
         probe = active_probe()
         turn_id = probe.current_turn_id if probe is not None else None
         headers = {
