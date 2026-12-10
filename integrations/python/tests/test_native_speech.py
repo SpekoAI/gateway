@@ -115,7 +115,7 @@ async def test_rendered_binding_keeps_exact_style_and_the_explicit_route():
         return web.Response(body=b"audio", content_type="audio/pcm")
 
     async with server(handle) as (client, calls):
-        with pytest.raises(RelayError):
+        with pytest.raises(ValueError, match="invalid Router speech request"):
             await collect(client, request, rendered_style=style)
         assert calls == []
         assert (

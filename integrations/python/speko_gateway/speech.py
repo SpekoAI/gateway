@@ -65,7 +65,7 @@ def _request(
                 work_nonce is None
                 or input_blinder is None
                 or not isinstance(rendered_style, str)
-                or len(rendered_style.encode("utf-8")) > 8_000
+                or len(rendered_style) > 2_000
                 or type(routing) is not dict
                 or routing.get("mode") != "explicit"
                 or not all(
