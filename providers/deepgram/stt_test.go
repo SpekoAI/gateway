@@ -54,9 +54,17 @@ func TestListenLivenessEndsBeforeBlockedTerminalDelivery(t *testing.T) {
 	if err := liveness.Probe(ctx); !errors.Is(err, runtimepkg.ErrSessionClosed) {
 		t.Fatalf("ended provider satisfied the probe: %v", err)
 	}
-	events := collectProviderEvents(t, provider.Events(), 2)
-	if events[0].Type != protocol.EventSpeechStarted || events[1].Err == nil {
-		t.Fatalf("unexpected provider events: %+v", events)
+	events := provider.Events()
+	if first := <-events; first.Type != protocol.EventSpeechStarted {
+		t.Fatalf("expected the buffered speech event, got %+v", first)
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal("terminal event did not follow the buffered speech event")
+	case ended := <-events:
+		if ended.Err == nil {
+			t.Fatalf("expected the provider error, got %+v", ended)
+		}
 	}
 }
 
