@@ -16,8 +16,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
+	"github.com/SpekoAI/gateway/internal/ttshttp"
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/protocol"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
@@ -85,6 +87,9 @@ type Config struct {
 	// nil selects 1, because this gateway exists to carry realtime voice and
 	// time-to-first-audio is the metric that matters there.
 	OptimizeStreamingLatency *int
+	// PreparedMaxResponseBytes and PreparedTimeout apply to one-shot synthesis.
+	PreparedMaxResponseBytes int64
+	PreparedTimeout          time.Duration
 	AllowedEndpointHosts     []string
 	AllowInsecureEndpoint    bool
 }
@@ -111,6 +116,7 @@ type Adapter struct {
 	latency         int
 	socketPolicy    upstream.WebSocketPolicy
 	httpPolicy      httpPolicy
+	prepared        ttshttp.Config
 }
 
 // New creates a bounded xAI TTS adapter.
@@ -167,6 +173,7 @@ func New(config Config) (*Adapter, error) {
 		latency:         latency,
 		socketPolicy:    socketPolicy,
 		httpPolicy:      httpEndpointPolicy,
+		prepared:        ttshttp.Config{Client: config.HTTPClient, MaxResponseBytes: config.PreparedMaxResponseBytes, Timeout: config.PreparedTimeout},
 	}, nil
 }
 

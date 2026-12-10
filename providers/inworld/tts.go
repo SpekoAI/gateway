@@ -58,8 +58,8 @@ type Config struct {
 	// cannot make progress, including when downstream has stopped draining
 	// Events.
 	GracefulCloseIdleTimeout time.Duration
-	// MaxResponseBytes is retained as a compatibility alias from v1. New code
-	// should use MaxMessageBytes; if both are set MaxMessageBytes wins.
+	// MaxResponseBytes bounds a prepared HTTP response. For the WebSocket it
+	// remains a compatibility alias used only if MaxMessageBytes is unset.
 	MaxResponseBytes      int64
 	AllowedEndpointHosts  []string
 	AllowInsecureEndpoint bool
@@ -73,6 +73,8 @@ type Adapter struct {
 	maxMessageBytes          int64
 	gracefulCloseIdleTimeout time.Duration
 	endpointPolicy           upstream.WebSocketPolicy
+	httpEndpointPolicy       upstream.HTTPPolicy
+	maxPreparedResponseBytes int64
 }
 
 func New(config Config) (*Adapter, error) {
@@ -104,7 +106,12 @@ func New(config Config) (*Adapter, error) {
 	if err != nil {
 		return nil, err
 	}
+	httpPolicy, err := upstream.NewHTTPPolicy(officialAPIHost, config.AllowedEndpointHosts, config.AllowInsecureEndpoint)
+	if err != nil {
+		return nil, err
+	}
 	return &Adapter{
+		httpEndpointPolicy: httpPolicy, maxPreparedResponseBytes: config.MaxResponseBytes,
 		id: config.AdapterID, httpClient: config.HTTPClient, eventBuffer: config.EventBuffer,
 		maxMessageBytes: config.MaxMessageBytes, gracefulCloseIdleTimeout: config.GracefulCloseIdleTimeout,
 		endpointPolicy: policy,
