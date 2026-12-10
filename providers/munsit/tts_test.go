@@ -807,7 +807,7 @@ func TestPreparedCompletionSurvivesBlockedPlayback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter, err := NewTTS(TTSConfig{HTTPClient: server.Client(), EventBuffer: 1, AudioChunkBytes: 16, AllowedEndpointHosts: []string{parsed.Hostname()}})
+	adapter, err := NewTTS(TTSConfig{HTTPClient: server.Client(), EventBuffer: 1, AudioChunkBytes: 16, AllowedEndpointHosts: []string{parsed.Hostname()}, AllowInsecureEndpoint: true})
 	if err != nil {
 		t.Fatal(err)
 	}
