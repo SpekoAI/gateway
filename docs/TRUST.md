@@ -26,6 +26,14 @@ flowchart LR
   holds no account or installation identifier and is not proof of identity.
   A copy without package metadata sends `speko-gateway/unknown`.
 
+## Speech adapter metadata
+
+Fish file transcription sends the admitted model ID in the provider request
+and reports the same ID with Fish's measured audio duration. Gradium receives a
+normalized language hint or `any` for automatic detection. Norwegian Bokmål
+and Nynorsk tags use Gradium's `no` hint. Palabra's text frames carry up to
+4,096 Unicode code points per frame.
+
 ## Local BYOK
 
 A request uses BYOK when it asks for BYOK credentials, a provider-direct

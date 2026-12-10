@@ -71,9 +71,9 @@
 //   - /guides/limits.md — the exact accepted `output_format` / `input_format`
 //     vocabulary and the 300-second session ceiling.
 //   - /guides/transcription-settings.md — the language enumeration
-//     (en, fr, de, es, pt, and "any" to auto-detect) the STT adapter
+//     (en, fr, de, es, pt, ar, nl, fi, hi, it, ja, ko, no, pl, sv, or "any") the STT adapter
 //     validates against, and that `json_config.language` is required
-//     (re-read 2026-11-09).
+//     (re-read 2026-12-10).
 //   - /guides/websocket-stream-options.md — that waiting for `ready` before
 //     sending input is optional and off by default.
 //   - /guides/browser-websockets.md — the token mint endpoint described above.
