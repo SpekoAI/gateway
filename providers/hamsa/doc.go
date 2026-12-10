@@ -14,4 +14,8 @@
 //
 // Both directions bill 3 credits per minute of audio, rounded up to a whole
 // second per request, so each adapter reports duration_seconds at that grain.
+//
+// Native call TTS requires confirmed duration to survive cancellation, a bounded
+// request ID even at header timeout, and a reliable PCM format check. Receipt
+// rollover must resume only unsent text under a new admission.
 package hamsa

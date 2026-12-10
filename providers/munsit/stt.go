@@ -310,6 +310,7 @@ type sttStream struct {
 	abortOnce     sync.Once
 	setupOnce     sync.Once
 	inputClosed   atomic.Bool
+	closeSent     bool // guarded by writeMu, with audioBytes
 	closed        atomic.Bool
 	drainTimedOut atomic.Bool
 	readyOnce     atomic.Bool
@@ -423,6 +424,7 @@ func (s *sttStream) Close(ctx context.Context) error {
 		s.writeMu.Lock()
 		s.inputClosed.Store(true)
 		err := s.conn.Write(ctx, websocket.MessageText, closeStreamFrame)
+		s.closeSent = err == nil
 		s.writeMu.Unlock()
 		if err != nil {
 			if s.TerminalError() == nil {
@@ -596,15 +598,12 @@ func (s *sttStream) readLoop() {
 func (s *sttStream) handle(message serverMessage, raw []byte) {
 	switch message.Type {
 	case "Metadata":
-		s.stateMu.Lock()
-		if message.SessionID != "" {
-			s.sessionID = message.SessionID
-		}
-		if message.Model != "" {
-			s.serveModel = message.Model
-		}
-		s.stateMu.Unlock()
 		if len(message.AudioSecondsBilled) == 0 {
+			if !s.readyOnce.Load() {
+				s.stateMu.Lock()
+				s.sessionID, s.serveModel = message.SessionID, message.Model
+				s.stateMu.Unlock()
+			}
 			s.opened(raw)
 			return
 		}
@@ -614,7 +613,7 @@ func (s *sttStream) handle(message serverMessage, raw []byte) {
 		if message.TurnCount != nil {
 			data["turn_count"] = *message.TurnCount
 		}
-		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: marshalData(data), Billing: s.billing(raw), Extensions: extension(raw)})
+		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: marshalData(data), Billing: s.closingBilling(message, raw), Extensions: extension(raw)})
 	case "SpeechStarted":
 		s.emit(runtimepkg.ProviderEvent{Type: protocol.EventSpeechStarted, Data: marshalData(map[string]any{"audio_start_ms": milliseconds(message.TS)}), Extensions: extension(raw)})
 	case "Results":
@@ -689,6 +688,37 @@ func (s *sttStream) billing(raw []byte) *protocol.BillingObservation {
 	s.stateMu.Unlock()
 	observation.Language = s.language
 	return observation
+}
+
+// Closing Metadata can omit the model, which the opening Metadata identified.
+func (s *sttStream) closingBilling(message serverMessage, raw []byte) *protocol.BillingObservation {
+	unknown := s.billing(nil)
+	s.stateMu.Lock()
+	session, served := s.sessionID, s.serveModel
+	s.stateMu.Unlock()
+	expected := "munsit-v2"
+	if s.model == "munsit-en-ar" {
+		expected = "munsit-en-ar-v1"
+	}
+	s.writeMu.Lock()
+	sent, closed := s.audioBytes, s.closeSent
+	s.writeMu.Unlock()
+	if !closed || session == "" || message.SessionID != session || served != expected ||
+		(message.Model != "" && message.Model != expected) {
+		return unknown
+	}
+	o := s.billing(raw)
+	if !o.Complete {
+		return unknown
+	}
+	// The vendor reports decimal seconds. Allow up to the next millisecond
+	// of submitted PCM, never a positive bill for an empty stream.
+	maxMS := (sent*1000 + int64(s.bytesPerSecond) - 1) / int64(s.bytesPerSecond)
+	n, denominator := o.Quantities["duration_seconds"], o.QuantityDenominator("duration_seconds")
+	if n > maxMS*(denominator/1000) || (sent > 0 && n == 0) {
+		return unknown
+	}
+	return o
 }
 
 func (s *sttStream) baseData() map[string]any {

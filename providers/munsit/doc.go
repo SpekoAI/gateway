@@ -70,4 +70,8 @@
 // and reports that as its credit quantity.
 //
 // No route is routable until its live canary passes.
+//
+// A closing STT duration must identify the opened session and wire model and
+// fit the PCM sent before CloseStream. A native call TTS route would also need
+// to retain confirmed synthesis evidence independently of audio cancellation.
 package munsit
