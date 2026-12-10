@@ -7,6 +7,7 @@ import asyncio
 import json
 import uuid
 from contextlib import asynccontextmanager, suppress
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -15,8 +16,22 @@ from livekit import rtc
 from livekit.agents import APIConnectionError, stt, vad
 
 from speko_gateway import RelaySpeechClient
-from speko_gateway._livekit_native_stt import _Decision
+from speko_gateway._livekit_native_stt import NativeSpeechStream, _Decision
 from speko_gateway.livekit import STT
+
+
+def test_turn_grant_follows_the_reading_request_after_a_move():
+    native = NativeSpeechStream.__new__(NativeSpeechStream)
+    native._stt_turns = True
+    native._granted_turns = False
+    native._gateway_stream = SimpleNamespace(turn_events=False)
+    assert not native._provider_turns()
+    native._gateway_stream.turn_events = True
+    assert native._provider_turns()
+    native._gateway_stream.turn_events = False
+    assert not native._provider_turns()
+    # An emitted provider batch can still be consumed after the ownership changes again.
+    assert native._granted_turns
 
 
 @asynccontextmanager

@@ -929,7 +929,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             raise
 
     def _emit(self, event: LiveKitSpeechEvent, kind: stt.SpeechEventType, batch: NativeFinalBatch | None = None, index: int = 0, capture_end: int | None = None) -> None:
-        offset = Fraction(self._request_start_sample, self._sample_rate)
+        offset = Fraction(self._request_start_sample, self._sample_rate) + Fraction(str(event.audio_offset))
         whole = (
             event.speaker_id is not None
             and event.start_time is None and event.end_time is None
@@ -1137,7 +1137,9 @@ class NativeSpeechStream(stt.RecognizeStream):
 
     def _provider_turns(self) -> bool:
         """The provider's own end of turn ends turns: asked for (stt_turns) and granted by the relay."""
-        return self._granted_turns
+        granted = self._stt_turns and getattr(self._gateway_stream, "turn_events", False) is True
+        self._granted_turns = self._granted_turns or granted  # preserve any pending provider-turn batches on close
+        return granted
 
     async def _provider_turn_end(self, event: LiveKitSpeechEvent) -> None:
         """The relay's speech.ended: the finals since the last turn form one, then END_OF_SPEECH at the
@@ -1147,7 +1149,10 @@ class NativeSpeechStream(stt.RecognizeStream):
         end = event.end_time
         if end is not None and math.isfinite(end) and end >= 0:
             # The provider's time is on the request's timeline; never past the audio actually sent.
-            speech_end = min(self._request_start_sample + round(end * self._sample_rate), self._processed_samples)
+            speech_end = min(
+                self._request_start_sample + round((event.audio_offset + end) * self._sample_rate),
+                self._processed_samples,
+            )
             await self._emit_turn(speech_end, continues=True)
         else:
             # Without the provider's time, END_OF_SPEECH carries none.
@@ -1242,8 +1247,11 @@ class NativeSpeechStream(stt.RecognizeStream):
             joined = " ".join(text for text in canonical if text)
             speakers = {event.speaker_id for event in self._finals}
             first, last = self._finals[0], self._finals[-1]
+            end = last.end_time
+            if end is not None:
+                end += last.audio_offset - first.audio_offset
             self._finals = [replace(
-                first, text=joined, canonical_text=joined, end_time=last.end_time, speaker_segments=(),
+                first, text=joined, canonical_text=joined, end_time=end, speaker_segments=(),
                 speaker_id=first.speaker_id if len(speakers) == 1 else None,
             )] if joined else []
         owns_open = open_before and self._speech_generation == generation_before

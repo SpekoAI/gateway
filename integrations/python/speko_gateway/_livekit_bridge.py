@@ -47,6 +47,8 @@ class LiveKitSpeechEvent:
     # The input.commit a relay final answers, "" on a final the provider sent
     # on its own (and on every other event).
     commit_id: str = ""
+    # Physical request offset in the locally owned stream. Plain relay sessions start at zero.
+    audio_offset: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -277,7 +279,8 @@ class LiveKitSTTStream:
     @property
     def turn_events(self) -> bool:
         """True when the relay granted the provider's own end of turn (speech.ended)."""
-        return self._session.metadata.get("turn_events") is True
+        metadata = self._session.metadata
+        return metadata.get("stt_read_turn_events", metadata.get("turn_events")) is True
 
     @property
     def turn_silence_updates(self) -> bool:
@@ -385,8 +388,9 @@ class LiveKitSTTStream:
             if terminal and event.type == "session.closed" and not failed_commit:
                 yield LiveKitSpeechEvent(type="session.closed")
                 continue
+            offset = self._session.metadata.get("stt_read_offset_seconds", 0.0)
             for mapped in _speech_events(event, local_speakers=self._local_speakers):
-                yield self._scoped(mapped)
+                yield self._scoped(replace(mapped, audio_offset=offset) if offset else mapped)
         if failed_commit:
             raise _commit_failed()
 

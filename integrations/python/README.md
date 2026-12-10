@@ -629,6 +629,12 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
 
 The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
 
+A session owner that drains one physical STT request before reading its replacement can expose
+`stt_read_turn_events` and `stt_read_offset_seconds` in its local session metadata. Switch them together
+after the predecessor's final event so the SDK reads the current request's turn grant and maps its
+provider times onto the uninterrupted input clock. These keys are local to the session object.
+
+
 - Asks the Router for `speech.ended` (`session.configure` `turn_events`).
   When `session.ready` grants it, the stream behaves as LiveKit's own Soniox
   and AssemblyAI plugins (`livekit-plugins-soniox` and
