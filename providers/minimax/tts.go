@@ -331,7 +331,6 @@ type stream struct {
 	billingChunks    map[string]billingChunk
 	billingOwners    map[string]uint64
 	billingInvalid   bool
-	eventsMu         sync.RWMutex
 	conn             *websocket.Conn
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -472,9 +471,8 @@ func (s *stream) ensureTask(ctx context.Context) error {
 	s.audioStarted = false
 	s.taskAck = make(chan struct{})
 	s.stateMu.Unlock()
-	if err := s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Billing: s.billingPending()}); err != nil {
-		return err
-	}
+	// The reader owns publication after the handshake. A restarted task
+	// appears in the terminal snapshot even if writing its start fails.
 	return s.writeJSON(ctx, s.taskStart())
 }
 
@@ -680,9 +678,7 @@ func (s *stream) readLoop() {
 	defer func() {
 		s.cancel()
 		s.finishTask()
-		s.eventsMu.Lock()
 		close(s.events)
-		s.eventsMu.Unlock()
 	}()
 	for {
 		messageType, payload, err := s.conn.Read(s.ctx)
@@ -790,11 +786,6 @@ func (s *stream) handleAudio(message inbound, raw json.RawMessage) error {
 }
 
 func (s *stream) emit(event runtimepkg.ProviderEvent) error {
-	s.eventsMu.RLock()
-	defer s.eventsMu.RUnlock()
-	if err := s.ctx.Err(); err != nil {
-		return err
-	}
 	select {
 	case s.events <- event:
 		return nil
