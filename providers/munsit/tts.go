@@ -249,6 +249,7 @@ type ttsStream struct {
 	sampleRate               int
 	voice                    string
 	retainCompletedBilling   bool
+	prepared                 bool
 
 	readers          sync.WaitGroup
 	closeOnce        sync.Once
@@ -284,6 +285,9 @@ func (s *ttsStream) CommitAudio(context.Context) error { return runtimepkg.ErrUn
 // AppendText buffers a fragment: the endpoint takes the whole utterance in
 // one request.
 func (s *ttsStream) AppendText(_ context.Context, text string) error {
+	if s.prepared {
+		return runtimepkg.ErrUnsupportedOperation
+	}
 	if text == "" {
 		return errors.New("munsit tts text is empty")
 	}
@@ -316,6 +320,9 @@ type speechRequest struct {
 // is known, so a rejection surfaces synchronously; audio then streams on
 // Events until audio.done.
 func (s *ttsStream) CommitText(ctx context.Context) error {
+	if s.prepared {
+		return runtimepkg.ErrUnsupportedOperation
+	}
 	return s.commitText(ctx, nil)
 }
 
@@ -331,8 +338,10 @@ func (s *ttsStream) commitText(ctx context.Context, prepared *preparedTTSInput) 
 	billing := &protocol.BillingObservation{
 		OperationID: fmt.Sprintf("synthesis-%d", s.billingSequence.Add(1)),
 		Model:       s.model, Mode: "streaming",
-		// 2 credits per character, in thousandths of a credit.
-		Quantities: map[string]int64{"credits": int64(utf8.RuneCountInString(text)) * creditsPerCharacter * 1000},
+	}
+	credits := int64(utf8.RuneCountInString(text)) * creditsPerCharacter * 1000
+	if !s.prepared {
+		billing.Quantities = map[string]int64{"credits": credits}
 	}
 	var payload []byte
 	if prepared != nil {
@@ -352,6 +361,9 @@ func (s *ttsStream) commitText(ctx context.Context, prepared *preparedTTSInput) 
 	if err != nil {
 		s.abandonRequest(requestCancel, done)
 		return err
+	}
+	if s.prepared {
+		request.GetBody = nil
 	}
 	request.Header.Set(apiKeyHeader, s.credential)
 	request.Header.Set("Content-Type", "application/json")
@@ -407,8 +419,14 @@ func (s *ttsStream) commitText(ctx context.Context, prepared *preparedTTSInput) 
 		s.abandonRequest(requestCancel, done)
 		return err
 	}
+	if ids := response.Header.Values("X-Request-Id"); len(ids) == 1 {
+		id := strings.TrimSpace(ids[0])
+		if len(id) <= 512 && utf8.ValidString(id) && !strings.Contains(id, ",") {
+			billing.ProviderRequestID = id
+		}
+	}
 	s.readers.Add(1)
-	go s.readResponse(requestCtx, response, requestCancel, done, billing)
+	go s.readResponse(requestCtx, response, requestCancel, done, billing, credits)
 	return nil
 }
 
@@ -422,7 +440,9 @@ func (s *ttsStream) checkFormat(contentType string) *runtimepkg.ProviderError {
 	}
 	rate, rateErr := strconv.Atoi(params["rate"])
 	codec, channels := params["codec"], params["channels"]
-	if rateErr != nil || rate != s.sampleRate || (codec != "" && !strings.EqualFold(codec, "pcm16")) || (channels != "" && channels != "1") {
+	if rateErr != nil || rate != s.sampleRate ||
+		(codec != "" || s.prepared) && !strings.EqualFold(codec, "pcm16") ||
+		(channels != "" || s.prepared) && channels != "1" {
 		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: fmt.Sprintf("Munsit TTS returned %q; want mono pcm16 at %d Hz", contentType, s.sampleRate), Retryable: true}
 	}
 	return nil
@@ -499,7 +519,7 @@ func (s *ttsStream) wasCanceled() bool {
 // readResponse slices the streamed PCM into audio frames as it arrives. Frames
 // carry whole samples: an odd byte left by a chunk boundary waits for the next
 // read.
-func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Response, requestCancel context.CancelFunc, done chan struct{}, billing *protocol.BillingObservation) {
+func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Response, requestCancel context.CancelFunc, done chan struct{}, billing *protocol.BillingObservation, credits int64) {
 	defer func() {
 		requestCancel()
 		_ = response.Body.Close()
@@ -518,62 +538,75 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 	reader := &io.LimitedReader{R: response.Body, N: s.maxResponseBytes + 1}
 	buffer := make([]byte, s.audioChunkBytes)
 	var carry []byte
-	started := false
+	started, checkedPCM := false, !s.prepared
 	var total int64
 	for {
 		count, err := reader.Read(buffer)
 		if count > 0 {
 			s.reportResponseProgress()
-			total += int64(count)
-			if total > s.maxResponseBytes {
-				finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS response exceeded the configured limit", Retryable: true}})
+		}
+		total += int64(count)
+		if total > s.maxResponseBytes {
+			finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS response exceeded the configured limit", Retryable: true}})
+			return
+		}
+		audio := append(carry, buffer[:count]...)
+		if !checkedPCM {
+			if len(audio) < 12 && err == nil {
+				carry = audio
+				continue
+			}
+			if len(audio) >= 12 && string(audio[:4]) == "RIFF" && string(audio[8:12]) == "WAVE" {
+				finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS returned a WAV container instead of raw PCM", Retryable: true}})
 				return
 			}
-			audio := append(carry, buffer[:count]...)
-			carry = nil
-			if len(audio)%2 == 1 {
-				carry = []byte{audio[len(audio)-1]}
-				audio = audio[:len(audio)-1]
+			checkedPCM = true
+		}
+		carry = nil
+		if len(audio)%2 == 1 {
+			carry = []byte{audio[len(audio)-1]}
+			audio = audio[:len(audio)-1]
+		}
+		var completeBilling *protocol.BillingObservation
+		if errors.Is(err, io.EOF) {
+			if total == 0 || len(carry) != 0 || response.ContentLength >= 0 && total != response.ContentLength ||
+				response.ContentLength < 0 && response.ProtoMajor < 2 && !slices.Contains(response.TransferEncoding, "chunked") {
+				finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS did not finish with complete PCM audio", Retryable: true}})
+				return
 			}
-			if len(audio) > 0 {
-				if !started {
-					started = true
-					if !s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioStarted, Data: data, Billing: billing}) {
-						return
-					}
-				}
-				if !s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioFrame, Data: data, Audio: audio}) {
+			completed := billing.Clone()
+			completed.Complete = true
+			completed.Quantities = map[string]int64{"credits": credits}
+			completeBilling = &completed
+			// Read can return the last bytes and EOF together. Retain their
+			// proof before a playback send can block or lose to cancellation.
+			if s.retainCompletedBilling {
+				s.stateMu.Lock()
+				s.completedBilling = append(s.completedBilling, completed.Clone())
+				s.stateMu.Unlock()
+			}
+		}
+		if len(audio) > 0 {
+			if !started {
+				started = true
+				if !s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioStarted, Data: data, Billing: billing}) {
 					return
 				}
 			}
-		}
-		if err == nil {
-			continue
-		}
-		if !errors.Is(err, io.EOF) {
-			if s.wasCanceled() || s.ctx.Err() != nil {
+			if !s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioFrame, Data: data, Audio: audio}) {
 				return
 			}
-			// A failure after the status line cuts the chunked body with no
-			// trailer, so a torn read is a failed synthesis, never a short
-			// utterance.
-			finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS audio stream ended unexpectedly", Retryable: true, Cause: err}})
+		}
+		if completeBilling != nil {
+			finish(runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: data, Billing: completeBilling})
 			return
 		}
-		if !started || len(carry) != 0 || response.ContentLength >= 0 && total != response.ContentLength ||
-			response.ContentLength < 0 && response.ProtoMajor < 2 && !slices.Contains(response.TransferEncoding, "chunked") {
-			finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS did not finish with complete PCM audio", Retryable: true}})
+		if err != nil {
+			if !s.wasCanceled() && s.ctx.Err() == nil {
+				finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS audio stream ended unexpectedly", Retryable: true, Cause: err}})
+			}
 			return
 		}
-		completeBilling := billing.Clone()
-		completeBilling.Complete = true
-		if s.retainCompletedBilling {
-			s.stateMu.Lock()
-			s.completedBilling = append(s.completedBilling, completeBilling.Clone())
-			s.stateMu.Unlock()
-		}
-		finish(runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: data, Billing: &completeBilling})
-		return
 	}
 }
 

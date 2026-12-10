@@ -74,10 +74,8 @@ func (a *TTSAdapter) OpenPrepared(ctx context.Context, request runtimepkg.Adapte
 		return nil, err
 	}
 	stream.retainCompletedBilling = true
-	if err := stream.AppendText(ctx, prepared.text); err != nil {
-		stream.cancel()
-		return nil, err
-	}
+	stream.prepared = true
+	stream.pending.WriteString(prepared.text)
 	if err := stream.commitText(ctx, &prepared); err != nil {
 		stream.cancel()
 		return nil, err

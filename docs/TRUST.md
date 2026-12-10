@@ -450,7 +450,11 @@ request memory and out of durable records and logs.
 - Prerecorded uploads send the WAV file, the model and, for `munsit-en-ar`,
   the language.
 - Synthesis sends the text, voice, stability and output rate. Redirects are
-  refused.
+  refused. A prepared graph request checks its immutable payload against
+  the funded settings and sends it once, with body replay disabled.
+- A prepared synthesis reports credits only after a fully framed mono PCM16
+  response. The connector retains verified completion independently of
+  playback delivery and carries the provider request ID when available.
 - Billing observations hold an opaque operation ID, the Munsit session or
   transcription ID, model, mode, language and one quantity: billed audio
   seconds for the socket, consumed credits for uploads, and two credits per

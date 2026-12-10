@@ -746,6 +746,7 @@ func TestPreparedSpeechSendsExactBoundTextOnce(t *testing.T) {
 		}
 		bodies <- payload
 		writer.Header().Set("Content-Type", rawContentType(24_000))
+		writer.Header().Set("X-Request-Id", "munsit-fixture-request")
 		_, _ = writer.Write([]byte{1, 2})
 	}))
 	t.Cleanup(server.Close)
@@ -778,7 +779,60 @@ func TestPreparedSpeechSendsExactBoundTextOnce(t *testing.T) {
 		t.Fatalf("provider body = %+v", body)
 	}
 	_, done := drainAudio(t, provider)
-	if done.Billing == nil || done.Billing.Quantities["credits"] != 6000 || !done.Billing.Complete {
+	if done.Billing == nil || done.Billing.Quantities["credits"] != 6000 || !done.Billing.Complete || done.Billing.ProviderRequestID != "munsit-fixture-request" {
 		t.Fatalf("prepared billing = %+v", done.Billing)
+	}
+	if !errors.Is(provider.AppendText(context.Background(), "unfunded"), runtimepkg.ErrUnsupportedOperation) ||
+		!errors.Is(provider.CommitText(context.Background()), runtimepkg.ErrUnsupportedOperation) {
+		t.Fatal("prepared stream allowed a second synthesis")
+	}
+
+}
+
+func TestPreparedCompletionSurvivesLastPlaybackFrameBlocked(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", rawContentType(24_000))
+		writer.Header().Set("Content-Length", "4")
+		_, _ = writer.Write([]byte{1, 2, 3, 4})
+	}))
+	t.Cleanup(server.Close)
+	parsed, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter, err := NewTTS(TTSConfig{EventBuffer: 1, AllowedEndpointHosts: []string{parsed.Hostname()}, AllowInsecureEndpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ttsRequest(server.URL+ttsPath, "ar", 24_000)
+	input, err := adapter.PrepareInput(request, "أ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := adapter.OpenPrepared(context.Background(), request, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := provider.(*ttsStream)
+	t.Cleanup(func() { _ = stream.Abort(context.Background()) })
+	// Leave audio.started in the buffer so the last audio frame cannot send.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(stream.Events()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the provider did not return its final audio frame")
+		}
+		goruntime.Gosched()
+	}
+	if err := stream.Abort(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	billing := stream.TakeCompletedBilling()
+	if len(billing) != 1 || !billing[0].Complete || billing[0].Quantities["credits"] != 2000 {
+		t.Fatalf("lost completion before playback: %+v", billing)
+	}
+	started := <-stream.Events()
+	if started.Type != protocol.EventAudioStarted || started.Billing == nil || len(started.Billing.Quantities) != 0 {
+		t.Fatalf("incomplete report = %+v", started.Billing)
 	}
 }
