@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/SpekoAI/gateway/internal/ttshttp"
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/protocol"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
@@ -143,7 +144,11 @@ func (a *TTSAdapter) ID() string { return a.id }
 // Open validates the plan. HTTP has no handshake, so the first request happens
 // at CommitText.
 func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) (runtimepkg.ProviderStream, error) {
-	return a.open(request)
+	stream, err := a.open(request)
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
 }
 
 func (a *TTSAdapter) open(request runtimepkg.AdapterRequest) (*ttsStream, error) {
@@ -537,7 +542,7 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 	data := marshalData(map[string]any{"sample_rate_hz": s.sampleRate})
 	reader := &io.LimitedReader{R: response.Body, N: s.maxResponseBytes + 1}
 	buffer := make([]byte, s.audioChunkBytes)
-	var carry []byte
+	var carry, previous []byte
 	started, checkedPCM := false, !s.prepared
 	var total int64
 	for {
@@ -556,7 +561,7 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 				carry = audio
 				continue
 			}
-			if len(audio) >= 12 && string(audio[:4]) == "RIFF" && string(audio[8:12]) == "WAVE" {
+			if ttshttp.IsWAVEContainer(audio) {
 				finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS returned a WAV container instead of raw PCM", Retryable: true}})
 				return
 			}
@@ -586,16 +591,29 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 				s.stateMu.Unlock()
 			}
 		}
-		if len(audio) > 0 {
+		// HTTP/2 can report EOF separately from the final frame. Keep one
+		// chunk of lookahead so its terminal read finishes before playback
+		// can block on that frame.
+		if s.prepared && err == nil {
+			if len(audio) == 0 {
+				continue
+			}
+			audio, previous = previous, audio
+		}
+		play := func(chunk []byte) bool {
+			if len(chunk) == 0 {
+				return true
+			}
 			if !started {
 				started = true
 				if !s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioStarted, Data: data, Billing: billing}) {
-					return
+					return false
 				}
 			}
-			if !s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioFrame, Data: data, Audio: audio}) {
-				return
-			}
+			return s.emit(requestCtx, runtimepkg.ProviderEvent{Type: protocol.EventAudioFrame, Data: data, Audio: chunk})
+		}
+		if err != nil && !play(previous) || !play(audio) {
+			return
 		}
 		if completeBilling != nil {
 			finish(runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: data, Billing: completeBilling})

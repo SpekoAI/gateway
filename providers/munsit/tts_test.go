@@ -791,17 +791,22 @@ func TestPreparedSpeechSendsExactBoundTextOnce(t *testing.T) {
 
 func TestPreparedCompletionSurvivesLastPlaybackFrameBlocked(t *testing.T) {
 	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.ProtoMajor != 2 {
+			t.Error("prepared request did not negotiate HTTP/2")
+		}
 		writer.Header().Set("Content-Type", rawContentType(24_000))
 		writer.Header().Set("Content-Length", "4")
 		_, _ = writer.Write([]byte{1, 2, 3, 4})
 	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
 	t.Cleanup(server.Close)
 	parsed, err := url.Parse(server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter, err := NewTTS(TTSConfig{EventBuffer: 1, AllowedEndpointHosts: []string{parsed.Hostname()}, AllowInsecureEndpoint: true})
+	adapter, err := NewTTS(TTSConfig{HTTPClient: server.Client(), EventBuffer: 1, AllowedEndpointHosts: []string{parsed.Hostname()}})
 	if err != nil {
 		t.Fatal(err)
 	}
