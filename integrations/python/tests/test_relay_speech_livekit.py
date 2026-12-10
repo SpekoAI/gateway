@@ -5428,6 +5428,9 @@ async def test_stt_turns_commit_a_bound_turn_while_the_local_vad_still_hears_spe
             assert not model._native_failed
             # One FINAL for the provider turn, as LiveKit's Soniox plugin sends.
             assert [data.text for data in finals] == ["你好"]
+            parts = finals[0].speaker_segments
+            assert [(part.text, part.speaker_id.split(":")[1]) for part in parts] == [("你", "A"), ("好", "B")]
+            assert len({part.speaker_id.split(":")[0] for part in parts}) == 1
         finally:
             await audio.frames.put(None)
             await session.aclose()
