@@ -131,6 +131,22 @@ func TestListenFreshResultCanProveLivenessWithoutConsumingEvents(t *testing.T) {
 	}
 }
 
+func TestListenMalformedPositiveEnvelopeSealsLiveness(t *testing.T) {
+	for _, wire := range []string{`null`, `{"type":"Results"}`} {
+		t.Run(wire, func(t *testing.T) {
+			provider := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 1)}
+			if err := provider.handleMessage([]byte(wire), time.Now()); err != nil {
+				t.Fatalf("existing output handling changed: %v", err)
+			}
+			select {
+			case <-provider.STTLiveness().Done():
+			default:
+				t.Fatal("malformed envelope did not fence pickup proof")
+			}
+		})
+	}
+}
+
 func TestAdapterUsesDeepgramWireContractAndMapsEvents(t *testing.T) {
 	t.Parallel()
 

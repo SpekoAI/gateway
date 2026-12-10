@@ -12,8 +12,8 @@ type STTLivenessProviderStream interface {
 	STTLiveness() *STTLiveness
 }
 
-// STTLiveness tracks positive frames before they enter the adapter's output
-// queue. Its zero value is ready for use.
+// STTLiveness tracks native frame receipt separately from downstream
+// consumption. Its zero value is ready for use.
 type STTLiveness struct {
 	mu       sync.Mutex
 	latest   time.Time
