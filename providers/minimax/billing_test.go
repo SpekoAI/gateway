@@ -66,6 +66,13 @@ func TestInterruptedTaskRetainsCompletedChunks(t *testing.T) {
 		observations[1].Quantities["characters"] != 3000 || !observations[2].Complete {
 		t.Fatalf("finished task: %+v", observations)
 	}
+	if err := s.handleMessage([]byte(`{"event":"task_continued","trace_id":"one","is_final":true,"extra_info":{"usage_characters":8}}`)); err != nil {
+		t.Fatal(err)
+	}
+	frozen := s.AbortBilling()
+	if len(frozen) != 3 || !frozen[2].Complete || frozen[0].Quantities["characters"] != 7000 {
+		t.Fatalf("late frame changed final evidence: %+v", frozen)
+	}
 }
 
 func TestConflictingTraceKeepsTaskUnresolved(t *testing.T) {
@@ -87,7 +94,10 @@ func TestConflictingTraceKeepsTaskUnresolved(t *testing.T) {
 func TestOpenedTaskWithoutTextHasZeroEvidence(t *testing.T) {
 	s := &stream{model: DefaultModel, billingSequence: 1, taskActive: true}
 	observations := s.AbortBilling()
-	if len(observations) != 1 || !observations[0].Complete || observations[0].Quantities["characters"] != 0 {
+	if len(observations) != 1 || !observations[0].Complete {
 		t.Fatalf("empty task: %+v", observations)
+	}
+	if value, ok := observations[0].Quantities["characters"]; !ok || value != 0 {
+		t.Fatalf("zero was not measured: %+v", observations)
 	}
 }

@@ -329,6 +329,7 @@ type stream struct {
 	billingFinished  bool
 	billingChunks    map[string]billingChunk
 	billingInvalid   bool
+	eventsMu         sync.RWMutex
 	conn             *websocket.Conn
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -672,12 +673,14 @@ func (s *stream) readLoop() {
 	defer func() {
 		s.cancel()
 		s.finishTask()
+		s.eventsMu.Lock()
 		close(s.events)
+		s.eventsMu.Unlock()
 	}()
 	for {
 		messageType, payload, err := s.conn.Read(s.ctx)
 		if err != nil {
-			if s.ctx.Err() == nil {
+			if s.ctx.Err() == nil && !s.billingTaskFinished() {
 				_ = s.emitTerminalBilling()
 			}
 			if !s.closed.Load() && s.ctx.Err() == nil && !isNormalClose(err) {
@@ -689,7 +692,9 @@ func (s *stream) readLoop() {
 			continue
 		}
 		if err := s.handleMessage(payload); err != nil {
-			_ = s.emitTerminalBilling()
+			if !s.billingTaskFinished() {
+				_ = s.emitTerminalBilling()
+			}
 			s.emit(runtimepkg.ProviderEvent{Err: err})
 			return
 		}
@@ -722,6 +727,10 @@ func (s *stream) handleMessage(payload []byte) error {
 		return s.handleAudio(message, raw)
 	case eventTaskFinished:
 		s.stateMu.Lock()
+		if s.billingFinished {
+			s.stateMu.Unlock()
+			return nil
+		}
 		s.billingFinished = true
 		s.stateMu.Unlock()
 		if err := s.emitTerminalBilling(); err != nil {
@@ -774,6 +783,11 @@ func (s *stream) handleAudio(message inbound, raw json.RawMessage) error {
 }
 
 func (s *stream) emit(event runtimepkg.ProviderEvent) error {
+	s.eventsMu.RLock()
+	defer s.eventsMu.RUnlock()
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	select {
 	case s.events <- event:
 		return nil
@@ -961,6 +975,9 @@ type billingChunk struct {
 func (s *stream) observeBillingChunk(message inbound) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	if s.billingFinished {
+		return
+	}
 	n := *message.ExtraInfo.UsageCharacters
 	if message.TraceID == "" || len(message.TraceID) > 512 || n < 0 || n > math.MaxInt64/1000 {
 		s.billingInvalid = true
@@ -979,6 +996,12 @@ func (s *stream) observeBillingChunk(message inbound) {
 		return
 	}
 	s.billingChunks[message.TraceID] = billingChunk{characters: n, final: previous.final || (message.IsFinal && message.err(nil) == nil)}
+}
+
+func (s *stream) billingTaskFinished() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.billingFinished
 }
 
 // The task marker carries no attributed characters. It stays incomplete while
