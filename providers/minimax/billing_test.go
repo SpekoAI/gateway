@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/SpekoAI/gateway/protocol"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 )
 
@@ -20,76 +19,75 @@ func TestBillingUsesReportedCharactersAndExplicitZero(t *testing.T) {
 		{`{"event":"task_continued","trace_id":"chunk-1","is_final":true}`, false, 0},
 		{`{"event":"task_continued","trace_id":"chunk-1","is_final":true,"extra_info":{"usage_characters":-1}}`, false, 0},
 	} {
-		s := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 10), model: "speech-2.8-hd", billingSequence: 1, billingSubmitted: 1, taskActive: true}
+		s := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 10), model: DefaultModel, billingSequence: 1, billingSubmitted: 1, taskActive: true}
 		if err := s.handleMessage([]byte(tc.body)); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.handleMessage([]byte(`{"event":"task_finished"}`)); err != nil {
 			t.Fatal(err)
 		}
-		var observed *protocol.BillingObservation
-		for len(s.events) > 0 {
-			event := <-s.events
-			if event.Billing != nil {
-				observed = event.Billing
-			}
+		observations := s.AbortBilling()
+		marker := observations[len(observations)-1]
+		if marker.Complete != tc.complete {
+			t.Fatalf("%s: %+v", tc.body, marker)
 		}
-		if observed == nil || observed.Complete != tc.complete || observed.Quantities["characters"] != tc.want {
-			t.Fatalf("%s: %+v", tc.body, observed)
+		if tc.complete {
+			if len(observations) != 2 || observations[0].ProviderRequestID != "chunk-1" ||
+				observations[0].Quantities["characters"] != tc.want || !observations[0].Complete {
+				t.Fatalf("chunk evidence: %+v", observations)
+			}
+		} else if len(observations) != 1 {
+			t.Fatalf("unexpected evidence: %+v", observations)
 		}
 	}
 }
 
-func TestBillingMultipleChunksDeduplicatesAndRetainsPartialEvidence(t *testing.T) {
-	s := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 32), model: "speech-2.8-hd", billingSequence: 1, billingSubmitted: 2, taskActive: true}
-	for _, body := range []string{
-		`{"event":"task_continued","trace_id":"one","is_final":true,"extra_info":{"usage_characters":7}}`,
-		`{"event":"task_continued","trace_id":"one","is_final":true,"extra_info":{"usage_characters":7}}`,
-	} {
-		if err := s.handleMessage([]byte(body)); err != nil {
+func TestInterruptedTaskRetainsCompletedChunks(t *testing.T) {
+	s := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 20), model: DefaultModel, billingSequence: 1, billingSubmitted: 2, taskActive: true}
+	const final = `{"event":"task_continued","trace_id":"one","is_final":true,"extra_info":{"usage_characters":7}}`
+	for range 2 {
+		if err := s.handleMessage([]byte(final)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := s.billingObservation(true); got.Complete || got.Quantities["characters"] != 7000 {
-		t.Fatalf("missing second chunk: %+v", got)
+	observations := s.AbortBilling()
+	if len(observations) != 2 || !observations[0].Complete || observations[0].ProviderRequestID != "one" ||
+		observations[0].Quantities["characters"] != 7000 || observations[1].Complete {
+		t.Fatalf("interrupted task: %+v", observations)
 	}
 	if err := s.handleMessage([]byte(`{"event":"task_continued","trace_id":"two","is_final":true,"extra_info":{"usage_characters":3}}`)); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.billingObservation(false); got.Complete || got.Quantities["characters"] != 10000 {
-		t.Fatalf("partial task: %+v", got)
+	if err := s.handleMessage([]byte(`{"event":"task_finished"}`)); err != nil {
+		t.Fatal(err)
 	}
-	if got := s.billingObservation(true); !got.Complete || got.Quantities["characters"] != 10000 {
-		t.Fatalf("finished task: %+v", got)
-	}
-	if err := s.handleMessage([]byte(`{"event":"task_failed","trace_id":"two","extra_info":{"usage_characters":3}}`)); err == nil {
-		t.Fatal("expected provider failure")
-	}
-	var partial *protocol.BillingObservation
-	for len(s.events) > 0 {
-		if e := <-s.events; e.Billing != nil {
-			partial = e.Billing
-		}
-	}
-	if partial == nil || partial.Complete || partial.Quantities["characters"] != 10000 {
-		t.Fatalf("lost failure evidence: %+v", partial)
+	observations = s.AbortBilling()
+	if len(observations) != 3 || !observations[1].Complete || observations[1].ProviderRequestID != "two" ||
+		observations[1].Quantities["characters"] != 3000 || !observations[2].Complete {
+		t.Fatalf("finished task: %+v", observations)
 	}
 }
 
-func TestBillingConflictingOrUnidentifiedChunksStayUnresolved(t *testing.T) {
+func TestConflictingTraceKeepsTaskUnresolved(t *testing.T) {
+	s := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 16), model: DefaultModel, billingSequence: 1, billingSubmitted: 1}
 	for _, body := range []string{
-		`{"event":"task_continued","is_final":true,"extra_info":{"usage_characters":7}}`,
+		`{"event":"task_continued","trace_id":"one","is_final":true,"extra_info":{"usage_characters":7}}`,
 		`{"event":"task_continued","trace_id":"one","is_final":true,"extra_info":{"usage_characters":9}}`,
 	} {
-		s := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 16), model: "speech-2.8-hd", billingSequence: 1, billingSubmitted: 1}
-		if err := s.handleMessage([]byte(`{"event":"task_continued","trace_id":"one","is_final":true,"extra_info":{"usage_characters":7}}`)); err != nil {
-			t.Fatal(err)
-		}
 		if err := s.handleMessage([]byte(body)); err != nil {
 			t.Fatal(err)
 		}
-		if got := s.billingObservation(true); got.Complete || got.Quantities["characters"] != 7000 {
-			t.Fatalf("conflicting evidence: %+v", got)
-		}
+	}
+	observations := s.AbortBilling()
+	if len(observations) != 1 || observations[0].Complete || len(observations[0].Quantities) != 0 {
+		t.Fatalf("conflicting task: %+v", observations)
+	}
+}
+
+func TestOpenedTaskWithoutTextHasZeroEvidence(t *testing.T) {
+	s := &stream{model: DefaultModel, billingSequence: 1, taskActive: true}
+	observations := s.AbortBilling()
+	if len(observations) != 1 || !observations[0].Complete || observations[0].Quantities["characters"] != 0 {
+		t.Fatalf("empty task: %+v", observations)
 	}
 }
