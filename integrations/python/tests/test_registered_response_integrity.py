@@ -285,6 +285,7 @@ async def test_original_http_json_cannot_hide_conflicting_or_invalid_evidence(wi
     async with peer(handler) as client:
         with pytest.raises(RelayError) as failure:
             await client.complete_registered_response(**arguments())
+        assert not failure.value.incomplete_stream
         assert failure.value.__cause__ is None and failure.value.__context__ is None
         assert "owned-private-wire-marker" not in "".join(
             traceback.format_exception(failure.value)
@@ -433,6 +434,25 @@ async def test_raw_tool_argument_strings_keep_intentional_duplicate_keys_and_ori
             assert (await client.complete_registered_response(**arguments()))["output"][
                 0
             ]["arguments"] == raw
+
+
+@pytest.mark.parametrize("unterminated", [False, True])
+async def test_registered_stream_marks_clean_eof_without_a_complete_terminal(unterminated):
+    async def handler(_request):
+        wire = frame("response.created", {"response_id": "resp_owned"})
+        if unterminated:
+            wire += frame("response.completed", {"stop_reason": "stop"}).rstrip("\n")
+        return web.Response(
+            text=wire,
+            content_type="text/event-stream",
+            headers={"Speko-Request-ID": "issued-request-id"},
+        )
+
+    async with peer(handler) as client:
+        with pytest.raises(RelayError) as failure:
+            _ = [event async for event in client.stream_registered_response(**arguments(True))]
+    assert failure.value.request_id == "issued-request-id"
+    assert failure.value.retryable and failure.value.incomplete_stream
 
 
 @pytest.mark.parametrize("crlf", [False, True])

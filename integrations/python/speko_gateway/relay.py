@@ -168,11 +168,13 @@ class RelayError(RuntimeError):
         code: str = "",
         retryable: bool = False,
         request_id: str = "",
+        incomplete_stream: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = retryable
         self.request_id = request_id
+        self.incomplete_stream = incomplete_stream
 
 
 JSONValue = str | int | float | bool | None | list["JSONValue"] | dict[str, "JSONValue"]
@@ -515,28 +517,36 @@ class RelayLLMClient:
             _report_llm_leg(response)
             request_id = _response_request_id(response)
             terminal = None
-            async with _stream_failures(request_id):
-                async for event, payload in _sse_events(response, strict=True):
-                    if terminal is not None:
-                        raise RelayError(
-                            "relay stream sent events after its terminal",
-                            retryable=False,
-                        )
-                    if event not in _REGISTERED_EVENTS:
-                        raise RelayError(
-                            "relay stream sent an unsupported event", retryable=False
-                        )
-                    if event == "error":
-                        raise _event_error(payload)
-                    if event == "response.completed":
-                        terminal = payload
-                    else:
-                        yield event, payload
+            try:
+                async with _stream_failures(request_id):
+                    async for event, payload in _sse_events(response, strict=True):
+                        if terminal is not None:
+                            raise RelayError(
+                                "relay stream sent events after its terminal",
+                                retryable=False,
+                            )
+                        if event not in _REGISTERED_EVENTS:
+                            raise RelayError(
+                                "relay stream sent an unsupported event", retryable=False
+                            )
+                        if event == "error":
+                            raise _event_error(payload)
+                        if event == "response.completed":
+                            terminal = payload
+                        else:
+                            yield event, payload
+            except RelayError as error:
+                # A purported terminal followed by a bad tail can never
+                # authorize a replacement of that registered request.
+                if terminal is not None:
+                    error.incomplete_stream = False
+                raise
             if terminal is None:
                 raise RelayError(
                     "relay stream ended without a terminal event",
                     retryable=True,
                     request_id=request_id,
+                    incomplete_stream=True,
                 )
             yield "response.completed", terminal
 
@@ -735,7 +745,9 @@ async def _sse_events(
             # EOF does not dispatch an SSE event. Even valid terminal JSON is
             # incomplete until the frame's empty-line delimiter was received.
             raise RelayError(
-                "relay stream ended with an unterminated event", retryable=True
+                "relay stream ended with an unterminated event",
+                retryable=True,
+                incomplete_stream=strict,
             )
     except (ValueError, TypeError, RecursionError, OverflowError) as err:
         if not strict:
