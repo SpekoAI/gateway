@@ -498,7 +498,7 @@ func TestSTTAdapterRejectsUnroutableRequests(t *testing.T) {
 		{"unsupported rate", func(r *runtimepkg.AdapterRequest) { r.Media.SampleRateHz = 32_000 }, "32000 Hz pcm"},
 		// Gradium transcribes en/fr/de/es/pt only; asking for anything else
 		// must fail rather than quietly transcribe into the wrong language.
-		{"unsupported language", func(r *runtimepkg.AdapterRequest) { r.Options.Language = "ja" }, `language "ja"`},
+		{"unsupported language", func(r *runtimepkg.AdapterRequest) { r.Options.Language = "zh" }, `language "zh"`},
 		{"endpoint on other socket", func(r *runtimepkg.AdapterRequest) {
 			r.Plan.Route.Endpoint = strings.Replace(r.Plan.Route.Endpoint, "/api/speech/asr", "/api/speech/tts", 1)
 		}, "/api/speech/asr"},
@@ -797,4 +797,14 @@ func endpointFor(serverURL, path string) string {
 	endpoint.Scheme = "ws"
 	endpoint.Path = path
 	return endpoint.String()
+}
+
+func TestTranscriptionLanguageExpandedHints(t *testing.T) {
+	t.Parallel()
+	for tag, want := range map[string]string{"ja-JP": "ja", "ko": "ko", "hi-IN": "hi", "nb-NO": "no", "nn-NO": "no", "sv_SE": "sv"} {
+		got, err := transcriptionLanguage(tag)
+		if got != want || err != nil {
+			t.Errorf("transcriptionLanguage(%q) = %q, %v, want %q", tag, got, err, want)
+		}
+	}
 }

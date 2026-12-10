@@ -24,7 +24,7 @@ const (
 	ttsPath       = "/tts-api/v1/text-to-speech/stream"
 	TTSModel      = "auto"
 	DefaultVoice  = "default_low"
-	maxTextRunes  = 1024
+	maxTextRunes  = 4096
 	minSampleRate = 8_000
 	maxSampleRate = 48_000
 )

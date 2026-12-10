@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/SpekoAI/gateway/protocol"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
@@ -874,5 +875,17 @@ func TestTTSNormalCloseAfterUncommittedFragmentIsAnError(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("no terminal event")
 		}
+	}
+}
+
+func TestPalabraTextFrameCutoverAt4096CodePoints(t *testing.T) {
+	t.Parallel()
+	prefix := strings.Repeat("😀", 4096)
+	if chunks := splitRunes(prefix, maxTextRunes); len(chunks) != 1 || chunks[0] != prefix {
+		t.Fatalf("4096 code points produced %d frames", len(chunks))
+	}
+	chunks := splitRunes(prefix+"界", maxTextRunes)
+	if len(chunks) != 2 || chunks[0] != prefix || chunks[1] != "界" || !utf8.ValidString(chunks[0]) {
+		t.Fatalf("4097 code points produced %d frames or split a code point", len(chunks))
 	}
 }

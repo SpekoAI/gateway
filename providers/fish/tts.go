@@ -1,5 +1,5 @@
 // Package fish implements Fish Audio's MessagePack WebSocket TTS protocol and
-// the prerecorded ASR endpoint (transcribe-1, transcribe-1-pro).
+// the prerecorded ASR endpoint (transcribe-1, transcribe-1-pro, transcribe-2-pro).
 package fish
 
 import (

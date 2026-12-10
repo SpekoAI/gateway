@@ -397,3 +397,23 @@ func TestBatchAcceptsAChunkAtTheLimitWithALongHeader(t *testing.T) {
 		t.Fatalf("a %d s chunk with a 4 KiB header was refused: %v", BatchMaxDurationSeconds, err)
 	}
 }
+
+func TestBatchTranscribe2ProUsesAndReportsAdmittedModel(t *testing.T) {
+	t.Parallel()
+	adapter, endpoint := batchServer(t, proResponse, func(r *http.Request) {
+		if model := r.Header.Get("model"); model != BatchModelPro2 {
+			t.Errorf("model header = %q, want %q", model, BatchModelPro2)
+		}
+	})
+	diarize := true
+	result, err := transcribe(t, adapter, endpoint, BatchModelPro2, protocol.RequestOptions{STT: &protocol.SttOptions{Diarization: &diarize}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Segments) != 2 || result.Segments[1].Speaker != "1" {
+		t.Fatalf("segments = %+v", result.Segments)
+	}
+	if result.Billing == nil || len(result.Billing.Operations) != 1 || result.Billing.Operations[0].Model != BatchModelPro2 {
+		t.Fatalf("billing = %+v", result.Billing)
+	}
+}
