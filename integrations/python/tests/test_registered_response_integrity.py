@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 import pytest
 from aiohttp import web
 
+import speko_gateway.relay as relay_sdk
 from speko_gateway.relay import RelayError, RelayLLMClient
 
 ATTEMPT = "00000000-0000-4000-8000-00000000000a"
@@ -459,6 +460,74 @@ async def test_registered_stream_marks_clean_eof_without_a_complete_terminal(
             ]
     assert failure.value.request_id == "issued-request-id"
     assert failure.value.retryable and failure.value.incomplete_stream
+
+
+@pytest.mark.parametrize("finished", [False, True])
+async def test_registered_socket_abort_withholds_success_and_keeps_issued_id(
+    finished, monkeypatch
+):
+    consumed = asyncio.Event()
+    posts = []
+    parsed_events = relay_sdk._sse_events
+
+    async def signal_parsed_terminal(response, *, strict=False):
+        async for event, payload in parsed_events(response, strict=strict):
+            if event == "response.completed":
+                consumed.set()
+            yield event, payload
+
+    monkeypatch.setattr(relay_sdk, "_sse_events", signal_parsed_terminal)
+
+    async def handler(request):
+        posts.append(await request.read())
+        response = web.StreamResponse(
+            headers={
+                "Content-Type": "text/event-stream",
+                "Speko-Request-ID": "issued-abort",
+            }
+        )
+        await response.prepare(request)
+        await response.write(
+            frame("response.created", {"response_id": "resp_owned"}).encode()
+        )
+        if finished:
+            await response.write(
+                frame("response.completed", {"stop_reason": "stop"}).encode()
+            )
+        await asyncio.wait_for(consumed.wait(), 3)
+        assert request.transport is not None
+        request.transport.abort()
+        return response
+
+    async with peer(handler) as client:
+        stream = client.stream_registered_response(**arguments(True))
+        assert (await asyncio.wait_for(anext(stream), 3))[0] == "response.created"
+        if not finished:
+            consumed.set()
+        with pytest.raises(RelayError) as failure:
+            await asyncio.wait_for(anext(stream), 3)
+    assert len(posts) == 1
+    assert failure.value.request_id == "issued-abort"
+    assert failure.value.retryable
+    assert failure.value.incomplete_stream is not finished
+
+
+async def test_registered_stream_never_marks_an_overlong_line_as_connection_loss():
+    async def handler(_request):
+        return web.Response(
+            text=": " + "a" * 200_000 + "\n\n",
+            content_type="text/event-stream",
+            headers={"Speko-Request-ID": "issued-overlong"},
+        )
+
+    async with peer(handler) as client:
+        with pytest.raises(RelayError) as failure:
+            _ = [
+                event
+                async for event in client.stream_registered_response(**arguments(True))
+            ]
+    assert failure.value.request_id == "issued-overlong"
+    assert not failure.value.incomplete_stream
 
 
 @pytest.mark.parametrize("crlf", [False, True])

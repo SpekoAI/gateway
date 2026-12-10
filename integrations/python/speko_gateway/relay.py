@@ -537,13 +537,21 @@ class RelayLLMClient:
                         else:
                             yield event, payload
             except RelayError as error:
-                # A purported terminal followed by a bad tail can never
-                # authorize a replacement of that registered request.
+                # A terminal already consumed by the parser is kept from callers
+                # if the tail breaks. aiohttp can also discard unread frames on
+                # connection loss. Those attempts have an unknown delivery outcome.
                 error.incomplete_stream = terminal is None and (
                     error.incomplete_stream
                     or error.retryable
                     and not error.code
-                    and error.__cause__ is not None
+                    and isinstance(
+                        error.__cause__,
+                        (
+                            aiohttp.ClientConnectionError,
+                            aiohttp.ClientPayloadError,
+                            OSError,
+                        ),
+                    )
                 )
                 raise
             if terminal is None:
