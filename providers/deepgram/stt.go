@@ -545,22 +545,20 @@ func (s *stream) handleMessage(payload []byte, receivedAt time.Time) error {
 			Cause:     err,
 		}
 	}
-	// Observe the native frame before an unrelated output frame can block.
-	if message.Type == "Error" || (!s.flux && message.Type == "Metadata") {
+	// A terminal envelope seals the probe before any output is offered.
+	if message.Type == "" || message.Type == "Error" || (!s.flux && message.Type == "Metadata") {
 		s.liveness.End()
-	} else if s.flux {
-		if message.Type == "Connected" || message.Type == "TurnInfo" {
-			s.liveness.Observe(receivedAt)
-		}
-	} else {
-		switch message.Type {
-		case "SpeechStarted", "UtteranceEnd", "Results":
-			s.liveness.Observe(receivedAt)
-		}
 	}
 	raw := json.RawMessage(append([]byte(nil), payload...))
 	if s.flux {
-		return s.handleFluxMessage(message, raw)
+		err := s.handleFluxMessage(message, raw)
+		if err == nil && message.Type == "TurnInfo" && message.AudioWindowEnd > 0 {
+			switch message.Event {
+			case "StartOfTurn", "Update", "EndOfTurn", "EagerEndOfTurn", "TurnResumed":
+				s.liveness.Observe(receivedAt)
+			}
+		}
+		return err
 	}
 	switch message.Type {
 	case "Metadata":
@@ -591,7 +589,15 @@ func (s *stream) handleMessage(payload []byte, receivedAt time.Time) error {
 			Extensions: extension(raw),
 		})
 	case "Results":
-		return s.emitResults(message, raw)
+		valid := message.Channel.Alternatives != nil
+		if !valid {
+			s.liveness.End()
+		}
+		err := s.emitResults(message, raw)
+		if valid && err == nil {
+			s.liveness.Observe(receivedAt)
+		}
+		return err
 	case "Error":
 		return &runtimepkg.ProviderError{
 			Code:       "provider_unavailable",
@@ -831,6 +837,16 @@ func (s *stream) covered(message inboundMessage) *int64 {
 }
 
 func (s *stream) emit(event runtimepkg.ProviderEvent) error {
+	select {
+	case s.events <- event:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	default:
+		// The reader cannot know what arrived while this send was blocked.
+		// Preserve the event for the caller and retire only the optional proof.
+		s.liveness.End()
+	}
 	select {
 	case s.events <- event:
 		return nil

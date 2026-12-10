@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ func TestListenLivenessEndsBeforeBlockedTerminalDelivery(t *testing.T) {
 	server := newListenServer(t, func(_ context.Context, _ *http.Request, conn *websocket.Conn) {
 		for _, frame := range []map[string]any{
 			{"type": "SpeechStarted", "timestamp": 0.25},
+			{"type": "Results", "channel": map[string]any{"alternatives": []map[string]any{{"transcript": "queued"}}}},
 			{"type": "Error", "description": "stream ended"},
 		} {
 			if err := writeJSON(ctx, conn, frame); err != nil {
@@ -60,11 +62,72 @@ func TestListenLivenessEndsBeforeBlockedTerminalDelivery(t *testing.T) {
 	}
 	select {
 	case <-ctx.Done():
-		t.Fatal("terminal event did not follow the buffered speech event")
+		t.Fatal("the buffered transcript was not forwarded")
+	case result := <-events:
+		if result.Type != protocol.EventTranscriptDelta {
+			t.Fatalf("expected the buffered transcript, got %+v", result)
+		}
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal("terminal event did not follow the buffered output")
 	case ended := <-events:
 		if ended.Err == nil {
 			t.Fatalf("expected the provider error, got %+v", ended)
 		}
+	}
+}
+
+type sttProbeTestContext struct {
+	context.Context
+	started chan struct{}
+	once    sync.Once
+}
+
+func (c *sttProbeTestContext) Err() error {
+	c.once.Do(func() { close(c.started) })
+	return c.Context.Err()
+}
+
+func TestListenFreshResultCanProveLivenessWithoutConsumingEvents(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	publish := make(chan struct{})
+	server := newListenServer(t, func(_ context.Context, _ *http.Request, conn *websocket.Conn) {
+		select {
+		case <-publish:
+		case <-ctx.Done():
+			return
+		}
+		if err := writeJSON(ctx, conn, map[string]any{
+			"type": "Results", "channel": map[string]any{"alternatives": []map[string]any{{"transcript": ""}}},
+		}); err != nil {
+			t.Errorf("send valid silence result: %v", err)
+		}
+		<-ctx.Done()
+	})
+	defer server.Close()
+	adapter, err := New(testConfig(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := adapter.Open(ctx, adapterRequest(server.URL, protocol.RequestOptions{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.(runtimepkg.AbortingProviderStream).Abort(ctx)
+	liveness := provider.(runtimepkg.STTLivenessProviderStream).STTLiveness()
+	probeCtx := &sttProbeTestContext{Context: ctx, started: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { result <- liveness.Probe(probeCtx) }()
+	select {
+	case <-ctx.Done():
+		t.Fatal("probe did not start")
+	case <-probeCtx.started:
+		close(publish)
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("a fresh provider result did not satisfy the probe: %v", err)
 	}
 }
 
