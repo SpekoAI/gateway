@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -79,6 +80,9 @@ type TTSConfig struct {
 	HeaderTimeout         time.Duration
 	AllowedEndpointHosts  []string
 	AllowInsecureEndpoint bool
+	// RetainCompletedBilling keeps complete observations for an executor
+	// which drains them independently of the playback event channel.
+	RetainCompletedBilling bool
 }
 
 // TTSAdapter implements POST /api/v1/text-to-speech/{model} with a streamed
@@ -93,6 +97,7 @@ type TTSAdapter struct {
 	gracefulCloseIdleTimeout time.Duration
 	headerTimeout            time.Duration
 	endpointPolicy           upstream.HTTPPolicy
+	retainCompletedBilling   bool
 }
 
 // NewTTS validates the configuration and builds the adapter.
@@ -128,7 +133,7 @@ func NewTTS(config TTSConfig) (*TTSAdapter, error) {
 	return &TTSAdapter{
 		id: config.AdapterID, httpClient: config.HTTPClient, eventBuffer: config.EventBuffer,
 		audioChunkBytes: config.AudioChunkBytes, maxResponseBytes: config.MaxResponseBytes, maxErrorBytes: config.MaxErrorBytes,
-		gracefulCloseIdleTimeout: config.GracefulCloseIdleTimeout, headerTimeout: config.HeaderTimeout, endpointPolicy: policy,
+		gracefulCloseIdleTimeout: config.GracefulCloseIdleTimeout, headerTimeout: config.HeaderTimeout, endpointPolicy: policy, retainCompletedBilling: config.RetainCompletedBilling,
 	}, nil
 }
 
@@ -138,6 +143,10 @@ func (a *TTSAdapter) ID() string { return a.id }
 // Open validates the plan. HTTP has no handshake, so the first request happens
 // at CommitText.
 func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) (runtimepkg.ProviderStream, error) {
+	return a.open(request)
+}
+
+func (a *TTSAdapter) open(request runtimepkg.AdapterRequest) (*ttsStream, error) {
 	if request.Kind != protocol.SessionKindTTS {
 		return nil, fmt.Errorf("munsit tts supports tts sessions, got %q", request.Kind)
 	}
@@ -186,8 +195,9 @@ func (a *TTSAdapter) Open(_ context.Context, request runtimepkg.AdapterRequest) 
 		httpClient: client, endpoint: endpoint.String(), credential: strings.TrimSpace(credential.Value),
 		audioChunkBytes: a.audioChunkBytes, maxResponseBytes: a.maxResponseBytes, maxErrorBytes: a.maxErrorBytes,
 		gracefulCloseIdleTimeout: a.gracefulCloseIdleTimeout, headerTimeout: a.headerTimeout, model: model,
-		sampleRate: request.Media.SampleRateHz,
-		voice:      ttsVoice(request.Options.Voice, request.Plan.Route.Voice, language),
+		sampleRate:             request.Media.SampleRateHz,
+		voice:                  ttsVoice(request.Options.Voice, request.Plan.Route.Voice, language),
+		retainCompletedBilling: a.retainCompletedBilling,
 	}, nil
 }
 
@@ -238,21 +248,34 @@ type ttsStream struct {
 	model                    string
 	sampleRate               int
 	voice                    string
+	retainCompletedBilling   bool
 
-	readers         sync.WaitGroup
-	closeOnce       sync.Once
-	closeErr        error
-	stateMu         sync.Mutex
-	closed          bool
-	pending         strings.Builder
-	inFlight        bool
-	requestCancel   context.CancelFunc
-	requestDone     chan struct{}
-	canceled        bool
-	billingSequence atomic.Uint64
+	readers          sync.WaitGroup
+	closeOnce        sync.Once
+	closeErr         error
+	stateMu          sync.Mutex
+	closed           bool
+	pending          strings.Builder
+	inFlight         bool
+	requestCancel    context.CancelFunc
+	requestDone      chan struct{}
+	canceled         bool
+	billingSequence  atomic.Uint64
+	completedBilling []protocol.BillingObservation
 }
 
 func (s *ttsStream) Events() <-chan runtimepkg.ProviderEvent { return s.events }
+
+// TakeCompletedBilling returns completed synthesis independently of playback.
+// The caller merges observations by operation ID, including ones already
+// reported on audio.done. Reading also releases the retained observations.
+func (s *ttsStream) TakeCompletedBilling() []protocol.BillingObservation {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	observations := s.completedBilling
+	s.completedBilling = nil
+	return observations
+}
 func (s *ttsStream) WriteAudio(context.Context, []byte) error {
 	return runtimepkg.ErrUnsupportedOperation
 }
@@ -293,6 +316,10 @@ type speechRequest struct {
 // is known, so a rejection surfaces synchronously; audio then streams on
 // Events until audio.done.
 func (s *ttsStream) CommitText(ctx context.Context) error {
+	return s.commitText(ctx, nil)
+}
+
+func (s *ttsStream) commitText(ctx context.Context, prepared *preparedTTSInput) error {
 	text, requestCtx, requestCancel, done, err := s.beginRequest()
 	if err != nil {
 		return err
@@ -307,7 +334,16 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		// 2 credits per character, in thousandths of a credit.
 		Quantities: map[string]int64{"credits": int64(utf8.RuneCountInString(text)) * creditsPerCharacter * 1000},
 	}
-	payload, err := json.Marshal(speechRequest{VoiceID: s.voice, Text: text, Stability: stability, Streaming: true, SampleRate: s.sampleRate})
+	var payload []byte
+	if prepared != nil {
+		if prepared.text != text {
+			s.abandonRequest(requestCancel, done)
+			return errors.New("munsit tts buffered text differs from prepared input")
+		}
+		payload = []byte(prepared.payload)
+	} else {
+		payload, err = json.Marshal(speechRequest{VoiceID: s.voice, Text: text, Stability: stability, Streaming: true, SampleRate: s.sampleRate})
+	}
 	if err != nil {
 		s.abandonRequest(requestCancel, done)
 		return err
@@ -320,6 +356,7 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 	request.Header.Set(apiKeyHeader, s.credential)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "audio/raw, application/json")
+	request.Header.Set("Accept-Encoding", "identity")
 	// The runtime holds its provider lock across CommitText, so a vendor that
 	// accepts the connection but never answers would wedge the session.
 	var headerTimedOut atomic.Bool
@@ -358,6 +395,11 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		_ = response.Body.Close()
 		s.abandonRequest(requestCancel, done)
 		return providerErr
+	}
+	if !upstream.FullIdentityResponse(response) || len(response.Header.Values("Content-Type")) != 1 {
+		_ = response.Body.Close()
+		s.abandonRequest(requestCancel, done)
+		return &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS did not return a full raw audio response", Retryable: true, ProviderStatus: response.StatusCode}
 	}
 	if err := s.checkFormat(response.Header.Get("Content-Type")); err != nil {
 		err.ProviderStatus = response.StatusCode
@@ -508,22 +550,28 @@ func (s *ttsStream) readResponse(requestCtx context.Context, response *http.Resp
 		if err == nil {
 			continue
 		}
-		if s.wasCanceled() || s.ctx.Err() != nil {
-			return
-		}
 		if !errors.Is(err, io.EOF) {
+			if s.wasCanceled() || s.ctx.Err() != nil {
+				return
+			}
 			// A failure after the status line cuts the chunked body with no
 			// trailer, so a torn read is a failed synthesis, never a short
 			// utterance.
 			finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS audio stream ended unexpectedly", Retryable: true, Cause: err}})
 			return
 		}
-		if !started {
-			finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS completed without returning audio", Retryable: true}})
+		if !started || len(carry) != 0 || response.ContentLength >= 0 && total != response.ContentLength ||
+			response.ContentLength < 0 && response.ProtoMajor < 2 && !slices.Contains(response.TransferEncoding, "chunked") {
+			finish(runtimepkg.ProviderEvent{Billing: billing, Err: &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Munsit TTS did not finish with complete PCM audio", Retryable: true}})
 			return
 		}
-		completeBilling := *billing
+		completeBilling := billing.Clone()
 		completeBilling.Complete = true
+		if s.retainCompletedBilling {
+			s.stateMu.Lock()
+			s.completedBilling = append(s.completedBilling, completeBilling.Clone())
+			s.stateMu.Unlock()
+		}
 		finish(runtimepkg.ProviderEvent{Type: protocol.EventAudioDone, Data: data, Billing: &completeBilling})
 		return
 	}

@@ -604,7 +604,7 @@ func TestCancelWhileAudioDoneWaitsStopsTheUtterance(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	// One read takes the whole body, so the utterance is one audio frame.
-	stream := openTTS(t, server, ttsRequest("", "ar", 24_000), TTSConfig{EventBuffer: 1, AudioChunkBytes: 1024})
+	stream := openTTS(t, server, ttsRequest("", "ar", 24_000), TTSConfig{EventBuffer: 1, AudioChunkBytes: 1024, RetainCompletedBilling: true})
 	if err := stream.AppendText(context.Background(), "مرحبا"); err != nil {
 		t.Fatal(err)
 	}
@@ -638,6 +638,12 @@ func TestCancelWhileAudioDoneWaitsStopsTheUtterance(t *testing.T) {
 	case <-first:
 	default:
 		t.Fatal("Cancel returned while the cancelled utterance's reader still ran")
+	}
+	retained := stream.(interface {
+		TakeCompletedBilling() []protocol.BillingObservation
+	}).TakeCompletedBilling()
+	if len(retained) != 1 || !retained[0].Complete || retained[0].Quantities["credits"] != 10_000 {
+		t.Fatalf("cancel lost completed synthesis billing: %+v", retained)
 	}
 	// Cancel returned once the reader stopped, so all it sent is buffered.
 drain:
@@ -696,4 +702,83 @@ func requestDoneOf(provider runtimepkg.ProviderStream) chan struct{} {
 	tts.stateMu.Lock()
 	defer tts.stateMu.Unlock()
 	return tts.requestDone
+}
+
+func TestOddFinalPCMByteDoesNotCompleteBilling(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", rawContentType(24_000))
+		_, _ = writer.Write([]byte{1, 2, 3})
+	}))
+	t.Cleanup(server.Close)
+	stream := openTTS(t, server, ttsRequest("", "ar", 24_000), TTSConfig{})
+	if err := stream.AppendText(context.Background(), "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CommitText(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		event := nextEvent(t, stream)
+		if event.Type == protocol.EventAudioDone {
+			t.Fatal("partial PCM sample produced complete billing")
+		}
+		if event.Err != nil {
+			if event.Billing == nil || event.Billing.Complete ||
+				len(stream.(interface {
+					TakeCompletedBilling() []protocol.BillingObservation
+				}).TakeCompletedBilling()) != 0 {
+				t.Fatalf("partial PCM sample produced billable evidence: %+v", event.Billing)
+			}
+			return
+		}
+	}
+}
+
+func TestPreparedSpeechSendsExactBoundTextOnce(t *testing.T) {
+	t.Parallel()
+	bodies := make(chan speechRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload speechRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		bodies <- payload
+		writer.Header().Set("Content-Type", rawContentType(24_000))
+		_, _ = writer.Write([]byte{1, 2})
+	}))
+	t.Cleanup(server.Close)
+	parsed, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter, err := NewTTS(TTSConfig{AllowedEndpointHosts: []string{parsed.Hostname()}, AllowInsecureEndpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ttsRequest(server.URL+ttsPath, "ar", 24_000)
+	request.Plan.Route.Voice = "bound-voice"
+	request.Options.MaxInputCharacters = 3
+	input, err := adapter.PrepareInput(request, " أ ")
+	if err != nil || input.Text() != " أ " {
+		t.Fatalf("prepared input=%v, err=%v", input, err)
+	}
+	wrong := request
+	wrong.Plan.Route.Voice = "other-voice"
+	if _, err := adapter.OpenPrepared(context.Background(), wrong, input); err == nil {
+		t.Fatal("provider input accepted a changed funded voice")
+	}
+	provider, err := adapter.OpenPrepared(context.Background(), request, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = provider.Close(context.Background()) })
+	if body := <-bodies; body.Text != " أ " || body.VoiceID != "bound-voice" {
+		t.Fatalf("provider body = %+v", body)
+	}
+	_, done := drainAudio(t, provider)
+	if done.Billing == nil || done.Billing.Quantities["credits"] != 6000 || !done.Billing.Complete {
+		t.Fatalf("prepared billing = %+v", done.Billing)
+	}
 }
