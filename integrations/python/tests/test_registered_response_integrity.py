@@ -438,7 +438,9 @@ async def test_raw_tool_argument_strings_keep_intentional_duplicate_keys_and_ori
 
 
 @pytest.mark.parametrize("unterminated", [False, True])
-async def test_registered_stream_marks_clean_eof_without_a_complete_terminal(unterminated):
+async def test_registered_stream_marks_clean_eof_without_a_complete_terminal(
+    unterminated,
+):
     async def handler(_request):
         wire = frame("response.created", {"response_id": "resp_owned"})
         if unterminated:
@@ -451,7 +453,10 @@ async def test_registered_stream_marks_clean_eof_without_a_complete_terminal(unt
 
     async with peer(handler) as client:
         with pytest.raises(RelayError) as failure:
-            _ = [event async for event in client.stream_registered_response(**arguments(True))]
+            _ = [
+                event
+                async for event in client.stream_registered_response(**arguments(True))
+            ]
     assert failure.value.request_id == "issued-request-id"
     assert failure.value.retryable and failure.value.incomplete_stream
 

@@ -527,7 +527,8 @@ class RelayLLMClient:
                             )
                         if event not in _REGISTERED_EVENTS:
                             raise RelayError(
-                                "relay stream sent an unsupported event", retryable=False
+                                "relay stream sent an unsupported event",
+                                retryable=False,
                             )
                         if event == "error":
                             raise _event_error(payload)
@@ -540,7 +541,9 @@ class RelayLLMClient:
                 # authorize a replacement of that registered request.
                 error.incomplete_stream = terminal is None and (
                     error.incomplete_stream
-                    or error.retryable and not error.code and error.__cause__ is not None
+                    or error.retryable
+                    and not error.code
+                    and error.__cause__ is not None
                 )
                 raise
             if terminal is None:
