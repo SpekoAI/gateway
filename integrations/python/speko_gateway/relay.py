@@ -538,8 +538,10 @@ class RelayLLMClient:
             except RelayError as error:
                 # A purported terminal followed by a bad tail can never
                 # authorize a replacement of that registered request.
-                if terminal is not None:
-                    error.incomplete_stream = False
+                error.incomplete_stream = terminal is None and (
+                    error.incomplete_stream
+                    or error.retryable and not error.code and error.__cause__ is not None
+                )
                 raise
             if terminal is None:
                 raise RelayError(
