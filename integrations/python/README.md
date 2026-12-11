@@ -83,6 +83,8 @@ session = AgentSession(
 
 ### STT options
 
+Native STT drops late audio frames after its input ends. Queued audio drains as usual.
+
 ```python
 stt = STT(
     provider="deepgram",             # pin provider and model when an option is required
