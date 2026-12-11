@@ -518,8 +518,10 @@ request memory and out of durable records and logs.
 
 The relay returns optional provider confidence with transcript text, and
 timed words when the adapter has measured both ends. These fields are
-transcript content. The relay sends them only to the request's caller.
-Billing observations carry the same usage evidence as for plain transcripts.
+transcript content. The relay sends them with the caller's live or
+synchronous file results. The hosted relay omits confidence from durable
+asynchronous file chunks. Billing observations carry the same usage
+evidence as for plain transcripts.
 
 ### ElevenLabs Scribe transcription
 

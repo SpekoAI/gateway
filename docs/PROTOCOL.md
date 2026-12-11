@@ -275,14 +275,16 @@ For both:
 Live transcript frames can carry the provider's confidence and words with
 measured start and end times. Batch results can also carry provider
 confidence. Clients validating a closed schema must use the schema that
-includes these optional properties. The relay filters word entries without
-both measured endpoints.
+includes these optional properties. AsyncAPI requires both timestamps.
+A Go client decoding into the integer fields may read zero for a missing
+endpoint. The relay filters words whose provider omitted either endpoint.
 
-Munsit can repeat timing when two events contain the same cumulative
-turn text. Deepgram Listen supplies the word timing and score without a
-per-word speaker label. Soniox supplies grouped word timings on diarized
-finals. Interim Soniox frames carry runs when labeling is active. Fish live
-timing depends on the hosted Fish adapter.
+Munsit's cumulative turn events can repeat timings for words already
+finalized in the same turn. Deepgram Listen supplies the word timing and
+score without a per-word speaker label. Soniox supplies grouped word
+timings on diarized finals. Interim Soniox frames carry runs when labeling
+is active. The hosted Fish stream-2 path sends text without word timings.
+Smallest Pulse timings use the provider's `words` array and `word` token text.
 
 ### Speakers: ElevenLabs Scribe v3 Live
 
