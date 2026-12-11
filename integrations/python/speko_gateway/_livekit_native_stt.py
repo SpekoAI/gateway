@@ -295,7 +295,9 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._publish_started: float | None = None
 
     def push_frame(self, frame: rtc.AudioFrame) -> None:
-        self._check_input_not_ended()
+        # LiveKit can forward a queued room frame while this stream is draining.
+        if self._input_ch.closed:
+            return
         self._check_not_closed()
         queued = self._queued_samples + Fraction(
             frame.samples_per_channel * self._sample_rate, frame.sample_rate

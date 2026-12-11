@@ -2748,6 +2748,7 @@ async def test_vad_audio_always_fits_native_message_bounds(large):
             source.processed(inference)
             source.emit(vad.VADEventType.END_OF_SPEECH)
             stream.end_input()
+            stream.push_frame(prefix)
             assert [event.type async for event in stream] == [
                 stt.SpeechEventType.END_OF_SPEECH
             ]
