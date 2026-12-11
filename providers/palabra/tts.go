@@ -108,6 +108,13 @@ func (a *TTSAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 	if language == "" || language == "auto" {
 		language = "en"
 	}
+	speed, err := ttsSpeed(request.Options.TTS.Provider("palabra"))
+	if err != nil {
+		return nil, err
+	}
+	if speed == 0 {
+		speed = 1
+	}
 	credential := request.Plan.Route.Credential
 	if credential == nil || !acceptableCredentialKind(request.Plan.Execution.ProviderRoute, credential.Kind) || strings.TrimSpace(credential.Value) == "" {
 		return nil, errors.New("palabra tts requires a bearer credential")
@@ -129,7 +136,7 @@ func (a *TTSAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 	stream := &ttsStream{conn: conn, ctx: streamCtx, cancel: cancel, events: make(chan runtimepkg.ProviderEvent, a.eventBuffer), generations: newGenerations()}
 	if err := stream.writeJSON(ctx, ttsInit{
 		Type: "init", Language: language, Model: model,
-		VoiceOptions: ttsVoiceOptions{VoiceID: voice, Speed: 1, DeaccentStrength: 1},
+		VoiceOptions: ttsVoiceOptions{VoiceID: voice, Speed: speed, DeaccentStrength: 1},
 		Output:       ttsOutput{Format: "pcm", SampleRate: request.Media.SampleRateHz},
 	}); err != nil {
 		_ = stream.abort()

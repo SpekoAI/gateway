@@ -134,6 +134,7 @@ func TestTTSInitStreamingAndAudioEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := ttsRequest(wsURL(server.URL) + ttsPath)
+	request.Options.TTS = &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{"palabra": {"speed": 1.25}}}
 	stream, err := adapter.Open(context.Background(), request)
 	if err != nil {
 		t.Fatalf("open: %v", err)
@@ -152,6 +153,9 @@ func TestTTSInitStreamingAndAudioEvents(t *testing.T) {
 	init := <-frames
 	if init["type"] != "init" || init["model"] != "auto" || init["language"] != "en" {
 		t.Fatalf("init = %#v", init)
+	}
+	if options, ok := init["voice_options"].(map[string]any); !ok || options["speed"] != 1.25 {
+		t.Fatalf("voice options = %#v", init["voice_options"])
 	}
 	first, last := <-frames, <-frames
 	if first["text"] != "hello " || first["is_eos"] != false || last["text"] != "world" || last["is_eos"] != true {

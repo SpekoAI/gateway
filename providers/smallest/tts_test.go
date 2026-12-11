@@ -56,7 +56,9 @@ func TestTTSAdapterRequestShapeAndStreamingFrames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new TTS adapter: %v", err)
 	}
-	stream, err := adapter.Open(context.Background(), smallestTTSRequest(server.URL))
+	request := smallestTTSRequest(server.URL)
+	request.Options.TTS = &protocol.TtsOptions{ProviderOptions: map[string]map[string]any{"smallest": {"speed": 1.25}}}
+	stream, err := adapter.Open(context.Background(), request)
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
@@ -123,6 +125,7 @@ func TestTTSAdapterRequestShapeAndStreamingFrames(t *testing.T) {
 			"sample_rate":   float64(24_000),
 			"output_format": "pcm",
 			"language":      "en",
+			"speed":         1.25,
 		} {
 			if got := request[key]; got != want {
 				t.Fatalf("request[%q] = %#v, want %#v", key, got, want)
@@ -130,8 +133,8 @@ func TestTTSAdapterRequestShapeAndStreamingFrames(t *testing.T) {
 		}
 		// A stray field is as much of a bug as a missing one: an undocumented
 		// key can be rejected outright by a strict validator upstream.
-		if len(request) != 6 {
-			t.Fatalf("request carried %d fields (%v), want exactly the 6 documented ones", len(request), request)
+		if len(request) != 7 {
+			t.Fatalf("request carried %d fields (%v), want exactly the 7 documented ones", len(request), request)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("server did not receive a synthesis request")

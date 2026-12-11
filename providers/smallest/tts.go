@@ -156,6 +156,10 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 	if err := validateTTSOptions(request.Plan.Route.Model, request.Options, *request.Media); err != nil {
 		return nil, err
 	}
+	speed, err := ttsSpeed(request.Options.TTS.Provider("smallest"))
+	if err != nil {
+		return nil, err
+	}
 	credential, err := requireAccountKey(request, "smallest tts")
 	if err != nil {
 		return nil, err
@@ -194,6 +198,7 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		model:        request.Plan.Route.Model,
 		voice:        strings.TrimSpace(request.Options.Voice),
 		language:     normalizeLanguage(request.Options.Language),
+		speed:        speed,
 		sampleRate:   request.Media.SampleRateHz,
 		maxTextBytes: a.maxTextBytes,
 	}
@@ -245,6 +250,7 @@ type ttsStream struct {
 	model        string
 	voice        string
 	language     string
+	speed        float64
 	sampleRate   int
 	maxTextBytes int
 
@@ -317,6 +323,7 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		SampleRate:   s.sampleRate,
 		OutputFormat: ttsOutputFormat,
 		Language:     s.language,
+		Speed:        s.speed,
 	}); err != nil {
 		s.finishUtterance()
 		return err
@@ -601,7 +608,8 @@ type ttsRequest struct {
 	OutputFormat string `json:"output_format"`
 	// Lightning defaults `language` to en. Omitting it entirely when the caller
 	// did not ask for one keeps the vendor default rather than pinning it here.
-	Language string `json:"language,omitempty"`
+	Language string  `json:"language,omitempty"`
+	Speed    float64 `json:"speed,omitempty"`
 }
 
 type ttsInbound struct {
