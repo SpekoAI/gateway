@@ -1938,6 +1938,11 @@ async def test_native_turn_waits_for_vad_input_frontier_and_rearms_when_silence_
             await asyncio.sleep(0.25)
             assert turns.empty(), "an unprocessed input frame can still contain continued speech"
             source.processed(pending)
+            if exclusive and input_rate != 16000:
+                # The resampler can retain the last samples of the stamped
+                # recognition frontier until more input arrives.
+                await audio.frames.put(silence)
+                source.processed(await asyncio.wait_for(source.frames.get(), 3))
             assert await asyncio.wait_for(turns.get(), 1) == "complete", "draining silence must rearm a deferred turn without another transcript"
             assert len(seen) == 1
             await asyncio.sleep(0)
