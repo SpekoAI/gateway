@@ -66,6 +66,22 @@ func (s *STTLiveness) doneLocked() <-chan struct{} {
 	return s.done
 }
 
+// Authorize orders a caller's bounded confirmation against native End.
+// The callback must honor its deadline. A dial still requires fresh Probe evidence.
+func (s *STTLiveness) Authorize(ctx context.Context, confirm func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return ErrSessionClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return confirm(ctx)
+}
+
 // Probe waits for a positive native provider frame received after the probe
 // began. Buffered frames and progress observed after termination cannot pass.
 func (s *STTLiveness) Probe(ctx context.Context) error {
