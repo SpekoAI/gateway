@@ -1916,7 +1916,10 @@ async def test_native_turn_waits_for_vad_input_frontier_and_rearms_when_silence_
     async with peer(handle) as origin:
         client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
         model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=source)
-        session = AgentSession(stt=model, llm=None, tts=None, vad=None, turn_detection="stt", min_endpointing_delay=0.1, max_endpointing_delay=0.1)
+        session = AgentSession(
+            stt=model, llm=None, tts=None, vad=None, turn_detection="stt",
+            min_endpointing_delay=0.1, max_endpointing_delay=0.1, preemptive_generation=False,
+        )
         audio = OwnedAudioInput()
         session.input.audio = audio
         model.bind_session(session, complete_turn=turns.put_nowait if exclusive else None)

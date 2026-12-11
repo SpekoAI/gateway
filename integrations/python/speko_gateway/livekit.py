@@ -404,6 +404,10 @@ class STT(stt.STT):
         backed by the active native stream after consuming all its finals and
         inspecting audio through the framework's commit attempt. An accepted
         boundary without that evidence delivers None.
+
+        A stalled audio source, an unstamped recovery backlog or a delayed
+        boundary can leave a turn without decision evidence. The consumer
+        must scope retirement to its active recipient capture.
         """
         if not isinstance(self._client, RelaySpeechClient):
             if complete_turn is not None:
@@ -411,7 +415,9 @@ class STT(stt.STT):
             return
         if self._bound_agent is not None or self._bound_session is not None:
             raise ValueError("Native STT is already bound to an AgentSession")
-        if complete_turn is not None and (self._stt_turns or self._session_stream or self._drop_final):
+        if complete_turn is not None and (
+            self._stt_turns or self._session_stream or self._drop_final is not None
+        ):
             raise ValueError("Complete turns require local detection and unfiltered terminal-drained requests")
         self._bound_session = session
         self._complete_turn = complete_turn
@@ -561,12 +567,22 @@ class STT(stt.STT):
                 and not activity._audio_recognition._closing.is_set()
             )
 
-        if self._complete_turn is not None and (
-            getattr(activity, "_rt_turn_detection_enabled", False)
-            or activity.llm is not None
-            and getattr(activity, "preemptive_generation_opts", {}).get("enabled", False)
-        ):
-            raise ValueError("Complete turns require local turn taking with preemptive replies disabled")
+        exclusive = self._complete_turn is not None
+        if exclusive:
+            # LiveKit 1.4 exposes these settings on the session and model.
+            # Newer releases resolve overrides on the activity.
+            preemption = getattr(activity, "preemptive_generation_opts", None)
+            preemptive = (
+                self._bound_session.options.preemptive_generation
+                if preemption is None
+                else preemption["enabled"]
+            )
+            capabilities = getattr(activity.llm, "capabilities", None)
+            server_turns = getattr(
+                activity, "_rt_turn_detection_enabled", getattr(capabilities, "turn_detection", False)
+            )
+            if preemptive or server_turns:
+                raise ValueError("Complete turns require local turn taking with preemptive replies disabled")
 
         def committed(info: Any) -> bool:
             if self._native_failed:
@@ -575,7 +591,7 @@ class STT(stt.STT):
             complete_turn = self._complete_turn
             if any(
                 not stream.permits_framework_commit(
-                    info.new_transcript, attempt=True, complete=complete_turn is not None
+                    info.new_transcript, attempt=True, complete=exclusive
                 )
                 for stream in streams
             ):
@@ -583,14 +599,14 @@ class STT(stt.STT):
                 self._native_deferred_turn = (
                     activity,
                     info.skip_reply
-                    or complete_turn is not None
+                    or exclusive
                     or (previous[1] if previous is not None and previous[0] is activity else False),
                 )
                 self._native_turn_rearmed = False
                 return False
             previous = self._native_deferred_turn
             if not info.skip_reply and (
-                complete_turn is not None or previous is not None and previous[0] is activity and previous[1]
+                exclusive or previous is not None and previous[0] is activity and previous[1]
             ):
                 info = dataclasses.replace(info, skip_reply=True)
             canonical = (
