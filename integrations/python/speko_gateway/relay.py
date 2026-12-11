@@ -631,7 +631,10 @@ class RelayLLMClient:
             f"{self._base_url}/v1/llm/responses", json=body, headers=headers
         ) as response:
             if response.status != 200:
-                raise _envelope_error(response.status, await _decode_json(response))
+                failure = _envelope_error(response.status, await _decode_json(response))
+                if response.status == 401 and not failure.request_id:
+                    failure.request_id = _response_request_id(response)
+                raise failure
             _report_llm_leg(response)
             request_id = _response_request_id(response)
             terminal = False

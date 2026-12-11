@@ -588,22 +588,26 @@ async def test_router_native_rejection_keeps_error_and_does_not_retry(native, in
                 "error": {
                     "code": "unauthorized",
                     "retryable": False,
-                    "request_id": "router-fixture-request",
                     "http_status": 503,
                 }
             },
             status=401,
+            headers={"Speko-Request-ID": "router-fixture-request"},
         )
 
     app = web.Application()
     app.router.add_post("/v1/llm/responses", reject)
     async with server(app, unix=native) as address:
         transport = (
-            {"socket_path": address, "local_auth_token": "fixture"}
+            {
+                "socket_path": address,
+                "local_auth_token": "fixture",
+                "session_id": "session-fixture",
+            }
             if native
             else {"base_url": address}
         )
-        client = RelayLLMClient(api_key="router-fixture-only", **transport)
+        client = RelayLLMClient(api_key="sk_speko_fixture", **transport)
         try:
             with pytest.raises(RelayError) as caught:
                 await asyncio.wait_for(anext(client.stream_response({"input": []})), 3)
