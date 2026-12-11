@@ -252,6 +252,7 @@ class RelaySpeechClient:
         *,
         idempotency_key: str | None = None,
         auto_reconnect: bool | None = None,
+        on_open_reply: Callable[[], None] | None = None,
     ) -> RelaySpeechSession | ContinuingSpeechSession:
         """Open a native relay speech session.
 
@@ -275,6 +276,9 @@ class RelaySpeechClient:
         default (a plain session): a retry of an open sent before the upgrade
         matches. Pass ``auto_reconnect=True`` with a key to continue; a key
         replayed with the other setting gets ``idempotency_conflict``.
+
+        For plain sessions, ``on_open_reply`` runs when the initial configure
+        reply arrives, before validation or socket cleanup.
         """
         if config.kind not in _EVENTS:
             raise ValueError("RelaySpeechClient supports only STT and TTS")
@@ -358,7 +362,10 @@ class RelaySpeechClient:
                 heartbeat=15,
             )
             await websocket.send_json(configure)
-            ready = _json(await websocket.receive())
+            reply = await websocket.receive()
+            if on_open_reply is not None:
+                on_open_reply()
+            ready = _json(reply)
             if ready["type"] == "error":
                 raise _error(ready)
             route = ready.get("route")
