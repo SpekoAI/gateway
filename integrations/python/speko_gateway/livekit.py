@@ -326,6 +326,7 @@ class STT(stt.STT):
         self._turn_binding: tuple[Any, Any, Any] | None = None
         self._native_transcript_binding: tuple[Any, Any, Any] | None = None
         self._turn_listener: Any = None
+        self._complete_turn: Callable[[str], None] | None = None
         self._native_wrappers: dict[int, tuple[Any, Any, Any]] = {}
         self._native_input_binding: NativeInputBinding | None = None
         self._native_deferred_turn: tuple[Any, bool] | None = None
@@ -393,13 +394,26 @@ class STT(stt.STT):
         self._bound_agent = agent
         self._native_input_binding = bind_native_input(self, agent=agent)
 
-    def bind_session(self, session: AgentSession) -> None:
-        """Bind native turn ownership before starting the supplied session."""
+    def bind_session(
+        self, session: AgentSession, *, complete_turn: Callable[[str], None] | None = None
+    ) -> None:
+        """Bind native turn ownership before starting the supplied session.
+
+        A complete-turn consumer takes the response slot. The framework commits
+        without replying. It notifies the consumer only for exact canonical text
+        backed by the active native stream after consuming all its finals and
+        inspecting audio through the framework's commit attempt.
+        """
         if not isinstance(self._client, RelaySpeechClient):
+            if complete_turn is not None:
+                raise ValueError("Complete turns require native relay STT")
             return
         if self._bound_agent is not None or self._bound_session is not None:
             raise ValueError("Native STT is already bound to an AgentSession")
+        if complete_turn is not None and self._stt_turns:
+            raise ValueError("Complete turns require a local turn detector")
         self._bound_session = session
+        self._complete_turn = complete_turn
         self._native_input_binding = bind_native_input(self, session=session)
 
     def _restore_turn_binding(self) -> None:
@@ -540,40 +554,36 @@ class STT(stt.STT):
         def committed(info: Any) -> bool:
             if self._native_failed:
                 return False
-            if any(
-                isinstance(stream, NativeSpeechStream)
-                and not stream.permits_framework_commit(info.new_transcript, attempt=True)
-                for stream in list(self._streams)
-            ):
+            streams = [stream for stream in self._streams if isinstance(stream, NativeSpeechStream)]
+            complete_turn = self._complete_turn
+            if any(not stream.permits_framework_commit(info.new_transcript, attempt=True) for stream in streams):
                 previous = self._native_deferred_turn
                 self._native_deferred_turn = (
                     activity,
                     info.skip_reply
-                    or (
-                        previous[1]
-                        if previous is not None and previous[0] is activity
-                        else False
-                    ),
+                    or complete_turn is not None
+                    or (previous[1] if previous is not None and previous[0] is activity else False),
                 )
                 self._native_turn_rearmed = False
                 return False
             previous = self._native_deferred_turn
-            if (
-                previous is not None
-                and previous[0] is activity
-                and previous[1]
-                and not info.skip_reply
+            if not info.skip_reply and (
+                complete_turn is not None or previous is not None and previous[0] is activity and previous[1]
             ):
                 info = dataclasses.replace(info, skip_reply=True)
+            canonical = (
+                complete_turn is not None
+                and len(streams) == 1
+                and streams[0].complete_framework_turn(info.new_transcript)
+            )
             accepted = original(info)
             if accepted is True:
                 self._native_deferred_turn = None
                 self._native_turn_rearmed = False
-                # AudioRecognition clears its transcript synchronously after
-                # this callback returns. Waking the waiter cannot overtake it.
-                for stream in list(self._streams):
-                    if isinstance(stream, NativeSpeechStream):
-                        stream.acknowledge_turn(info.new_transcript)
+                for stream in streams:
+                    stream.acknowledge_turn(info.new_transcript)
+                if canonical and complete_turn is not None:
+                    complete_turn(info.new_transcript)
             return accepted
 
         activity.on_end_of_turn = committed

@@ -995,6 +995,25 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._commit_mark = None
             self._promotable = set()
 
+    def complete_framework_turn(self, transcript: str) -> bool:
+        """The active native stream has committed the exact complete transcript."""
+        return (
+            self._wait_for_turn_commit
+            and not self._provider_turns()
+            and not self._task.done()
+            and self._turn_commit is not None
+            and not self._turn_commit.done()
+            and self._commit_mark is not None
+            and self._processed_samples >= self._commit_mark
+            and not self._pending_transcript
+            and not self._classifying_boundary
+            and not self._vad_speaking
+            and not self._vad_onset_pending
+            and not self._final_batches
+            and bool(self._turn_text)
+            and " ".join(transcript.split()) == self._turn_text
+        )
+
     def _is_turn(self, transcript: str) -> bool:
         """`transcript` is the pending turn: its text, or its text with one promoted interim of a dropped
         request where the framework put it."""
