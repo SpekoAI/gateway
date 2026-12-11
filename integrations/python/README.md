@@ -482,7 +482,8 @@ What to supply:
   probabilities must expose its `activation_threshold`.
 - `stt.bind_session(session)` before the session starts.
   A private screening session can supply `complete_turn` for a local detector.
-  This suppresses the framework's automatic reply. The callback receives the
+  Use terminal-drained requests with `session_stream=False`. The framework
+  commits without an automatic reply. The callback receives the
   committed canonical transcript after the native stream has consumed the
   finals and analyzed audio through the commit attempt. Provider endpoint
   events alone supply no callback.

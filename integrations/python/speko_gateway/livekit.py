@@ -410,8 +410,8 @@ class STT(stt.STT):
             return
         if self._bound_agent is not None or self._bound_session is not None:
             raise ValueError("Native STT is already bound to an AgentSession")
-        if complete_turn is not None and self._stt_turns:
-            raise ValueError("Complete turns require a local turn detector")
+        if complete_turn is not None and (self._stt_turns or self._session_stream):
+            raise ValueError("Complete turns require a local detector and terminal-drained requests")
         self._bound_session = session
         self._complete_turn = complete_turn
         self._native_input_binding = bind_native_input(self, session=session)
@@ -578,8 +578,9 @@ class STT(stt.STT):
                 info = dataclasses.replace(info, skip_reply=True)
             canonical = (
                 complete_turn is not None
-                and len(streams) == 1
-                and streams[0].complete_framework_turn(info.new_transcript)
+                and not activity._scheduling_paused
+                and not activity._new_turns_blocked
+                and sum(stream.complete_framework_turn(info.new_transcript) for stream in streams) == 1
             )
             accepted = original(info)
             if accepted is True:
@@ -588,8 +589,22 @@ class STT(stt.STT):
                 for stream in streams:
                     stream.acknowledge_turn(info.new_transcript)
                 if canonical and complete_turn is not None:
-                    complete_turn(info.new_transcript)
+                    asyncio.get_running_loop().call_soon(notify, complete_turn, info.new_transcript)
             return accepted
+
+        def notify(observer: Callable[[str], None], transcript: str) -> None:
+            if (
+                self._complete_turn is not observer
+                or getattr(self._bound_session, "_activity", None) is not activity
+                or activity._scheduling_paused
+                or activity._new_turns_blocked
+                or activity._audio_recognition._closing.is_set()
+            ):
+                return
+            try:
+                observer(transcript)
+            except Exception:
+                _log.warning("Native complete-turn observer failed")
 
         activity.on_end_of_turn = committed
         activity._speko_native_stt_turn_owner = self
@@ -839,6 +854,7 @@ class STT(stt.STT):
             self._native_input_binding = None
         self._bound_agent = None
         self._bound_session = None
+        self._complete_turn = None
         if self._owns_client:
             await self._client.aclose()
 
