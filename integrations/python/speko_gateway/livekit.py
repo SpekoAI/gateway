@@ -326,7 +326,7 @@ class STT(stt.STT):
         self._turn_binding: tuple[Any, Any, Any] | None = None
         self._native_transcript_binding: tuple[Any, Any, Any] | None = None
         self._turn_listener: Any = None
-        self._complete_turn: Callable[[str], None] | None = None
+        self._complete_turn: Callable[[str | None], None] | None = None
         self._native_wrappers: dict[int, tuple[Any, Any, Any]] = {}
         self._native_input_binding: NativeInputBinding | None = None
         self._native_deferred_turn: tuple[Any, bool] | None = None
@@ -395,14 +395,15 @@ class STT(stt.STT):
         self._native_input_binding = bind_native_input(self, agent=agent)
 
     def bind_session(
-        self, session: AgentSession, *, complete_turn: Callable[[str], None] | None = None
+        self, session: AgentSession, *, complete_turn: Callable[[str | None], None] | None = None
     ) -> None:
         """Bind native turn ownership before starting the supplied session.
 
         A complete-turn consumer takes the response slot. The framework commits
         without replying. It notifies the consumer only for exact canonical text
         backed by the active native stream after consuming all its finals and
-        inspecting audio through the framework's commit attempt.
+        inspecting audio through the framework's commit attempt. An accepted
+        boundary without that evidence delivers None.
         """
         if not isinstance(self._client, RelaySpeechClient):
             if complete_turn is not None:
@@ -588,11 +589,12 @@ class STT(stt.STT):
                 self._native_turn_rearmed = False
                 for stream in streams:
                     stream.acknowledge_turn(info.new_transcript)
-                if canonical and complete_turn is not None:
-                    asyncio.get_running_loop().call_soon(notify, complete_turn, info.new_transcript)
+                if complete_turn is not None:
+                    transcript = info.new_transcript if canonical else None
+                    asyncio.get_running_loop().call_soon(notify, complete_turn, transcript)
             return accepted
 
-        def notify(observer: Callable[[str], None], transcript: str) -> None:
+        def notify(observer: Callable[[str | None], None], transcript: str | None) -> None:
             if (
                 self._complete_turn is not observer
                 or getattr(self._bound_session, "_activity", None) is not activity
@@ -604,7 +606,7 @@ class STT(stt.STT):
             try:
                 observer(transcript)
             except Exception:
-                _log.warning("Native complete-turn observer failed")
+                _logger.warning("Native complete-turn observer failed")
 
         activity.on_end_of_turn = committed
         activity._speko_native_stt_turn_owner = self
