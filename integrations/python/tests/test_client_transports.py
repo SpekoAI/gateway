@@ -552,6 +552,7 @@ async def test_router_stream_failure_names_the_relay_request(ending) -> None:
                 await asyncio.wait_for(anext(stream), 3)
             assert caught.value.retryable is True
             assert caught.value.request_id == "rq_fixture.1"
+            assert caught.value.http_status is None
         finally:
             await client.aclose()
 
@@ -593,6 +594,7 @@ async def test_router_native_rejection_keeps_error_and_does_not_retry() -> None:
             with pytest.raises(RelayError) as caught:
                 await asyncio.wait_for(anext(client.stream_response({"input": []})), 3)
             assert caught.value.code == "unauthorized"
+            assert caught.value.http_status == 401
             assert caught.value.retryable is False
             assert caught.value.request_id == "router-fixture-request"
         finally:

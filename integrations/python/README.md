@@ -489,6 +489,8 @@ What to supply:
   the relay's cell, such as a model recovery probe's. The key is 1 to 256
   visible ASCII characters, which the relay and the native Gateway socket
   both take; any other is `ValueError` before anything is sent.
+- `RelayError.http_status` carries the HTTP status when the relay rejected
+  the HTTP request. In-band stream errors and transport failures leave it unset.
 
 Commit answers (STT):
 
