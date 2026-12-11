@@ -589,7 +589,9 @@ func (s *stream) handleMessage(payload []byte, receivedAt time.Time) error {
 			Extensions: extension(raw),
 		})
 	case "Results":
-		valid := message.Channel.Alternatives != nil
+		alternatives := message.Channel.Alternatives
+		// An explicit empty transcript is a valid silence result.
+		valid := len(alternatives) > 0 && alternatives[0].Transcript != nil
 		if !valid {
 			s.liveness.End()
 		}
@@ -716,8 +718,8 @@ func (s *stream) emitResults(message inboundMessage, raw json.RawMessage) error 
 	// advances before the empty result is dropped.
 	s.extendCovered(message, raw)
 	transcript := ""
-	if len(message.Channel.Alternatives) > 0 {
-		transcript = message.Channel.Alternatives[0].Transcript
+	if alternatives := message.Channel.Alternatives; len(alternatives) > 0 && alternatives[0].Transcript != nil {
+		transcript = *alternatives[0].Transcript
 	}
 	if transcript == "" {
 		return nil
@@ -1007,7 +1009,7 @@ type inboundMessage struct {
 	LastWordEnd         float64 `json:"last_word_end"`
 	Channel             struct {
 		Alternatives []struct {
-			Transcript string `json:"transcript"`
+			Transcript *string `json:"transcript"`
 		} `json:"alternatives"`
 	} `json:"channel"`
 	Metadata struct {

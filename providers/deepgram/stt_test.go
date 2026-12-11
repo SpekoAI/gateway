@@ -132,10 +132,20 @@ func TestListenFreshResultCanProveLivenessWithoutConsumingEvents(t *testing.T) {
 }
 
 func TestListenMalformedPositiveEnvelopeSealsLiveness(t *testing.T) {
-	for _, wire := range []string{`null`, `{"type":"Results"}`} {
-		t.Run(wire, func(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		wire string
+	}{
+		{"null envelope", `null`},
+		{"missing channel", `{"type":"Results"}`},
+		{"empty alternatives", `{"type":"Results","channel":{"alternatives":[]}}`},
+		{"null first alternative", `{"type":"Results","channel":{"alternatives":[null]}}`},
+		{"missing first transcript", `{"type":"Results","channel":{"alternatives":[{},{"transcript":"later"}]}}`},
+		{"null first transcript", `{"type":"Results","channel":{"alternatives":[{"transcript":null}]}}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			provider := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 1)}
-			if err := provider.handleMessage([]byte(wire), time.Now()); err != nil {
+			if err := provider.handleMessage([]byte(test.wire), time.Now()); err != nil {
 				t.Fatalf("existing output handling changed: %v", err)
 			}
 			select {
