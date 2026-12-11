@@ -15,6 +15,8 @@ import (
 	"github.com/SpekoAI/gateway/providers/gemini"
 	"github.com/SpekoAI/gateway/providers/minimax"
 	"github.com/SpekoAI/gateway/providers/openai"
+	"github.com/SpekoAI/gateway/providers/palabra"
+	"github.com/SpekoAI/gateway/providers/smallest"
 )
 
 var validators = map[string]func(model string, settings map[string]any) error{
@@ -24,6 +26,8 @@ var validators = map[string]func(model string, settings map[string]any) error{
 	"gemini":     gemini.ValidateTTSOptions,
 	"minimax":    minimax.ValidateTTSOptions,
 	"openai":     openai.ValidateTTSOptions,
+	"palabra":    palabra.ValidateTTSOptions,
+	"smallest":   smallest.ValidateTTSOptions,
 }
 
 // Neutral is how each provider takes a provider-neutral speed and
@@ -40,6 +44,8 @@ func Neutral() map[string]protocol.TtsNeutral {
 		"gemini":     gemini.TTSNeutral,
 		"minimax":    minimax.TTSNeutral,
 		"openai":     openai.TTSNeutral,
+		"palabra":    palabra.TTSNeutral,
+		"smallest":   smallest.TTSNeutral,
 	}
 }
 
@@ -54,6 +60,8 @@ func Options() map[string]map[string]protocol.TtsOption {
 		"gemini":     gemini.TTSOptions,
 		"minimax":    minimax.TTSOptions,
 		"openai":     openai.TTSOptions,
+		"palabra":    palabra.TTSOptions,
+		"smallest":   smallest.TTSOptions,
 	}
 }
 

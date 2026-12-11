@@ -53,5 +53,19 @@
         "tts-1"
       ]
     }
+  },
+  "palabra": {
+    "speed": {
+      "key": "speed",
+      "min": 0.5,
+      "max": 2
+    }
+  },
+  "smallest": {
+    "speed": {
+      "key": "speed",
+      "min": 0.5,
+      "max": 2
+    }
   }
 }
