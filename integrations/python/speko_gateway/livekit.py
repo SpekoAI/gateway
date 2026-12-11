@@ -556,7 +556,12 @@ class STT(stt.STT):
                 return False
             streams = [stream for stream in self._streams if isinstance(stream, NativeSpeechStream)]
             complete_turn = self._complete_turn
-            if any(not stream.permits_framework_commit(info.new_transcript, attempt=True) for stream in streams):
+            if any(
+                not stream.permits_framework_commit(
+                    info.new_transcript, attempt=True, complete=complete_turn is not None
+                )
+                for stream in streams
+            ):
                 previous = self._native_deferred_turn
                 self._native_deferred_turn = (
                     activity,
@@ -626,7 +631,7 @@ class STT(stt.STT):
         transcript = recognition._audio_transcript
         if not transcript or any(
             isinstance(stream, NativeSpeechStream)
-            and not stream.permits_framework_commit(transcript)
+            and not stream.permits_framework_commit(transcript, complete=self._complete_turn is not None)
             for stream in list(self._streams)
         ):
             return

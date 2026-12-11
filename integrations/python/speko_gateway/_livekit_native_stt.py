@@ -995,21 +995,31 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._commit_mark = None
             self._promotable = set()
 
-    def complete_framework_turn(self, transcript: str) -> bool:
-        """The active native stream has committed the exact complete transcript."""
+    def _live_framework_turn(self) -> bool:
         return (
             self._wait_for_turn_commit
             and not self._provider_turns()
             and not self._task.done()
             and self._turn_commit is not None
             and not self._turn_commit.done()
-            and self._commit_mark is not None
+        )
+
+    def _complete_input_frontier(self) -> bool:
+        return (
+            self._commit_mark is not None
             and self._processed_samples >= self._commit_mark
             and not self._pending_transcript
             and not self._classifying_boundary
             and not self._vad_speaking
             and not self._vad_onset_pending
             and not self._final_batches
+        )
+
+    def complete_framework_turn(self, transcript: str) -> bool:
+        """The active stream has the canonical text for the complete recipient turn."""
+        return (
+            self._live_framework_turn()
+            and self._complete_input_frontier()
             and bool(self._turn_text)
             and " ".join(transcript.split()) == self._turn_text
         )
@@ -1065,13 +1075,17 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._awaiting_new_turn, self._vad_finished, self._vad_speaking, self._vad_onset_pending,
         )
 
-    def permits_framework_commit(self, transcript: str, *, attempt: bool = False) -> bool:
+    def permits_framework_commit(
+        self, transcript: str, *, attempt: bool = False, complete: bool = False
+    ) -> bool:
         if attempt and self._commit_mark is None:
             # The framework's endpointing delay is over and it is committing: the audio received so far must be
             # analysed first; later audio does not hold this commit. The mark stays for the framework's retries
             # of the same turn (each is another attempt) and clears when speech resumes or the turn commits.
             self._commit_mark = self._processed_samples + self._available_samples
-        permitted = self._gate_open(transcript)
+        permitted = self._gate_open(transcript) and (
+            not complete or not self._live_framework_turn() or self._complete_input_frontier()
+        )
         self._log_gate("sdk", permitted)
         return permitted
 
