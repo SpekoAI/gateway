@@ -534,6 +534,9 @@ Billing observations carry the same usage evidence as for plain transcripts.
   caller's ElevenLabs settings as form fields. On `scribe_v3` those can
   include `numbers_format` and `secondary_language_codes`. Each accepted
   entry in the caller's secondary-language list becomes a separate field.
+  The relay validates the list and the gated values before paying for a
+  dispatch. Route resolution and the upload's synchronous-mode check are
+  separate from the gated option validation.
 - A BYOK or relay key travels in the `xi-api-key` header. A managed
   single-use token travels in the URL, which is never logged.
 - Billing observations hold an opaque operation ID, the ElevenLabs session

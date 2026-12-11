@@ -270,6 +270,18 @@ For both:
 - Every other adapter, Speechmatics and Gladia included, leaves it out.
   Absent means unknown, not 0.
 
+### Hosted STT transcript metadata
+
+Live transcript frames can carry the provider's confidence and words with
+measured start and end times. Batch results can also carry provider
+confidence. Clients validating a closed schema must use the schema that
+includes these optional properties. The relay filters word entries without
+both measured endpoints.
+
+Munsit can repeat timing when two events contain the same cumulative
+turn text. Deepgram Listen supplies the word timing and score without a
+per-word speaker label. Fish live timing depends on the hosted Fish adapter.
+
 ### Speakers: ElevenLabs Scribe v3 Live
 
 On a diarized Scribe v3 Live session, `transcript.final` data has:
