@@ -1000,6 +1000,9 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._commit_input_end = None
             self._promotable = set()
 
+    def awaiting_next_framework_turn(self) -> bool:
+        return self._awaiting_new_turn and self._live_framework_turn()
+
     def _live_framework_turn(self) -> bool:
         return (
             self._wait_for_turn_commit

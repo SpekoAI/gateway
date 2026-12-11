@@ -482,7 +482,8 @@ What to supply:
   probabilities must expose its `activation_threshold`.
 - `stt.bind_session(session)` before the session starts.
   A private screening session can supply `complete_turn` for a local detector.
-  Use terminal-drained requests with `session_stream=False`. The framework
+  Use unfiltered terminal-drained requests with `session_stream=False`,
+  local turn taking and preemptive replies disabled. The framework
   commits without an automatic reply. The callback receives the
   committed canonical transcript after the native stream has consumed the
   finals and analyzed audio through the commit attempt. Provider endpoint

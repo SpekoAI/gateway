@@ -411,8 +411,8 @@ class STT(stt.STT):
             return
         if self._bound_agent is not None or self._bound_session is not None:
             raise ValueError("Native STT is already bound to an AgentSession")
-        if complete_turn is not None and (self._stt_turns or self._session_stream):
-            raise ValueError("Complete turns require a local detector and terminal-drained requests")
+        if complete_turn is not None and (self._stt_turns or self._session_stream or self._drop_final):
+            raise ValueError("Complete turns require local detection and unfiltered terminal-drained requests")
         self._bound_session = session
         self._complete_turn = complete_turn
         self._native_input_binding = bind_native_input(self, session=session)
@@ -552,6 +552,22 @@ class STT(stt.STT):
         if not callable(original) or inspect.iscoroutinefunction(original):
             raise ValueError("Unsupported native AgentSession turn interface")
 
+        def activity_accepts() -> bool:
+            return (
+                getattr(self._bound_session, "_activity", None) is activity
+                and self._owns_native_recognition(activity.stt)
+                and not activity._scheduling_paused
+                and not getattr(activity, "_new_turns_blocked", False)
+                and not activity._audio_recognition._closing.is_set()
+            )
+
+        if self._complete_turn is not None and (
+            getattr(activity, "_rt_turn_detection_enabled", False)
+            or activity.llm is not None
+            and getattr(activity, "preemptive_generation_opts", {}).get("enabled", False)
+        ):
+            raise ValueError("Complete turns require local turn taking with preemptive replies disabled")
+
         def committed(info: Any) -> bool:
             if self._native_failed:
                 return False
@@ -579,8 +595,7 @@ class STT(stt.STT):
                 info = dataclasses.replace(info, skip_reply=True)
             canonical = (
                 complete_turn is not None
-                and not activity._scheduling_paused
-                and not activity._new_turns_blocked
+                and activity_accepts()
                 and sum(stream.complete_framework_turn(info.new_transcript) for stream in streams) == 1
             )
             accepted = original(info)
@@ -591,21 +606,17 @@ class STT(stt.STT):
                     stream.acknowledge_turn(info.new_transcript)
                 if complete_turn is not None:
                     transcript = info.new_transcript if canonical else None
-                    asyncio.get_running_loop().call_soon(notify, complete_turn, transcript)
+                    notify(complete_turn, transcript)
             return accepted
 
         def notify(observer: Callable[[str | None], None], transcript: str | None) -> None:
-            if (
-                self._complete_turn is not observer
-                or getattr(self._bound_session, "_activity", None) is not activity
-                or activity._scheduling_paused
-                or activity._new_turns_blocked
-                or activity._audio_recognition._closing.is_set()
-            ):
+            if self._complete_turn is not observer or not activity_accepts():
                 return
             try:
                 observer(transcript)
-            except Exception:  # noqa: BLE001 - keep observer errors and private text out of the event-loop log
+            except asyncio.CancelledError:
+                return
+            except Exception:  # noqa: BLE001 - isolate consumer errors without logging private text
                 _logger.warning("Native complete-turn observer failed")
 
         activity.on_end_of_turn = committed
@@ -625,6 +636,13 @@ class STT(stt.STT):
     def _schedule_native_reconsider(self) -> None:
         if self._native_failed:
             return
+        if self._complete_turn is not None and self._native_deferred_turn is None:
+            activity = getattr(self._bound_session, "_activity", None)
+            if activity is not None and any(
+                isinstance(stream, NativeSpeechStream) and stream.awaiting_next_framework_turn()
+                for stream in self._streams
+            ):
+                self._native_deferred_turn = (activity, True)
         if (
             self._native_deferred_turn is not None
             and not self._native_turn_rearmed
@@ -836,6 +854,7 @@ class STT(stt.STT):
             )
 
     async def aclose(self) -> None:
+        self._complete_turn = None
         if self._bound_session is not None and self._turn_listener is not None:
             self._bound_session.off("conversation_item_added", self._turn_listener)
             self._bound_session.off("user_input_transcribed", self._turn_listener)
@@ -856,7 +875,6 @@ class STT(stt.STT):
             self._native_input_binding = None
         self._bound_agent = None
         self._bound_session = None
-        self._complete_turn = None
         if self._owns_client:
             await self._client.aclose()
 
