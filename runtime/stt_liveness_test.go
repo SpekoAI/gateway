@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"testing/synctest"
 	"time"
 )
 
@@ -24,38 +23,27 @@ func TestSTTLivenessProbeCannotReusePriorProgress(t *testing.T) {
 }
 
 func TestSTTLivenessOrdersAuthorizationAndEnd(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var liveness STTLiveness
-		ended := liveness.Done()
-		started := make(chan struct{})
-		release := make(chan struct{})
-		result := make(chan error, 1)
-		go func() {
-			result <- liveness.Authorize(t.Context(), func(ctx context.Context) error {
-				close(started)
-				<-release
-				return ctx.Err()
-			})
-		}()
-		<-started
-		go liveness.End()
-		synctest.Wait()
-		select {
-		case <-ended:
-			t.Error("native End passed the active confirmation")
-		default:
+	var liveness STTLiveness
+	err := liveness.Authorize(t.Context(), func(ctx context.Context) error {
+		// End uses this lane. Inspect it without a scheduler-dependent wait.
+		if liveness.mu.TryLock() {
+			liveness.mu.Unlock()
+			t.Fatal("confirmation did not hold the native End lock")
 		}
-		close(release)
-		if err := <-result; err != nil {
-			t.Fatalf("authorization: %v", err)
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 200*time.Millisecond {
+			t.Fatal("confirmation did not receive the bounded deadline")
 		}
-		<-ended
-		err := liveness.Authorize(t.Context(), func(context.Context) error {
-			t.Fatal("authorization callback ran after native End")
-			return nil
-		})
-		if !errors.Is(err, ErrSessionClosed) {
-			t.Fatalf("authorization after End: %v", err)
-		}
+		return nil
 	})
+	if err != nil {
+		t.Fatalf("authorization: %v", err)
+	}
+	liveness.End()
+	err = liveness.Authorize(t.Context(), func(context.Context) error {
+		t.Fatal("authorization callback ran after native End")
+		return nil
+	})
+	if !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("authorization after End: %v", err)
+	}
 }
