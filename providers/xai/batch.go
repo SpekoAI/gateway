@@ -2,6 +2,7 @@ package xai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/SpekoAI/gateway/internal/upstream"
 	billing "github.com/SpekoAI/gateway/metering"
 	"github.com/SpekoAI/gateway/protocol"
+	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 )
 
@@ -131,17 +133,20 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 		Language string  `json:"language"`
 		Duration float64 `json:"duration"`
 		Words    []struct {
-			Text    string  `json:"text"`
-			Start   float64 `json:"start"`
-			End     float64 `json:"end"`
-			Speaker *int    `json:"speaker"`
+			Confidence json.RawMessage `json:"confidence"`
+			Text       string          `json:"text"`
+			Start      float64         `json:"start"`
+			End        float64         `json:"end"`
+			Speaker    *int            `json:"speaker"`
 		} `json:"words"`
 	}
 	if err := batchhttp.DecodeJSON(response.Body, &payload); err != nil {
 		return nil, err
 	}
 	words := make([]batchhttp.Word, 0, len(payload.Words))
+	var confidence sttmeta.Mean
 	for _, word := range payload.Words {
+		confidence.Add(word.Confidence)
 		speaker := ""
 		if word.Speaker != nil {
 			speaker = fmt.Sprintf("%d", *word.Speaker)
@@ -156,6 +161,7 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 	return &runtimepkg.BatchTranscription{
 		Billing:           billing.Report(observation),
 		Text:              strings.TrimSpace(payload.Text),
+		Confidence:        confidence.Probability(),
 		Segments:          batchhttp.GroupWords(words, 0),
 		Language:          payload.Language,
 		DurationMS:        batchhttp.SecondsToMS(payload.Duration),

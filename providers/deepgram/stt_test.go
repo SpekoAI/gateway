@@ -179,7 +179,7 @@ func TestAdapterUsesDeepgramWireContractAndMapsEvents(t *testing.T) {
 		if err := writeJSON(ctx, conn, map[string]any{
 			"type": "Results", "start": 0.25, "duration": 0.5, "is_final": false,
 			"metadata": map[string]any{"request_id": "dg_req_123"},
-			"channel":  map[string]any{"alternatives": []map[string]any{{"transcript": "hello"}}},
+			"channel":  map[string]any{"alternatives": []map[string]any{{"transcript": "hello", "confidence": "invalid", "words": {"unexpected": true}}}},
 		}); err != nil {
 			t.Errorf("write partial result: %v", err)
 			return
@@ -191,7 +191,7 @@ func TestAdapterUsesDeepgramWireContractAndMapsEvents(t *testing.T) {
 				"transcript": "hello world", "confidence": 0,
 				"words": []map[string]any{
 					{"word": "hello", "punctuated_word": "Hello", "start": 0.25, "end": 0.5, "confidence": 0.8},
-					{"word": "world", "start": 0.5},
+					{"word": "world", "start": 0.5, "end": "invalid"},
 				},
 			}}},
 		}); err != nil {

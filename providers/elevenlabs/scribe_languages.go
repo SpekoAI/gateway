@@ -52,3 +52,17 @@ func scribeLanguage(code string) (string, bool) {
 	iso6393, mapped := scribeISO6391[code]
 	return iso6393, mapped
 }
+
+// scribeSecondaryLanguage keeps the language spelling used on the legacy
+// list, including the secondary-only Uzbek alias.
+func scribeSecondaryLanguage(code string) (string, bool) {
+	code = sttLanguageCode(code)
+	switch code {
+	case "uz":
+		return "uzb", true
+	case "tl":
+		return "tl", true
+	}
+	_, supported := scribeLanguage(code)
+	return code, supported
+}

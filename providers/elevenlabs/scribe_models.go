@@ -119,6 +119,9 @@ var scribeGatedOptions = map[string]func(value any) ([]scribeParam, error){
 				continue
 			}
 			language, supported := scribeLanguage(code)
+			if !scalar {
+				language, supported = scribeSecondaryLanguage(code)
+			}
 			if !supported {
 				return nil, fmt.Errorf("has %q, which is not a language Scribe supports; use ISO 639-1 or 639-3 codes", strings.TrimSpace(code))
 			}
@@ -139,8 +142,8 @@ func scribeFlag(value any, on scribeParam) ([]scribeParam, error) {
 	return []scribeParam{on}, nil
 }
 
-// ValidateScribeBatchOptions applies the same model and value checks used
-// by the batch adapter, without creating or sending a provider request.
+// ValidateScribeBatchOptions applies the batch adapter's gated option
+// checks without creating or sending a provider request.
 func ValidateScribeBatchOptions(model string, options *protocol.SttOptions) error {
 	capabilities, err := scribeModelFor(model, scribeBatch)
 	if err != nil {

@@ -16,6 +16,7 @@ import (
 	"github.com/SpekoAI/gateway/internal/batchhttp"
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/metering"
+	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 )
 
@@ -251,7 +252,7 @@ type batchTranscript struct {
 	Status          string          `json:"status"`
 	Error           string          `json:"error"`
 	Text            *string         `json:"text"`
-	Confidence      *float64        `json:"confidence"`
+	Confidence      json.RawMessage `json:"confidence"`
 	LanguageCode    string          `json:"language_code"`
 	AudioDuration   *int64          `json:"audio_duration"`
 	SpeechModelUsed json.RawMessage `json:"speech_model_used"`
@@ -272,7 +273,7 @@ type batchTranscript struct {
 func (t batchTranscript) result(body []byte) *runtimepkg.BatchTranscription {
 	result := &runtimepkg.BatchTranscription{
 		Language:          t.LanguageCode,
-		Confidence:        t.Confidence,
+		Confidence:        sttmeta.Probability(t.Confidence),
 		ProviderRequestID: t.ID,
 		Extensions:        batchhttp.RawExtension(batchExtensionID, body),
 	}

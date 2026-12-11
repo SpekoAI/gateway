@@ -17,6 +17,7 @@ import (
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/metering"
 	"github.com/SpekoAI/gateway/protocol"
+	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 	"github.com/coder/websocket"
 )
@@ -568,14 +569,11 @@ type serverMessage struct {
 	IsFinal            bool            `json:"is_final"`
 	SpeechFinal        bool            `json:"speech_final"`
 	Language           string          `json:"language"`
-	Confidence         *float64        `json:"confidence"`
-	Words              []struct {
-		Start float64 `json:"start"`
-		End   float64 `json:"end"`
-	} `json:"words"`
-	Code        int    `json:"code"`
-	Message     string `json:"message"`
-	Recoverable bool   `json:"recoverable"`
+	Confidence         json.RawMessage `json:"confidence"`
+	Words              json.RawMessage `json:"words"`
+	Code               int             `json:"code"`
+	Message            string          `json:"message"`
+	Recoverable        bool            `json:"recoverable"`
 }
 
 func (s *sttStream) readLoop() {
@@ -743,12 +741,26 @@ func (s *sttStream) transcriptData(message serverMessage, text string) json.RawM
 	if message.Language != "" {
 		data["language"] = message.Language
 	}
-	if message.Confidence != nil {
-		data["confidence"] = *message.Confidence
+	confidence := sttmeta.Probability(message.Confidence)
+	if confidence == nil {
+		confidence = sttmeta.WordConfidence(message.Words)
 	}
-	if len(message.Words) > 0 {
-		data["audio_start_ms"] = milliseconds(message.Words[0].Start)
-		data["audio_end_ms"] = milliseconds(message.Words[len(message.Words)-1].End)
+	if confidence != nil {
+		data["confidence"] = *confidence
+	}
+	if words := sttmeta.SecondsWords(message.Words); len(words) > 0 {
+		data["words"] = words
+		data["audio_start_ms"] = words[0].StartMS
+		data["audio_end_ms"] = words[len(words)-1].EndMS
+	} else {
+		var spans []struct {
+			Start float64 `json:"start"`
+			End   float64 `json:"end"`
+		}
+		if json.Unmarshal(message.Words, &spans) == nil && len(spans) > 0 {
+			data["audio_start_ms"] = milliseconds(spans[0].Start)
+			data["audio_end_ms"] = milliseconds(spans[len(spans)-1].End)
+		}
 	}
 	return marshalData(data)
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/metering"
 	"github.com/SpekoAI/gateway/protocol"
+	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 )
 
@@ -231,9 +232,14 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 	// or silence-trimmed transcription billed at what Azure charged.
 	observation := metering.Duration("request", model, "batch", response.Body, 1, "durationMilliseconds")
 	observation.ProviderRequestID = requestID(response.Header)
+	var confidence *float64
+	if len(decoded.Phrases) == 1 {
+		confidence = sttmeta.Probability(decoded.Phrases[0].Confidence)
+	}
 	return &runtimepkg.BatchTranscription{
 		Billing:           metering.Report(observation),
 		Text:              text,
+		Confidence:        confidence,
 		Segments:          segments,
 		Language:          decoded.language(),
 		DurationMS:        decoded.DurationMilliseconds,
@@ -320,13 +326,13 @@ type transcription struct {
 		Text    string `json:"text"`
 	} `json:"combinedPhrases"`
 	Phrases []struct {
-		Channel              *int    `json:"channel"`
-		Speaker              *int    `json:"speaker"`
-		OffsetMilliseconds   int64   `json:"offsetMilliseconds"`
-		DurationMilliseconds int64   `json:"durationMilliseconds"`
-		Text                 string  `json:"text"`
-		Locale               string  `json:"locale"`
-		Confidence           float64 `json:"confidence"`
+		Channel              *int            `json:"channel"`
+		Speaker              *int            `json:"speaker"`
+		OffsetMilliseconds   int64           `json:"offsetMilliseconds"`
+		DurationMilliseconds int64           `json:"durationMilliseconds"`
+		Text                 string          `json:"text"`
+		Locale               string          `json:"locale"`
+		Confidence           json.RawMessage `json:"confidence"`
 	} `json:"phrases"`
 }
 
