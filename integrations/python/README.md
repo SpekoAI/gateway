@@ -83,6 +83,10 @@ session = AgentSession(
 
 ### STT options
 
+Native STT drops late audio frames after its input ends. On normal end of input, queued audio drains.
+A local input failure, such as a full backlog or an invalid input timeline, can end recognition with
+queued audio still pending.
+
 ```python
 stt = STT(
     provider="deepgram",             # pin provider and model when an option is required

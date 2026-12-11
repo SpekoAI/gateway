@@ -899,7 +899,7 @@ async def _registered_rejection(response: aiohttp.ClientResponse) -> RelayError:
     decoded = None
     try:
         decoded = await _decode_json(response, strict=True)
-    except RelayError:
+    except (RelayError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError):
         pass
     if decoded is None:
         # A non-JSON or ambiguous error body cannot become success or override
