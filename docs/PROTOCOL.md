@@ -280,7 +280,9 @@ both measured endpoints.
 
 Munsit can repeat timing when two events contain the same cumulative
 turn text. Deepgram Listen supplies the word timing and score without a
-per-word speaker label. Fish live timing depends on the hosted Fish adapter.
+per-word speaker label. Soniox supplies grouped word timings on diarized
+finals. Interim Soniox frames carry runs when labeling is active. Fish live
+timing depends on the hosted Fish adapter.
 
 ### Speakers: ElevenLabs Scribe v3 Live
 
@@ -323,10 +325,8 @@ a top-level `speaker` when one speaker said every word.
 
 Soniox labels every token, so each `transcript.delta` attributes its whole
 hypothesis and finals are not held back for labels. A delta carries
-`speaker_runs` for attribution. On diarized streams, both deltas and finals
-can also carry `timed_words`, the provider's ungrouped timed pieces with
-word confidence when available. These preserve the measured timing for
-the hosted relay's LiveKit clients.
+`speaker_runs` for attribution and the current confidence for committed
+tokens when the session is not translating.
 
 Each speaker run has these fields.
 

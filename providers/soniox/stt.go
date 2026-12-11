@@ -1008,13 +1008,16 @@ func (s *sttStream) handleTokens(message sttInboundMessage, raw json.RawMessage)
 			endMS = tailOuterEndMS
 		}
 	}
-	data := sttTranscriptFields(interim, interimTranslation, "", false, startMS, endMS, s.segment.confidence(), s.requestID)
+	var confidence *float64
+	if !s.translating {
+		confidence = s.segment.confidence()
+	}
+	data := sttTranscriptFields(interim, interimTranslation, "", false, startMS, endMS, confidence, s.requestID)
 	if s.diarize {
 		// The hypothesis is the segment's finals so far plus the tail. The
 		// finals' runs were built as they arrived; only the tail, which
 		// Soniox re-sends whole on every frame, is added here.
 		sttSetSpeakerRuns(data, s.segment.runs.with(tailSpoken, false, true))
-		sttSetTimedPieces(data, s.segment.spoken, tailSpoken)
 	}
 	if s.identifyLanguage {
 		sttSetRuns(data, "language_runs", s.segment.languageRuns.with(tailSpoken, true, s.diarize))
@@ -1539,7 +1542,6 @@ const sttSpeakerLabelMaxBytes = 64
 // so it has no speaker and the event then names no one. Nothing is added
 // when the tokens hold no words.
 func sttSetSpeakers(data map[string]any, tokens []sttToken) {
-	sttSetTimedPieces(data, tokens)
 	words := sttSpeakerWords(tokens)
 	if len(words) == 0 {
 		return
@@ -1565,27 +1567,6 @@ func sttSetSpeakers(data map[string]any, tokens []sttToken) {
 	data["words"] = entries
 	if speaker != "" {
 		data["speaker"] = speaker
-	}
-}
-
-// sttSetTimedPieces keeps the provider's aligned pieces and scores as the
-// legacy LiveKit path did, alongside the existing grouped attribution words.
-func sttSetTimedPieces(data map[string]any, groups ...[]sttToken) {
-	var pieces []map[string]any
-	for _, tokens := range groups {
-		for _, token := range tokens {
-			if token.Speaker == "" || strings.TrimSpace(token.Text) == "" || token.StartMS == nil || token.EndMS == nil {
-				continue
-			}
-			piece := map[string]any{"text": token.Text, "start_ms": *token.StartMS, "end_ms": *token.EndMS, "speaker": token.Speaker}
-			if token.Confidence != nil {
-				piece["confidence"] = *token.Confidence
-			}
-			pieces = append(pieces, piece)
-		}
-	}
-	if len(pieces) > 0 {
-		data["timed_words"] = pieces
 	}
 }
 
