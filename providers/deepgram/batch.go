@@ -165,7 +165,8 @@ type batchResponse struct {
 		Channels []struct {
 			DetectedLanguage string `json:"detected_language"`
 			Alternatives     []struct {
-				Transcript string `json:"transcript"`
+				Transcript string   `json:"transcript"`
+				Confidence *float64 `json:"confidence"`
 				Words      []struct {
 					Word           string  `json:"word"`
 					PunctuatedWord string  `json:"punctuated_word"`
@@ -204,6 +205,7 @@ func parseBatchResponse(body []byte, model, language string, features []string) 
 	result := &runtimepkg.BatchTranscription{
 		Billing:           metering.Report(observation),
 		Text:              strings.TrimSpace(alternative.Transcript),
+		Confidence:        alternative.Confidence,
 		Language:          payload.Results.Channels[0].DetectedLanguage,
 		DurationMS:        batchhttp.SecondsToMS(payload.Metadata.Duration),
 		ProviderRequestID: payload.Metadata.RequestID,

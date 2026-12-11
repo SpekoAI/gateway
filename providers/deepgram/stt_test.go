@@ -187,7 +187,13 @@ func TestAdapterUsesDeepgramWireContractAndMapsEvents(t *testing.T) {
 		if err := writeJSON(ctx, conn, map[string]any{
 			"type": "Results", "start": 0.25, "duration": 0.75, "is_final": true, "speech_final": true,
 			"metadata": map[string]any{"request_id": "dg_req_123"},
-			"channel":  map[string]any{"alternatives": []map[string]any{{"transcript": "hello world"}}},
+			"channel": map[string]any{"alternatives": []map[string]any{{
+				"transcript": "hello world", "confidence": 0,
+				"words": []map[string]any{
+					{"word": "hello", "punctuated_word": "Hello", "start": 0.25, "end": 0.5, "confidence": 0.8},
+					{"word": "world", "start": 0.5},
+				},
+			}}},
 		}); err != nil {
 			t.Errorf("write final result: %v", err)
 			return
@@ -232,11 +238,18 @@ func TestAdapterUsesDeepgramWireContractAndMapsEvents(t *testing.T) {
 		t.Fatal("final transcript must retain its Deepgram extension")
 	}
 	var final struct {
-		Text              string `json:"text"`
-		AudioStartMS      int64  `json:"audio_start_ms"`
-		AudioEndMS        int64  `json:"audio_end_ms"`
-		CoveredMS         *int64 `json:"covered_ms"`
-		ProviderRequestID string `json:"provider_request_id"`
+		Text              string   `json:"text"`
+		AudioStartMS      int64    `json:"audio_start_ms"`
+		AudioEndMS        int64    `json:"audio_end_ms"`
+		CoveredMS         *int64   `json:"covered_ms"`
+		ProviderRequestID string   `json:"provider_request_id"`
+		Confidence        *float64 `json:"confidence"`
+		Words             []struct {
+			Text       string   `json:"text"`
+			StartMS    int64    `json:"start_ms"`
+			EndMS      int64    `json:"end_ms"`
+			Confidence *float64 `json:"confidence"`
+		} `json:"words"`
 	}
 	if err := json.Unmarshal(events[3].Data, &final); err != nil {
 		t.Fatalf("decode final transcript: %v", err)
@@ -245,6 +258,12 @@ func TestAdapterUsesDeepgramWireContractAndMapsEvents(t *testing.T) {
 	// finalized, so nothing is proven covered.
 	if final.Text != "hello world" || final.AudioStartMS != 250 || final.AudioEndMS != 1000 || final.CoveredMS == nil || *final.CoveredMS != 0 || final.ProviderRequestID != "dg_req_123" {
 		t.Fatalf("final transcript = %+v", final)
+	}
+	if final.Confidence == nil || *final.Confidence != 0 || len(final.Words) != 1 {
+		t.Fatalf("final transcript metadata = %+v", final)
+	}
+	if word := final.Words[0]; word.Text != "Hello" || word.StartMS != 250 || word.EndMS != 500 || word.Confidence == nil || *word.Confidence != 0.8 {
+		t.Fatalf("timed word = %+v", word)
 	}
 	var usage struct {
 		ProviderRequestID string `json:"provider_request_id"`

@@ -34,7 +34,7 @@ func (r TranscriptionRequest) Validate() error {
 	if err := r.Routing.Validate(); err != nil {
 		return fmt.Errorf("routing: %w", err)
 	}
-	if err := r.Options.Validate(); err != nil {
+	if err := r.Options.validate(true); err != nil {
 		return fmt.Errorf("options: %w", err)
 	}
 	if r.Options.IdentifyLanguage() {
@@ -93,14 +93,14 @@ func (s TranscriptDeltaSegment) Validate() error {
 }
 
 // TranscriptWord is one word of the transcript with its own timing. Present
-// only when the request asked for word_timestamps and the routed model
-// advertises it; the vendor's own speaker label rides along when the request
-// also asked for diarization.
+// when a live provider reports both ends, or on batch when requested and
+// supported. The vendor's own speaker label rides along with diarization.
 type TranscriptWord struct {
-	Text    string `json:"text"`
-	StartMS int64  `json:"start_ms"`
-	EndMS   int64  `json:"end_ms"`
-	Speaker string `json:"speaker,omitempty"`
+	Text       string   `json:"text"`
+	StartMS    int64    `json:"start_ms"`
+	EndMS      int64    `json:"end_ms"`
+	Speaker    string   `json:"speaker,omitempty"`
+	Confidence *float64 `json:"confidence,omitempty"`
 }
 
 // Validate checks that the word is a non-negative, ordered range with text.
@@ -111,14 +111,23 @@ func (w TranscriptWord) Validate() error {
 	if w.StartMS < 0 || w.EndMS < w.StartMS {
 		return fmt.Errorf("start_ms and end_ms must form a non-negative ordered range")
 	}
+	return validateSTTConfidence(w.Confidence)
+}
+
+// validateSTTConfidence permits missing evidence and preserves a measured zero.
+func validateSTTConfidence(confidence *float64) error {
+	if confidence != nil && !(*confidence >= 0 && *confidence <= 1) {
+		return fmt.Errorf("confidence: must be a number between 0 and 1")
+	}
 	return nil
 }
 
 // TranscriptionResponse is the batch transcription result. Usage carries the
 // billed duration; there is deliberately no STT usage header.
 type TranscriptionResponse struct {
-	Text     string              `json:"text"`
-	Segments []TranscriptSegment `json:"segments,omitempty"`
+	Text       string              `json:"text"`
+	Confidence *float64            `json:"confidence,omitempty"`
+	Segments   []TranscriptSegment `json:"segments,omitempty"`
 	// Words are per-word timings, present only when word_timestamps was asked
 	// for. Omitted otherwise, so every existing response is byte-identical.
 	Words []TranscriptWord `json:"words,omitempty"`
@@ -136,6 +145,9 @@ type TranscriptionResponse struct {
 // Validate checks segments, words, route, and usage. Text may be empty:
 // silent audio legitimately transcribes to nothing.
 func (r TranscriptionResponse) Validate() error {
+	if err := validateSTTConfidence(r.Confidence); err != nil {
+		return err
+	}
 	for i, segment := range r.Segments {
 		if err := segment.Validate(); err != nil {
 			return fmt.Errorf("segments[%d]: %w", i, err)
@@ -550,7 +562,9 @@ type STTTranscriptDelta struct {
 	// requested and supported. It splits on changes in either requested
 	// label and carries a span when both ends are measured. A later delta or
 	// final may change any provisional label.
-	Segments []TranscriptDeltaSegment `json:"segments,omitempty"`
+	Segments   []TranscriptDeltaSegment `json:"segments,omitempty"`
+	Confidence *float64                 `json:"confidence,omitempty"`
+	Words      []TranscriptWord         `json:"words,omitempty"`
 }
 
 // Validate checks the frame tag, segments, and that the delta says
@@ -564,9 +578,17 @@ func (e STTTranscriptDelta) Validate() error {
 	if e.Text == "" && e.Translation == "" {
 		return fmt.Errorf("text: required")
 	}
+	if err := validateSTTConfidence(e.Confidence); err != nil {
+		return err
+	}
 	for i, segment := range e.Segments {
 		if err := segment.Validate(); err != nil {
 			return fmt.Errorf("segments[%d]: %w", i, err)
+		}
+	}
+	for i, word := range e.Words {
+		if err := word.Validate(); err != nil {
+			return fmt.Errorf("words[%d]: %w", i, err)
 		}
 	}
 	return nil
@@ -601,7 +623,9 @@ type STTTranscriptFinal struct {
 	// is reflected in finals already sent, this one included. It never goes
 	// backwards within a session. Present only on a continuation session
 	// whose route can prove the boundary; nil (absent) differs from 0.
-	CoveredMS *int64 `json:"covered_ms,omitempty"`
+	CoveredMS  *int64           `json:"covered_ms,omitempty"`
+	Confidence *float64         `json:"confidence,omitempty"`
+	Words      []TranscriptWord `json:"words,omitempty"`
 }
 
 // Validate checks the frame tag, segments and, when present, the commit id.
@@ -619,9 +643,17 @@ func (e STTTranscriptFinal) Validate() error {
 	if e.CoveredMS != nil && (*e.CoveredMS < 0 || *e.CoveredMS > MaxCoveredMS) {
 		return fmt.Errorf("covered_ms: want 0 to %d", MaxCoveredMS)
 	}
+	if err := validateSTTConfidence(e.Confidence); err != nil {
+		return err
+	}
 	for i, segment := range e.Segments {
 		if err := segment.Validate(); err != nil {
 			return fmt.Errorf("segments[%d]: %w", i, err)
+		}
+	}
+	for i, word := range e.Words {
+		if err := word.Validate(); err != nil {
+			return fmt.Errorf("words[%d]: %w", i, err)
 		}
 	}
 	return nil

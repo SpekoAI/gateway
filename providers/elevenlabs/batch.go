@@ -145,11 +145,12 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 		return nil, batchhttp.StatusError(batchExtensionID, response.Status, response.Body)
 	}
 	var payload struct {
-		LanguageCode      string  `json:"language_code"`
-		Text              string  `json:"text"`
-		TranscriptionID   string  `json:"transcription_id"`
-		AudioDurationSecs float64 `json:"audio_duration_secs"`
-		Words             []struct {
+		LanguageCode        string   `json:"language_code"`
+		LanguageProbability *float64 `json:"language_probability"`
+		Text                string   `json:"text"`
+		TranscriptionID     string   `json:"transcription_id"`
+		AudioDurationSecs   float64  `json:"audio_duration_secs"`
+		Words               []struct {
 			Text      string   `json:"text"`
 			Type      string   `json:"type"`
 			Start     *float64 `json:"start"`
@@ -170,6 +171,8 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 		words = append(words, scribeWord{text: word.Text, start: word.Start, end: word.End, speaker: word.SpeakerID})
 	}
 	result := &runtimepkg.BatchTranscription{
+		// Legacy Scribe exposes the vendor language probability as confidence.
+		Confidence:        payload.LanguageProbability,
 		Text:              strings.TrimSpace(payload.Text),
 		Segments:          batchhttp.GroupWords(timeScribeWords(words), 0),
 		Language:          payload.LanguageCode,

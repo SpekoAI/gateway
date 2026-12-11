@@ -251,6 +251,7 @@ type batchTranscript struct {
 	Status          string          `json:"status"`
 	Error           string          `json:"error"`
 	Text            *string         `json:"text"`
+	Confidence      *float64        `json:"confidence"`
 	LanguageCode    string          `json:"language_code"`
 	AudioDuration   *int64          `json:"audio_duration"`
 	SpeechModelUsed json.RawMessage `json:"speech_model_used"`
@@ -271,6 +272,7 @@ type batchTranscript struct {
 func (t batchTranscript) result(body []byte) *runtimepkg.BatchTranscription {
 	result := &runtimepkg.BatchTranscription{
 		Language:          t.LanguageCode,
+		Confidence:        t.Confidence,
 		ProviderRequestID: t.ID,
 		Extensions:        batchhttp.RawExtension(batchExtensionID, body),
 	}

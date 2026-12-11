@@ -91,17 +91,36 @@ var scribeGatedOptions = map[string]func(value any) ([]scribeParam, error){
 		}
 		return []scribeParam{{"numbers_format", format}}, nil
 	},
-	// The vendor wants one form field per language and rejects a JSON array,
-	// while provider options are scalars, so the caller sends "es,fr". The
-	// vendor skips a code it does not recognize without an error, so each one
-	// must be a language scribeLanguages lists.
+	// The vendor wants one form field per language. Keep the existing scalar
+	// spelling for Gateway callers and accept the array on the file relay path.
 	"secondary_language_codes": func(value any) ([]scribeParam, error) {
-		list, _ := value.(string)
+		var codes []string
+		switch list := value.(type) {
+		case string:
+			codes = strings.Split(list, ",")
+		case []string:
+			codes = list
+		case []any:
+			for _, item := range list {
+				code, ok := item.(string)
+				if !ok {
+					return nil, errors.New("takes a list of language codes")
+				}
+				codes = append(codes, code)
+			}
+		default:
+			return nil, errors.New("takes a list of language codes")
+		}
+
+		_, scalar := value.(string)
 		var params []scribeParam
-		for _, code := range strings.Split(list, ",") {
+		for _, code := range codes {
+			if !scalar && strings.TrimSpace(code) == "" {
+				continue
+			}
 			language, supported := scribeLanguage(code)
 			if !supported {
-				return nil, fmt.Errorf("has %q, which is not a language Scribe supports; use comma-separated ISO 639-1 or 639-3 codes such as \"es,fr\"", strings.TrimSpace(code))
+				return nil, fmt.Errorf("has %q, which is not a language Scribe supports; use ISO 639-1 or 639-3 codes", strings.TrimSpace(code))
 			}
 			params = append(params, scribeParam{"secondary_language_codes", language})
 		}
@@ -118,6 +137,17 @@ func scribeFlag(value any, on scribeParam) ([]scribeParam, error) {
 		return nil, nil
 	}
 	return []scribeParam{on}, nil
+}
+
+// ValidateScribeBatchOptions applies the same model and value checks used
+// by the batch adapter, without creating or sending a provider request.
+func ValidateScribeBatchOptions(model string, options *protocol.SttOptions) error {
+	capabilities, err := scribeModelFor(model, scribeBatch)
+	if err != nil {
+		return err
+	}
+	_, err = capabilities.params(model, options)
+	return err
 }
 
 // scribeModelFor resolves a plan's model for the surface an adapter serves.

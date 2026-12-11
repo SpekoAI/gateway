@@ -1,5 +1,5 @@
-# json-mirror: openapi.json sha256:98620a778b830cfa13fad4634c33970ceb7e10136610c3a7f05aa8868a164d1f
-# yaml-body: sha256:931cf71791a4519e0a02cc01dbed0c34975853de44d00945965df1be7f3386cd
+# json-mirror: openapi.json sha256:ab1022117c0d891a185ca417c5b161ca7ee74d2e2f0ecba4aae699ef1ee00d76
+# yaml-body: sha256:1443913487d88c33cc17c5c62ae8cb078dc30c8c5c347bdc115d89e2fda125e9
 #
 # This YAML document is the hand-authored, human-readable source of the HTTP
 # contract. openapi.json is its checked-in JSON mirror: the same document,
@@ -1216,14 +1216,31 @@ components:
           type: object
           description: >-
             The vendor's OWN settings, namespaced by provider name, e.g.
-            {"deepgram": {"numerals": true}}. Values are scalars only
-            (boolean, number, or string of at most 256 characters). At most 8
+            {"deepgram": {"numerals": true}}. Values are scalars (boolean,
+            number, or string of at most 256 characters) except for the
+            Scribe v3 secondary_language_codes list, which takes up to 100
+            language tags. At most 8
             providers, each with at most 16 settings. Settings addressed to a
             provider the request does not reach are ignored by design, so
             they never narrow routing. The Router forwards only the keys the
             routed provider allow-lists and refuses the rest by name; keys it
             owns itself (model, language, encoding, sample_rate, credentials,
             and the canonical asks' own vendor spellings) are always refused.
+          properties:
+            elevenlabs:
+              type: object
+              properties:
+                secondary_language_codes:
+                  oneOf:
+                    - type: string
+                    - type: array
+                      items:
+                        type: string
+              additionalProperties:
+                oneOf:
+                  - type: boolean
+                  - type: number
+                  - type: string
           additionalProperties:
             type: object
             additionalProperties:
@@ -1242,6 +1259,11 @@ components:
       properties:
         text:
           type: string
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Provider confidence when available.
         start_ms:
           type: integer
           minimum: 0
@@ -1298,6 +1320,11 @@ components:
       properties:
         text:
           type: string
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Provider confidence when available.
         segments:
           type: array
           items:

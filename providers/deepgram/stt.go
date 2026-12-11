@@ -937,6 +937,30 @@ func transcriptData(text string, message inboundMessage, requestID string, cover
 	if coveredMS != nil {
 		data["covered_ms"] = *coveredMS
 	}
+	if len(message.Channel.Alternatives) > 0 {
+		alternative := message.Channel.Alternatives[0]
+		if alternative.Confidence != nil {
+			data["confidence"] = *alternative.Confidence
+		}
+		var words []map[string]any
+		for _, word := range alternative.Words {
+			if word.Start == nil || word.End == nil || !finiteNonNegative(*word.Start) || !finiteNonNegative(*word.End) || *word.End < *word.Start {
+				continue
+			}
+			text := word.PunctuatedWord
+			if text == "" {
+				text = word.Word
+			}
+			entry := map[string]any{"text": text, "start_ms": milliseconds(*word.Start), "end_ms": milliseconds(*word.End)}
+			if word.Confidence != nil {
+				entry["confidence"] = *word.Confidence
+			}
+			words = append(words, entry)
+		}
+		if len(words) > 0 {
+			data["words"] = words
+		}
+	}
 	return marshalData(data)
 }
 
@@ -1009,7 +1033,15 @@ type inboundMessage struct {
 	LastWordEnd         float64 `json:"last_word_end"`
 	Channel             struct {
 		Alternatives []struct {
-			Transcript *string `json:"transcript"`
+			Transcript *string  `json:"transcript"`
+			Confidence *float64 `json:"confidence"`
+			Words      []struct {
+				Word           string   `json:"word"`
+				PunctuatedWord string   `json:"punctuated_word"`
+				Start          *float64 `json:"start"`
+				End            *float64 `json:"end"`
+				Confidence     *float64 `json:"confidence"`
+			} `json:"words"`
 		} `json:"alternatives"`
 	} `json:"channel"`
 	Metadata struct {
