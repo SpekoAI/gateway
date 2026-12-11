@@ -6,6 +6,7 @@ import contextvars
 import inspect
 import time
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import wraps
@@ -530,6 +531,25 @@ class NativeInputBinding:
             self._timelines[key] = timeline
         return timeline
 
+    def _stamp_recognition_ingress(self, timeline: NativeInputTimeline) -> Callable[[], None]:
+        activity = getattr(self._session, "_activity", None)
+        recognition = getattr(activity, "_audio_recognition", None)
+        pipeline = getattr(recognition, "_stt_pipeline", None)
+        channel = getattr(pipeline, "audio_ch", None) if pipeline is not None else getattr(recognition, "_stt_ch", None)
+        if channel is None:
+            raise GatewayError("Complete-turn STT requires the recognition input queue", retryable=False)
+        original = channel.send_nowait
+
+        def push(frame: Any) -> Any:
+            return original(timeline.observe(frame) if isinstance(frame, rtc.AudioFrame) else frame)
+
+        def restore() -> None:
+            if channel.send_nowait is push:
+                channel.send_nowait = original
+
+        channel.send_nowait = push
+        return restore
+
     def attach_agent(self, agent: Any) -> NativeInputBinding:
         activity = getattr(agent, "_activity", None)
         if (
@@ -578,6 +598,11 @@ class NativeInputBinding:
                 if timeline is not None:
                     _active.set(timeline)
 
+                exclusive = timeline is not None and any(
+                    owner._complete_turn is not None for owner in binding.owners
+                )
+                restore = binding._stamp_recognition_ingress(timeline) if exclusive else None
+
                 async def observed() -> Any:
                     async for frame in audio:
                         yield (
@@ -585,6 +610,7 @@ class NativeInputBinding:
                             if timeline is not None
                             and isinstance(frame, rtc.AudioFrame)
                             and binding.owners
+                            and not exclusive
                             else frame
                         )
 
@@ -608,6 +634,8 @@ class NativeInputBinding:
                         if close is not None:
                             await close()
                     finally:
+                        if restore is not None:
+                            restore()
                         await input_audio.aclose()
                         # Generators may close from a different task. Avoid
                         # resetting its token or clearing another input scope.

@@ -481,6 +481,14 @@ What to supply:
   Silero. Without it the constructor raises `ValueError`. A VAD that reports
   probabilities must expose its `activation_threshold`.
 - `stt.bind_session(session)` before the session starts.
+  A private screening session can supply `complete_turn` for a local detector.
+  Use unfiltered terminal-drained requests with `session_stream=False`,
+  local turn taking and preemptive replies disabled. The framework
+  commits without an automatic reply. The callback receives the
+  committed canonical transcript after the native stream has consumed the
+  finals and analyzed audio through the commit attempt. Provider endpoint
+  events alone supply no callback.
+
   `bind_agent(agent)` finds the session when the first stream starts. Code
   that reads the stream itself uses `stream(manual_turns=True)`.
   `recognize()` on a complete buffer needs no binding.
