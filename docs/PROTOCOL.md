@@ -270,6 +270,22 @@ For both:
 - Every other adapter, Speechmatics and Gladia included, leaves it out.
   Absent means unknown, not 0.
 
+### Hosted STT transcript metadata
+
+Live transcript frames can carry the provider's confidence and words with
+measured start and end times. Batch results can also carry provider
+confidence. Clients validating a closed schema must use the schema that
+includes these optional properties. AsyncAPI requires both timestamps.
+A Go client decoding into the integer fields may read zero for a missing
+endpoint. The relay filters words whose provider omitted either endpoint.
+
+Munsit's cumulative turn events can repeat timings for words already
+finalized in the same turn. Deepgram Listen supplies the word timing and
+score without a per-word speaker label. Soniox supplies grouped word
+timings on diarized finals. Interim Soniox frames carry runs when labeling
+is active. The hosted Fish stream-2 path sends text without word timings.
+Smallest Pulse timings use the provider's `words` array and `word` token text.
+
 ### Speakers: ElevenLabs Scribe v3 Live
 
 On a diarized Scribe v3 Live session, `transcript.final` data has:
@@ -311,7 +327,10 @@ a top-level `speaker` when one speaker said every word.
 
 Soniox labels every token, so each `transcript.delta` attributes its whole
 hypothesis and finals are not held back for labels. A delta carries
-`speaker_runs` instead of `words`:
+`speaker_runs` for attribution and the current confidence for committed
+tokens when the session is not translating.
+
+Each speaker run has these fields.
 
 | Field | Meaning |
 | --- | --- |

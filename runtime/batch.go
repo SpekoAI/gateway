@@ -65,9 +65,11 @@ type BatchTranscribeRequest struct {
 // empty when a provider returns untimed text.
 type BatchTranscription struct {
 	// Billing preserves provider quantities separately from audio authorization.
-	Billing  *protocol.BillingReport
-	Text     string
-	Segments []BatchSegment
+	Billing *protocol.BillingReport
+	Text    string
+	// Confidence is the provider result confidence when available.
+	Confidence *float64
+	Segments   []BatchSegment
 	// Words are the provider's per-word timings, populated only when the
 	// request asked for them (SttOptions.WordTimestamps) and the provider
 	// returned them. Segments stay the coarser unit; Words never replace it.

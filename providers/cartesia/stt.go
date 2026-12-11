@@ -15,6 +15,7 @@ import (
 
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/protocol"
+	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 	"github.com/coder/websocket"
 )
@@ -443,10 +444,14 @@ func (s *sttStream) emit(event runtimepkg.ProviderEvent) error {
 }
 
 func cartesiaTranscriptData(message sttInbound) json.RawMessage {
-	return marshalData(map[string]any{
+	data := map[string]any{
 		"text": message.Text, "is_final": message.IsFinal, "audio_end_ms": millisecondsSTT(message.Duration),
 		"language": message.Language, "words": message.Words, "provider_request_id": message.RequestID,
-	})
+	}
+	if words := sttmeta.SecondsWords(message.Words); len(words) > 0 {
+		data["timed_words"] = words
+	}
+	return marshalData(data)
 }
 
 func millisecondsSTT(seconds float64) int64 { return int64(math.Round(seconds * 1_000)) }

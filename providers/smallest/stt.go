@@ -14,6 +14,7 @@ import (
 
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/protocol"
+	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 	"github.com/coder/websocket"
 )
@@ -329,14 +330,14 @@ func (s *sttStream) Close(ctx context.Context) error {
 
 // finishSilentClose handles an opened Pulse stream that accepts its control
 // writes but recognizes no speech. Pulse can leave that socket open without an
-// is_last frame; provider errors still win during the grace, then ending Events
-// lets the batch caller return the valid empty transcript.
+// is_last frame, even if an in-flight empty final was handled during the
+// grace. Provider errors still win until the grace expires.
 func (s *sttStream) finishSilentClose() {
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-		if s.closing.Load() && !s.contentSeen.Load() && !s.finalSeen.Load() {
+		if s.closing.Load() && !s.contentSeen.Load() {
 			s.cancel()
 		}
 	case <-s.ctx.Done():
@@ -409,6 +410,9 @@ func (s *sttStream) readLoop() {
 }
 
 func (s *sttStream) handleMessage(payload []byte) (bool, error) {
+	// A consumer can call Close as soon as it sees the events this frame
+	// emits. Only a frame received during Close can complete that drain.
+	closing := s.closing.Load()
 	var message sttInbound
 	if err := json.Unmarshal(payload, &message); err != nil {
 		return false, &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Smallest sent malformed transcription JSON", Retryable: true, Cause: err}
@@ -470,7 +474,7 @@ func (s *sttStream) handleMessage(payload []byte) (bool, error) {
 		s.finalSeen.Store(true)
 	}
 	// is_last is the session terminator and always accompanies is_final.
-	return message.IsLast || (message.IsFinal && s.closing.Load()), nil
+	return message.IsLast || (message.IsFinal && closing), nil
 }
 
 func (s *sttStream) emit(event runtimepkg.ProviderEvent) error {
@@ -517,14 +521,18 @@ func (s *sttStream) currentProviderRequestID() string {
 }
 
 func (s *sttStream) transcriptData(message sttInbound) json.RawMessage {
-	return marshalData(map[string]any{
+	data := map[string]any{
 		"text":                message.Transcript,
 		"is_final":            message.IsFinal,
 		"is_last":             message.IsLast,
 		"language":            message.Language,
 		"words":               message.Words,
 		"provider_request_id": s.currentProviderRequestID(),
-	})
+	}
+	if words := sttmeta.SecondsWords(message.Words); len(words) > 0 {
+		data["timed_words"] = words
+	}
+	return marshalData(data)
 }
 
 func (s *sttStream) transcriptMetadata() json.RawMessage {

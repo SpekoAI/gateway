@@ -517,6 +517,15 @@ request memory and out of durable records and logs.
   incomplete and carries the audio bytes sent as an estimate. An upload
   without `duration` leaves incomplete evidence.
 
+### Transcript metadata
+
+The relay returns optional provider confidence with transcript text, and
+timed words when the adapter has measured both ends. These fields are
+transcript content. The relay sends them with the caller's live or
+synchronous file results. The hosted relay omits confidence from durable
+asynchronous file chunks. Billing observations carry the same usage
+evidence as for plain transcripts.
+
 ### ElevenLabs Scribe transcription
 
 - Realtime sessions send the audio to the validated ElevenLabs host with the
@@ -528,7 +537,11 @@ request memory and out of durable records and logs.
   strategy when the caller asked for them.
 - Prerecorded uploads send the WAV file, model, language, keywords and the
   caller's ElevenLabs settings as form fields. On `scribe_v3` those can
-  include `numbers_format` and `secondary_language_codes`.
+  include `numbers_format` and `secondary_language_codes`. Each accepted
+  entry in the caller's secondary-language list becomes a separate field.
+  The relay validates the list and the gated values before paying for a
+  dispatch. Route resolution and the upload's synchronous-mode check are
+  separate from the gated option validation.
 - A BYOK or relay key travels in the `xi-api-key` header. A managed
   single-use token travels in the URL, which is never logged.
 - Billing observations hold an opaque operation ID, the ElevenLabs session

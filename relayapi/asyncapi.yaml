@@ -1,5 +1,5 @@
-# json-mirror: asyncapi.json sha256:db06726ac723f620f43cd7faa806e9823fbbf770b02aea589c1636d3d8e4b446
-# yaml-body: sha256:f1eb9195ef8e5546814f71357a2fe9ef79fe86ce192295443b1a507424b53477
+# json-mirror: asyncapi.json sha256:23dc89b80d40e74a5413a5806ca9cd7690623e36c16480d0fcf9355c198378e2
+# yaml-body: sha256:abc3a1ea460963971c820ca0c892c697eeec4b185a1de2c5f4fc96da566ff3f7
 #
 # This YAML document is the hand-authored, human-readable source of the
 # WebSocket contract. asyncapi.json is its checked-in JSON mirror: the same
@@ -902,6 +902,31 @@ components:
             Billable hosted tool invocations (web search) performed by a
             delegated GPT-Live backend; omitted for every other route.
       additionalProperties: false
+    TranscriptWord:
+      type: object
+      description: One word with both ends timed by the provider.
+      properties:
+        text:
+          type: string
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Provider confidence when available.
+        start_ms:
+          type: integer
+          minimum: 0
+        end_ms:
+          type: integer
+          minimum: 0
+          description: Must not precede start_ms.
+        speaker:
+          type: string
+      required:
+        - text
+        - start_ms
+        - end_ms
+      additionalProperties: false
     TranscriptSegment:
       type: object
       description: One time-aligned span of the transcript.
@@ -1372,6 +1397,16 @@ components:
             - transcript.delta
         text:
           type: string
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Provider confidence when available.
+        words:
+          type: array
+          description: Provider word timings on the session audio timeline.
+          items:
+            $ref: "#/components/schemas/TranscriptWord"
         translation:
           type: string
           description: >-
@@ -1403,6 +1438,16 @@ components:
             - transcript.final
         text:
           type: string
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Provider confidence when available.
+        words:
+          type: array
+          description: Provider word timings on the session audio timeline.
+          items:
+            $ref: "#/components/schemas/TranscriptWord"
         segments:
           type: array
           description: >-

@@ -63,7 +63,7 @@ func TestScribeV3SecondaryLanguageCodes(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name  string
-		codes string
+		codes any
 		// want is the secondary_language_codes fields the vendor receives.
 		want []string
 		// refused is the code a refusal names.
@@ -72,6 +72,8 @@ func TestScribeV3SecondaryLanguageCodes(t *testing.T) {
 		{name: "two ISO 639-1 codes", codes: "es,fr", want: []string{"spa", "fra"}},
 		{name: "an ISO 639-3 code", codes: "nor", want: []string{"nor"}},
 		{name: "regional tags and a Norwegian alias", codes: " ES-mx ,nb-NO", want: []string{"spa", "nor"}},
+		{name: "legacy array spellings", codes: []any{" ES-mx ", "tl-PH", "uz", "nb-NO", ""}, want: []string{"es", "tl", "uzb", "nor"}},
+		{name: "an unknown language in an array", codes: []any{"es", "zz"}, refused: "zz"},
 		{name: "an unknown two-letter code", codes: "zz", refused: "zz"},
 		{name: "an unknown code beside a known one", codes: "es,zz", refused: "zz"},
 	}

@@ -124,11 +124,9 @@ func sonioxFrame(tokens ...map[string]any) map[string]any {
 	return map[string]any{"tokens": list, "final_audio_proc_ms": 0, "total_audio_proc_ms": 0}
 }
 
-// A session that never asked for diarization reads exactly the bytes it read
-// before speaker labels existed. The want strings are the output of the
-// adapter before it learned to read speakers (merge base 12c8a91), including
-// pieces that lack a time, and whitespace or empty pieces that carry one.
-func TestSTTUndiarizedSessionKeepsItsExactEventBytes(t *testing.T) {
+// An undiarized session keeps its original spans with no speaker labels.
+// Confidence reflects the committed tokens already in the same hypothesis.
+func TestSTTUndiarizedSessionKeepsItsUnlabelledSpans(t *testing.T) {
 	t.Parallel()
 
 	type event struct {
@@ -161,7 +159,7 @@ func TestSTTUndiarizedSessionKeepsItsExactEventBytes(t *testing.T) {
 			},
 			want: []event{
 				{protocol.EventTranscriptDelta, `{"audio_end_ms":360,"is_final":false,"provider_request_id":"","speech_final":false,"text":"How are"}`},
-				{protocol.EventTranscriptDelta, `{"audio_end_ms":600,"audio_start_ms":120,"is_final":false,"provider_request_id":"","speech_final":false,"text":"How are you?"}`},
+				{protocol.EventTranscriptDelta, `{"audio_end_ms":600,"audio_start_ms":120,"confidence":0.75,"is_final":false,"provider_request_id":"","speech_final":false,"text":"How are you?"}`},
 				{protocol.EventTranscriptFinal, `{"audio_end_ms":600,"audio_start_ms":120,"confidence":0.75,"covered_ms":0,"is_final":true,"provider_request_id":"","speech_final":true,"text":"How are you?"}`},
 				{protocol.EventSpeechEnded, `{"audio_end_ms":640,"reason":"endpoint_detected"}`},
 			},
@@ -196,7 +194,7 @@ func TestSTTUndiarizedSessionKeepsItsExactEventBytes(t *testing.T) {
 			},
 			want: []event{
 				{protocol.EventTranscriptDelta, `{"audio_end_ms":460,"is_final":false,"provider_request_id":"","speech_final":false,"text":"We left"}`},
-				{protocol.EventTranscriptDelta, `{"audio_end_ms":720,"audio_start_ms":240,"is_final":false,"provider_request_id":"","speech_final":false,"text":"We left early"}`},
+				{protocol.EventTranscriptDelta, `{"audio_end_ms":720,"audio_start_ms":240,"confidence":1,"is_final":false,"provider_request_id":"","speech_final":false,"text":"We left early"}`},
 				{protocol.EventTranscriptFinal, `{"audio_end_ms":900,"audio_start_ms":240,"confidence":0.9166666666666666,"covered_ms":0,"is_final":true,"provider_request_id":"","speech_final":true,"text":"We left early."}`},
 				{protocol.EventSpeechEnded, `{"audio_end_ms":950,"reason":"endpoint_detected"}`},
 				{protocol.EventTranscriptFinal, `{"audio_end_ms":1200,"audio_start_ms":980,"confidence":1,"covered_ms":0,"is_final":true,"provider_request_id":"","speech_final":true,"text":"Yes"}`},

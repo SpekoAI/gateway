@@ -896,6 +896,39 @@
         },
         "additionalProperties": false
       },
+      "TranscriptWord": {
+        "type": "object",
+        "description": "One word with both ends timed by the provider.",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Provider confidence when available."
+          },
+          "start_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Must not precede start_ms."
+          },
+          "speaker": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "start_ms",
+          "end_ms"
+        ],
+        "additionalProperties": false
+      },
       "TranscriptSegment": {
         "type": "object",
         "description": "One time-aligned span of the transcript.",
@@ -1325,6 +1358,19 @@
           "text": {
             "type": "string"
           },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Provider confidence when available."
+          },
+          "words": {
+            "type": "array",
+            "description": "Provider word timings on the session audio timeline.",
+            "items": {
+              "$ref": "#/components/schemas/TranscriptWord"
+            }
+          },
           "translation": {
             "type": "string",
             "description": "The interim translation of the current span, present only on a session that asked for one. It trails text, so a delta may carry only one of the two; a delta with neither is never sent."
@@ -1355,6 +1401,19 @@
           },
           "text": {
             "type": "string"
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Provider confidence when available."
+          },
+          "words": {
+            "type": "array",
+            "description": "Provider word timings on the session audio timeline.",
+            "items": {
+              "$ref": "#/components/schemas/TranscriptWord"
+            }
           },
           "segments": {
             "type": "array",

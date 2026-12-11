@@ -17,6 +17,7 @@ import (
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/metering"
 	"github.com/SpekoAI/gateway/protocol"
+	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 	"github.com/coder/websocket"
 )
@@ -954,8 +955,19 @@ func (s *stream) transcriptData(message inboundMessage) json.RawMessage {
 		"is_final":               message.EndOfTurn,
 		"speech_final":           message.EndOfTurn,
 		"turn_order":             message.TurnOrder,
-		"end_of_turn_confidence": message.EndOfTurnConfidence,
+		"end_of_turn_confidence": 0,
 		"provider_request_id":    s.sessionID,
+	}
+	turnConfidence := sttmeta.Probability(message.EndOfTurnConfidence)
+	if turnConfidence != nil {
+		data["end_of_turn_confidence"] = *turnConfidence
+	}
+	confidence := turnConfidence
+	if !message.EndOfTurn || confidence == nil {
+		confidence = sttmeta.WordConfidence(message.Words)
+	}
+	if confidence != nil {
+		data["confidence"] = *confidence
 	}
 	if strings.TrimSpace(message.Utterance) != "" {
 		data["utterance"] = message.Utterance
@@ -1228,7 +1240,7 @@ type inboundMessage struct {
 	Utterance           string          `json:"utterance"`
 	EndOfTurn           bool            `json:"end_of_turn"`
 	TurnIsFormatted     *bool           `json:"turn_is_formatted"`
-	EndOfTurnConfidence float64         `json:"end_of_turn_confidence"`
+	EndOfTurnConfidence json.RawMessage `json:"end_of_turn_confidence"`
 	LanguageCode        string          `json:"language_code"`
 	Words               json.RawMessage `json:"words"`
 	// SpeakerLabel is the turn's dominant speaker with speaker_labels on: a

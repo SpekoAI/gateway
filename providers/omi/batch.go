@@ -21,6 +21,7 @@ import (
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/metering"
 	"github.com/SpekoAI/gateway/protocol"
+	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 )
 
@@ -566,10 +567,11 @@ func decorating(body []byte, requested batchRequest) bool {
 }
 
 type batchSegment struct {
-	Text    string          `json:"text"`
-	Start   *float64        `json:"start"`
-	End     *float64        `json:"end"`
-	Speaker json.RawMessage `json:"speaker"`
+	Confidence json.RawMessage `json:"confidence"`
+	Text       string          `json:"text"`
+	Start      *float64        `json:"start"`
+	End        *float64        `json:"end"`
+	Speaker    json.RawMessage `json:"speaker"`
 }
 
 type batchWord struct {
@@ -631,7 +633,9 @@ func parseBatchResponse(body []byte, headerRequestID string, requested batchRequ
 			result.Language = requested.language
 		}
 	}
+	var confidence sttmeta.Mean
 	for _, segment := range payload.Segments {
+		confidence.Add(segment.Confidence)
 		text := strings.TrimSpace(segment.Text)
 		if text == "" || segment.Start == nil || segment.End == nil {
 			continue
@@ -642,6 +646,7 @@ func parseBatchResponse(body []byte, headerRequestID string, requested batchRequ
 		}
 		result.Segments = append(result.Segments, converted)
 	}
+	result.Confidence = confidence.Probability()
 	// Words come back only with diarize=true, and some languages answer
 	// without them even then; that is not an error.
 	words := make([]batchhttp.Word, 0, len(payload.Words))

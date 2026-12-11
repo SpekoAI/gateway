@@ -46,11 +46,12 @@ const MaxSTTLanguageTagLength = 35
 
 // Bounds on caller input, matching the local gateway's protocol.SttOptions.
 const (
-	MaxSTTKeywords          = 100
-	MaxSTTKeywordLength     = 64
-	MaxSTTOptionProviders   = 8
-	MaxSTTOptionKeys        = 16
-	MaxSTTOptionStringValue = 256
+	MaxSTTKeywords           = 100
+	MaxSTTKeywordLength      = 64
+	MaxSTTOptionProviders    = 8
+	MaxSTTOptionKeys         = 16
+	MaxSTTOptionStringValue  = 256
+	MaxSTTSecondaryLanguages = 100
 )
 
 // reservedSTTOptionKeys are settings the relay itself owns.
@@ -127,6 +128,10 @@ func (o *STTOptions) GetKeywords() []string {
 // idempotency content hash covers the request bytes as sent, so one intent
 // must have one spelling.
 func (o *STTOptions) Validate() error {
+	return o.validate(false)
+}
+
+func (o *STTOptions) validate(file bool) error {
 	if o == nil {
 		return nil
 	}
@@ -149,14 +154,14 @@ func (o *STTOptions) Validate() error {
 		return fmt.Errorf("provider_options: may name at most %d providers", MaxSTTOptionProviders)
 	}
 	for provider, settings := range o.ProviderOptions {
-		if err := validateSTTOptionProvider(provider, settings); err != nil {
+		if err := validateSTTOptionProvider(provider, settings, file); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateSTTOptionProvider(provider string, settings map[string]any) error {
+func validateSTTOptionProvider(provider string, settings map[string]any, file bool) error {
 	if strings.TrimSpace(provider) == "" {
 		return fmt.Errorf("provider_options: names an empty provider")
 	}
@@ -176,11 +181,41 @@ func validateSTTOptionProvider(provider string, settings map[string]any) error {
 		if _, reserved := reservedSTTOptionKeys[key]; reserved {
 			return fmt.Errorf("provider_options.%s.%s: is owned by the relay and cannot be forwarded", provider, key)
 		}
+		if file && provider == "elevenlabs" && key == "secondary_language_codes" {
+			switch list := value.(type) {
+			case []any:
+				if len(list) > MaxSTTSecondaryLanguages {
+					return fmt.Errorf("secondary_language_codes: too many languages")
+				}
+				for _, item := range list {
+					code, ok := item.(string)
+					if !ok || !validSecondaryLanguageShape(code) {
+						return fmt.Errorf("secondary_language_codes: expected language tags")
+					}
+				}
+				continue
+			case []string:
+				if len(list) > MaxSTTSecondaryLanguages {
+					return fmt.Errorf("secondary_language_codes: too many languages")
+				}
+				for _, code := range list {
+					if !validSecondaryLanguageShape(code) {
+						return fmt.Errorf("secondary_language_codes: expected language tags")
+					}
+				}
+				continue
+			}
+		}
 		if err := validateSTTOptionValue(provider, key, value); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func validSecondaryLanguageShape(code string) bool {
+	return len(code) <= MaxSTTOptionStringValue && !hasControlRune(code) &&
+		(strings.TrimSpace(code) == "" || ValidSTTLanguageTag(strings.ReplaceAll(strings.TrimSpace(code), "_", "-")))
 }
 
 // validateSTTOptionValue accepts finite scalars only.

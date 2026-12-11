@@ -39,7 +39,7 @@ func TestSTTLanguageIdentificationLeavesDefaultBytesUnchanged(t *testing.T) {
 				return request
 			}, []map[string]any{sonioxFrame(token), sonioxFrame(sonioxEnd(400))}, 3)
 
-			const delta = `{"audio_end_ms":380,"audio_start_ms":120,"is_final":false,"provider_request_id":"","speech_final":false,"text":"Hello"}`
+			const delta = `{"audio_end_ms":380,"audio_start_ms":120,"confidence":1,"is_final":false,"provider_request_id":"","speech_final":false,"text":"Hello"}`
 			final := `{"audio_end_ms":380,"audio_start_ms":120,"confidence":1,"covered_ms":0,"is_final":true,"provider_request_id":"","speech_final":true,"text":"Hello"}`
 			if tc.hint == "" {
 				final = `{"audio_end_ms":380,"audio_start_ms":120,"confidence":1,"covered_ms":0,"is_final":true,"language":"en","provider_request_id":"","speech_final":true,"text":"Hello"}`

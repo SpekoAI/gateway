@@ -1008,7 +1008,11 @@ func (s *sttStream) handleTokens(message sttInboundMessage, raw json.RawMessage)
 			endMS = tailOuterEndMS
 		}
 	}
-	data := sttTranscriptFields(interim, interimTranslation, "", false, startMS, endMS, nil, s.requestID)
+	var confidence *float64
+	if !s.translating {
+		confidence = s.segment.confidence()
+	}
+	data := sttTranscriptFields(interim, interimTranslation, "", false, startMS, endMS, confidence, s.requestID)
 	if s.diarize {
 		// The hypothesis is the segment's finals so far plus the tail. The
 		// finals' runs were built as they arrived; only the tail, which
@@ -1450,6 +1454,14 @@ func (a *sttSegment) appendFinal(token sttToken) {
 	}
 }
 
+func (a *sttSegment) confidence() *float64 {
+	if a.confidenceN == 0 {
+		return nil
+	}
+	average := a.confidenceSum / float64(a.confidenceN)
+	return &average
+}
+
 // flush returns the segment's text, its majority identified language ("" when
 // none was identified), average confidence, and audio span. With outer, the
 // span covers the whole text, so it is reported only when the first piece's
@@ -1464,11 +1476,7 @@ func (a *sttSegment) flush(outer bool) (string, string, *float64, *int64, *int64
 			language, most = candidate, count
 		}
 	}
-	var confidence *float64
-	if a.confidenceN > 0 {
-		average := a.confidenceSum / float64(a.confidenceN)
-		confidence = &average
-	}
+	confidence := a.confidence()
 	startMS, endMS := a.startMS, a.endMS
 	if outer {
 		startMS, endMS = a.firstStartMS, a.lastEndMS

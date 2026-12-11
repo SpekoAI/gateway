@@ -17,6 +17,7 @@ import (
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/metering"
 	"github.com/SpekoAI/gateway/protocol"
+	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 	"github.com/coder/websocket"
 )
@@ -937,11 +938,20 @@ func transcriptData(text string, message inboundMessage, requestID string, cover
 	if coveredMS != nil {
 		data["covered_ms"] = *coveredMS
 	}
+	if len(message.Channel.Alternatives) > 0 {
+		alternative := message.Channel.Alternatives[0]
+		if confidence := sttmeta.Probability(alternative.Confidence); confidence != nil {
+			data["confidence"] = *confidence
+		}
+		if words := sttmeta.SecondsWords(alternative.Words); len(words) > 0 {
+			data["words"] = words
+		}
+	}
 	return marshalData(data)
 }
 
 func fluxTranscriptData(message inboundMessage, final bool, requestID string) json.RawMessage {
-	return marshalData(map[string]any{
+	data := map[string]any{
 		"text":                   message.Transcript,
 		"is_final":               final,
 		"speech_final":           final,
@@ -950,7 +960,11 @@ func fluxTranscriptData(message inboundMessage, final bool, requestID string) js
 		"provider_request_id":    requestID,
 		"turn_index":             message.TurnIndex,
 		"end_of_turn_confidence": message.EndOfTurnConfidence,
-	})
+	}
+	if confidence := sttmeta.WordConfidence(message.Words); confidence != nil {
+		data["confidence"] = *confidence
+	}
+	return marshalData(data)
 }
 
 func warningData(messageType string) json.RawMessage {
@@ -992,24 +1006,27 @@ func deepgramErrorMessage(description string) string {
 }
 
 type inboundMessage struct {
-	Type                string  `json:"type"`
-	Description         string  `json:"description"`
-	RequestID           string  `json:"request_id"`
-	Event               string  `json:"event"`
-	Transcript          string  `json:"transcript"`
-	TurnIndex           int     `json:"turn_index"`
-	AudioWindowStart    float64 `json:"audio_window_start"`
-	AudioWindowEnd      float64 `json:"audio_window_end"`
-	EndOfTurnConfidence float64 `json:"end_of_turn_confidence"`
-	IsFinal             bool    `json:"is_final"`
-	SpeechFinal         bool    `json:"speech_final"`
-	Start               float64 `json:"start"`
-	Duration            float64 `json:"duration"`
-	Timestamp           float64 `json:"timestamp"`
-	LastWordEnd         float64 `json:"last_word_end"`
+	Type                string          `json:"type"`
+	Description         string          `json:"description"`
+	RequestID           string          `json:"request_id"`
+	Event               string          `json:"event"`
+	Transcript          string          `json:"transcript"`
+	TurnIndex           int             `json:"turn_index"`
+	AudioWindowStart    float64         `json:"audio_window_start"`
+	AudioWindowEnd      float64         `json:"audio_window_end"`
+	EndOfTurnConfidence float64         `json:"end_of_turn_confidence"`
+	Words               json.RawMessage `json:"words"`
+	IsFinal             bool            `json:"is_final"`
+	SpeechFinal         bool            `json:"speech_final"`
+	Start               float64         `json:"start"`
+	Duration            float64         `json:"duration"`
+	Timestamp           float64         `json:"timestamp"`
+	LastWordEnd         float64         `json:"last_word_end"`
 	Channel             struct {
 		Alternatives []struct {
-			Transcript *string `json:"transcript"`
+			Transcript *string         `json:"transcript"`
+			Confidence json.RawMessage `json:"confidence"`
+			Words      json.RawMessage `json:"words"`
 		} `json:"alternatives"`
 	} `json:"channel"`
 	Metadata struct {

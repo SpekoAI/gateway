@@ -3,6 +3,7 @@ package elevenlabs
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/SpekoAI/gateway/internal/upstream"
 	billing "github.com/SpekoAI/gateway/metering"
 	"github.com/SpekoAI/gateway/protocol"
+	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 )
 
@@ -145,11 +147,12 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 		return nil, batchhttp.StatusError(batchExtensionID, response.Status, response.Body)
 	}
 	var payload struct {
-		LanguageCode      string  `json:"language_code"`
-		Text              string  `json:"text"`
-		TranscriptionID   string  `json:"transcription_id"`
-		AudioDurationSecs float64 `json:"audio_duration_secs"`
-		Words             []struct {
+		LanguageCode        string          `json:"language_code"`
+		LanguageProbability json.RawMessage `json:"language_probability"`
+		Text                string          `json:"text"`
+		TranscriptionID     string          `json:"transcription_id"`
+		AudioDurationSecs   float64         `json:"audio_duration_secs"`
+		Words               []struct {
 			Text      string   `json:"text"`
 			Type      string   `json:"type"`
 			Start     *float64 `json:"start"`
@@ -170,6 +173,8 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 		words = append(words, scribeWord{text: word.Text, start: word.Start, end: word.End, speaker: word.SpeakerID})
 	}
 	result := &runtimepkg.BatchTranscription{
+		// Legacy Scribe exposes the vendor language probability as confidence.
+		Confidence:        sttmeta.Probability(payload.LanguageProbability),
 		Text:              strings.TrimSpace(payload.Text),
 		Segments:          batchhttp.GroupWords(timeScribeWords(words), 0),
 		Language:          payload.LanguageCode,
