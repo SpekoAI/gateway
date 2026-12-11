@@ -605,7 +605,7 @@ class STT(stt.STT):
                 return
             try:
                 observer(transcript)
-            except Exception:
+            except Exception:  # noqa: BLE001 - keep observer errors and private text out of the event-loop log
                 _logger.warning("Native complete-turn observer failed")
 
         activity.on_end_of_turn = committed
