@@ -101,6 +101,9 @@ What the provider receives:
   `speechMetadata.style`, and the Gemini preview model as a prefix of the
   text in the same prompt (`<instructions>:\n"<text>"`). It is never sent
   to Speko's control plane.
+- Smallest receives the caller's optional `speed` in each Lightning TTS
+  request. Palabra receives it in `voice_options.speed` when the socket opens
+  and defaults to 1. Gateway plan requests exclude these options.
 
 ### Instance reports
 

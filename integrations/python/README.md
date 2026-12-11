@@ -179,6 +179,8 @@ own setting, from the Gateway's table (`providers/ttsoptions` `Neutral`):
 | Fish Audio | `speed`, 0.5 to 2 | none |
 | MiniMax | `speed`, 0.5 to 2 on T2A WebSocket models | none |
 | OpenAI | `speed`, 0.25 to 4 | `instructions`, not on tts-1 or tts-1-hd |
+| Palabra | `speed`, 0.5 to 2 | none |
+| Smallest | `speed`, 0.5 to 2 | none |
 | Gemini | none | `instructions`: the 3.8 models take them as the speech style, the preview as a prefix |
 
 A speed outside the range, zero or below included, becomes the nearest the
