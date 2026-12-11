@@ -3,11 +3,13 @@ package deepgram
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,144 @@ import (
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 	"github.com/coder/websocket"
 )
+
+func TestListenLivenessEndsBeforeBlockedTerminalDelivery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	server := newListenServer(t, func(_ context.Context, _ *http.Request, conn *websocket.Conn) {
+		for _, frame := range []map[string]any{
+			{"type": "SpeechStarted", "timestamp": 0.25},
+			{"type": "Results", "channel": map[string]any{"alternatives": []map[string]any{{"transcript": "queued"}}}},
+			{"type": "Error", "description": "stream ended"},
+		} {
+			if err := writeJSON(ctx, conn, frame); err != nil {
+				t.Errorf("write vendor event: %v", err)
+				return
+			}
+		}
+	})
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.EventBuffer = 1
+	adapter, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := adapter.Open(ctx, adapterRequest(server.URL, protocol.RequestOptions{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.(runtimepkg.AbortingProviderStream).Abort(ctx)
+	liveness := provider.(runtimepkg.STTLivenessProviderStream).STTLiveness()
+	select {
+	case <-ctx.Done():
+		t.Fatal("terminal proof waited on the output queue")
+	case <-liveness.Done():
+	}
+	if err := liveness.Probe(ctx); !errors.Is(err, runtimepkg.ErrSessionClosed) {
+		t.Fatalf("ended provider satisfied the probe: %v", err)
+	}
+	events := provider.Events()
+	if first := <-events; first.Type != protocol.EventSpeechStarted {
+		t.Fatalf("expected the buffered speech event, got %+v", first)
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal("the buffered transcript was not forwarded")
+	case result := <-events:
+		if result.Type != protocol.EventTranscriptDelta {
+			t.Fatalf("expected the buffered transcript, got %+v", result)
+		}
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal("terminal event did not follow the buffered output")
+	case ended := <-events:
+		if ended.Err == nil {
+			t.Fatalf("expected the provider error, got %+v", ended)
+		}
+	}
+}
+
+type sttProbeTestContext struct {
+	context.Context
+	started chan struct{}
+	once    sync.Once
+}
+
+func (c *sttProbeTestContext) Err() error {
+	c.once.Do(func() { close(c.started) })
+	return c.Context.Err()
+}
+
+func TestListenFreshResultCanProveLivenessWithoutConsumingEvents(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	publish := make(chan struct{})
+	server := newListenServer(t, func(_ context.Context, _ *http.Request, conn *websocket.Conn) {
+		select {
+		case <-publish:
+		case <-ctx.Done():
+			return
+		}
+		if err := writeJSON(ctx, conn, map[string]any{
+			"type": "Results", "channel": map[string]any{"alternatives": []map[string]any{{"transcript": ""}}},
+		}); err != nil {
+			t.Errorf("send valid silence result: %v", err)
+		}
+		<-ctx.Done()
+	})
+	defer server.Close()
+	adapter, err := New(testConfig(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := adapter.Open(ctx, adapterRequest(server.URL, protocol.RequestOptions{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.(runtimepkg.AbortingProviderStream).Abort(ctx)
+	liveness := provider.(runtimepkg.STTLivenessProviderStream).STTLiveness()
+	probeCtx := &sttProbeTestContext{Context: ctx, started: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { result <- liveness.Probe(probeCtx) }()
+	select {
+	case <-ctx.Done():
+		t.Fatal("probe did not start")
+	case <-probeCtx.started:
+		close(publish)
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("a fresh provider result did not satisfy the probe: %v", err)
+	}
+}
+
+func TestListenMalformedPositiveEnvelopeSealsLiveness(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		wire string
+	}{
+		{"null envelope", `null`},
+		{"missing channel", `{"type":"Results"}`},
+		{"empty alternatives", `{"type":"Results","channel":{"alternatives":[]}}`},
+		{"null first alternative", `{"type":"Results","channel":{"alternatives":[null]}}`},
+		{"missing first transcript", `{"type":"Results","channel":{"alternatives":[{},{"transcript":"later"}]}}`},
+		{"null first transcript", `{"type":"Results","channel":{"alternatives":[{"transcript":null}]}}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			provider := &stream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 1)}
+			if err := provider.handleMessage([]byte(test.wire), time.Now()); err != nil {
+				t.Fatalf("existing output handling changed: %v", err)
+			}
+			select {
+			case <-provider.STTLiveness().Done():
+			default:
+				t.Fatal("malformed envelope did not fence pickup proof")
+			}
+		})
+	}
+}
 
 func TestAdapterUsesDeepgramWireContractAndMapsEvents(t *testing.T) {
 	t.Parallel()

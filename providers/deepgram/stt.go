@@ -23,9 +23,9 @@ import (
 
 const (
 	// AdapterID is the identifier returned by a Deepgram STT session plan.
-	AdapterID        = "deepgram.stt.v1"
-	extensionID      = "deepgram.com/v1"
-	fluxExtensionID  = "deepgram.com/v2"
+	AdapterID                = "deepgram.stt.v1"
+	extensionID              = "deepgram.com/v1"
+	fluxExtensionID          = "deepgram.com/v2"
 	officialAPIHost          = "api.deepgram.com"
 	fluxEnglishModel         = "flux-general-en"
 	fluxMultilingual         = "flux-general-multi"
@@ -320,10 +320,11 @@ func deepgramEncoding(encoding string) (string, error) {
 }
 
 type stream struct {
-	conn   *websocket.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
-	events chan runtimepkg.ProviderEvent
+	conn     *websocket.Conn
+	ctx      context.Context
+	cancel   context.CancelFunc
+	events   chan runtimepkg.ProviderEvent
+	liveness runtimepkg.STTLiveness
 
 	writeMu           sync.Mutex
 	gracefulOnce      sync.Once
@@ -362,6 +363,8 @@ type stream struct {
 }
 
 func (s *stream) Events() <-chan runtimepkg.ProviderEvent { return s.events }
+
+func (s *stream) STTLiveness() *runtimepkg.STTLiveness { return &s.liveness }
 
 func (s *stream) WriteAudio(ctx context.Context, audio []byte) error {
 	if len(audio) == 0 {
@@ -408,6 +411,7 @@ func (s *stream) Cancel(ctx context.Context) error {
 func (s *stream) Abort(context.Context) error { return s.abort() }
 
 func (s *stream) Close(ctx context.Context) error {
+	s.liveness.End()
 	s.gracefulOnce.Do(func() {
 		s.closed.Store(true)
 		s.writeMu.Lock()
@@ -423,6 +427,7 @@ func (s *stream) Close(ctx context.Context) error {
 }
 
 func (s *stream) abort() error {
+	s.liveness.End()
 	s.abortOnce.Do(func() {
 		s.cancel()
 		if err := s.conn.CloseNow(); err != nil && s.closeErr == nil {
@@ -503,9 +508,12 @@ func writeControl(ctx context.Context, conn *websocket.Conn, value any) error {
 func (s *stream) readLoop() {
 	defer s.cancel()
 	defer close(s.events)
+	defer s.liveness.End()
 	for {
 		messageType, payload, err := s.conn.Read(s.ctx)
+		receivedAt := time.Now()
 		if err != nil {
+			s.liveness.End()
 			if !s.closed.Load() && !isNormalClose(err) && s.ctx.Err() == nil {
 				s.emit(runtimepkg.ProviderEvent{Err: &runtimepkg.ProviderError{
 					Code:      "provider_unavailable",
@@ -519,14 +527,15 @@ func (s *stream) readLoop() {
 		if messageType != websocket.MessageText {
 			continue
 		}
-		if err := s.handleMessage(payload); err != nil {
+		if err := s.handleMessage(payload, receivedAt); err != nil {
+			s.liveness.End()
 			s.emit(runtimepkg.ProviderEvent{Err: err})
 			return
 		}
 	}
 }
 
-func (s *stream) handleMessage(payload []byte) error {
+func (s *stream) handleMessage(payload []byte, receivedAt time.Time) error {
 	var message inboundMessage
 	if err := json.Unmarshal(payload, &message); err != nil {
 		return &runtimepkg.ProviderError{
@@ -536,9 +545,20 @@ func (s *stream) handleMessage(payload []byte) error {
 			Cause:     err,
 		}
 	}
+	// A terminal envelope seals the probe before any output is offered.
+	if message.Type == "" || message.Type == "Error" || (!s.flux && message.Type == "Metadata") {
+		s.liveness.End()
+	}
 	raw := json.RawMessage(append([]byte(nil), payload...))
 	if s.flux {
-		return s.handleFluxMessage(message, raw)
+		err := s.handleFluxMessage(message, raw)
+		if err == nil && message.Type == "TurnInfo" && message.AudioWindowEnd > 0 {
+			switch message.Event {
+			case "StartOfTurn", "Update", "EndOfTurn", "EagerEndOfTurn", "TurnResumed":
+				s.liveness.Observe(receivedAt)
+			}
+		}
+		return err
 	}
 	switch message.Type {
 	case "Metadata":
@@ -569,7 +589,17 @@ func (s *stream) handleMessage(payload []byte) error {
 			Extensions: extension(raw),
 		})
 	case "Results":
-		return s.emitResults(message, raw)
+		alternatives := message.Channel.Alternatives
+		// An explicit empty transcript is a valid silence result.
+		valid := len(alternatives) > 0 && alternatives[0].Transcript != nil
+		if !valid {
+			s.liveness.End()
+		}
+		err := s.emitResults(message, raw)
+		if valid && err == nil {
+			s.liveness.Observe(receivedAt)
+		}
+		return err
 	case "Error":
 		return &runtimepkg.ProviderError{
 			Code:       "provider_unavailable",
@@ -688,8 +718,8 @@ func (s *stream) emitResults(message inboundMessage, raw json.RawMessage) error 
 	// advances before the empty result is dropped.
 	s.extendCovered(message, raw)
 	transcript := ""
-	if len(message.Channel.Alternatives) > 0 {
-		transcript = message.Channel.Alternatives[0].Transcript
+	if alternatives := message.Channel.Alternatives; len(alternatives) > 0 && alternatives[0].Transcript != nil {
+		transcript = *alternatives[0].Transcript
 	}
 	if transcript == "" {
 		return nil
@@ -809,6 +839,16 @@ func (s *stream) covered(message inboundMessage) *int64 {
 }
 
 func (s *stream) emit(event runtimepkg.ProviderEvent) error {
+	select {
+	case s.events <- event:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	default:
+		// The reader cannot know what arrived while this send was blocked.
+		// Preserve the event for the caller and retire only the optional proof.
+		s.liveness.End()
+	}
 	select {
 	case s.events <- event:
 		return nil
@@ -969,7 +1009,7 @@ type inboundMessage struct {
 	LastWordEnd         float64 `json:"last_word_end"`
 	Channel             struct {
 		Alternatives []struct {
-			Transcript string `json:"transcript"`
+			Transcript *string `json:"transcript"`
 		} `json:"alternatives"`
 	} `json:"channel"`
 	Metadata struct {
