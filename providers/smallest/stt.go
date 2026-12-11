@@ -14,6 +14,7 @@ import (
 
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/protocol"
+	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 	"github.com/coder/websocket"
 )
@@ -517,14 +518,18 @@ func (s *sttStream) currentProviderRequestID() string {
 }
 
 func (s *sttStream) transcriptData(message sttInbound) json.RawMessage {
-	return marshalData(map[string]any{
+	data := map[string]any{
 		"text":                message.Transcript,
 		"is_final":            message.IsFinal,
 		"is_last":             message.IsLast,
 		"language":            message.Language,
 		"words":               message.Words,
 		"provider_request_id": s.currentProviderRequestID(),
-	})
+	}
+	if words := sttmeta.SecondsWords(message.Words); len(words) > 0 {
+		data["timed_words"] = words
+	}
+	return marshalData(data)
 }
 
 func (s *sttStream) transcriptMetadata() json.RawMessage {

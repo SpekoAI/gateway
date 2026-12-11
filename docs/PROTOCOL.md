@@ -311,7 +311,12 @@ a top-level `speaker` when one speaker said every word.
 
 Soniox labels every token, so each `transcript.delta` attributes its whole
 hypothesis and finals are not held back for labels. A delta carries
-`speaker_runs` instead of `words`:
+`speaker_runs` for attribution. On diarized streams, both deltas and finals
+can also carry `timed_words`, the provider's ungrouped timed pieces with
+word confidence when available. These preserve the measured timing for
+the hosted relay's LiveKit clients.
+
+Each speaker run has these fields.
 
 | Field | Meaning |
 | --- | --- |
