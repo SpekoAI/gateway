@@ -467,7 +467,8 @@ llm_client = RelayLLMClient(**connection)
 
 What to supply:
 
-- A concrete `provider` and `model`. `"auto"` is refused.
+- A concrete `provider` and `model`. For TTS, Palabra names its fixed model
+  `"auto"`. Other uses of `"auto"` are refused.
 - `credential_source="managed"`.
 - `voice=""` for TTS when Speko has configured the session's voice.
 - A session ID of 1 to 200 characters: a letter or digit, then letters,
