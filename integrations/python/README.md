@@ -83,6 +83,10 @@ session = AgentSession(
 
 ### STT options
 
+Native STT drops late audio frames after its input ends. On normal end of input, queued audio drains.
+A local input failure, such as a full backlog or an invalid input timeline, can end recognition with
+queued audio still pending.
+
 ```python
 stt = STT(
     provider="deepgram",             # pin provider and model when an option is required
@@ -467,7 +471,8 @@ llm_client = RelayLLMClient(**connection)
 
 What to supply:
 
-- A concrete `provider` and `model`. `"auto"` is refused.
+- A concrete `provider` and `model`. For TTS, Palabra names its fixed model
+  `"auto"`. Other uses of `"auto"` are refused.
 - `credential_source="managed"`.
 - `voice=""` for TTS when Speko has configured the session's voice.
 - A session ID of 1 to 200 characters: a letter or digit, then letters,
