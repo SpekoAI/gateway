@@ -489,6 +489,12 @@ What to supply:
   the relay's cell, such as a model recovery probe's. The key is 1 to 256
   visible ASCII characters, which the relay and the native Gateway socket
   both take; any other is `ValueError` before anything is sent.
+- `RelayError.http_status` carries the HTTP status when the relay rejected
+  the HTTP request. In-band stream errors and transport failures leave it unset.
+  On an LLM stream's HTTP 401, the SDK preserves the response's
+  `Speko-Request-ID` when the error body omits the id.
+  Limits. The redirect guard can reject before the SDK captures the status.
+  An ordinary LLM rejection with undecodable text can surface a decoding error.
 
 Commit answers (STT):
 

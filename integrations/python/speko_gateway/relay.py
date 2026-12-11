@@ -169,12 +169,14 @@ class RelayError(RuntimeError):
         retryable: bool = False,
         request_id: str = "",
         incomplete_stream: bool = False,
+        http_status: int | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = retryable
         self.request_id = request_id
         self.incomplete_stream = incomplete_stream
+        self.http_status = http_status
 
 
 JSONValue = str | int | float | bool | None | list["JSONValue"] | dict[str, "JSONValue"]
@@ -586,6 +588,7 @@ class RelayLLMClient:
                 code=error.code,
                 request_id=error.request_id,
                 retryable=False,
+                http_status=error.http_status,
             ) from None
         except (aiohttp.ClientError, OSError, TimeoutError, asyncio.TimeoutError):
             if not self._native_socket:
@@ -628,7 +631,10 @@ class RelayLLMClient:
             f"{self._base_url}/v1/llm/responses", json=body, headers=headers
         ) as response:
             if response.status != 200:
-                raise _envelope_error(response.status, await _decode_json(response))
+                failure = _envelope_error(response.status, await _decode_json(response))
+                if response.status == 401 and not failure.request_id:
+                    failure.request_id = _response_request_id(response)
+                raise failure
             _report_llm_leg(response)
             request_id = _response_request_id(response)
             terminal = False
@@ -907,6 +913,7 @@ async def _registered_rejection(response: aiohttp.ClientResponse) -> RelayError:
         return RelayError(
             f"Router rejected request (HTTP {response.status})",
             retryable=response.status >= 500,
+            http_status=response.status,
         )
     return _envelope_error(response.status, decoded)
 
@@ -942,12 +949,14 @@ def _envelope_error(status: int, body: dict[str, Any]) -> RelayError:
         return RelayError(
             f"Router rejected request (HTTP {status})",
             retryable=status >= 500,
+            http_status=status,
         )
     return RelayError(
         f"Router rejected request ({error.get('code', '')}, HTTP {status})",
         code=str(error.get("code", "")),
         retryable=bool(error.get("retryable", status >= 500)),
         request_id=str(error.get("request_id", "")),
+        http_status=status,
     )
 
 
