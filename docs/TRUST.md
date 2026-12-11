@@ -147,7 +147,10 @@ control-plane round trip before the provider socket opens.
 
 ### Relay plans (revision 5)
 
-The hosted Speko Router uses a second, isolated plan family.
+The hosted Speko Router uses a second, isolated plan family. A native
+Python SDK Palabra TTS stream sends the explicit route `palabra:auto`
+and any configured provider speed in `session.configure`. The relay
+must confirm the requested route before the SDK uses the stream.
 
 - Relay plans are compact JWS with protected-header typ
   `speko.relay-plan+jws` and audience `speko-relay`.

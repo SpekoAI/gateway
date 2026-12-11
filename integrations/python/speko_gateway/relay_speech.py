@@ -297,10 +297,14 @@ class RelaySpeechClient:
         ):
             raise ValueError("The speech request belongs to another platform session")
         provider, model = request.get("provider"), request.get("model")
+        fixed_palabra_tts = config.kind == "tts" and provider == "palabra" and model == "auto"
         if (
             not isinstance(provider, str)
             or not isinstance(model, str)
-            or (not provider or provider == "auto" or not model or model == "auto")
+            or not provider
+            or provider == "auto"
+            or not model
+            or (model == "auto" and not fixed_palabra_tts)
         ):
             raise ValueError(
                 "Native relay speech requires a concrete provider and model"

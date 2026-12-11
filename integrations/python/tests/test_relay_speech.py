@@ -207,6 +207,42 @@ async def test_tts_cancel_is_native_and_cannot_reset_the_session_text_limit():
     ]
 
 
+@pytest.mark.parametrize("speed", [None, 1.25])
+async def test_native_palabra_speech_names_its_fixed_model_and_keeps_speed(speed):
+    seen = []
+    route = {"provider": "palabra", "model": "auto"}
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        seen.append(await ws.receive_json())
+        await ws.send_json({"type": "session.ready", "request_id": "request-fixture", "route": route})
+        async for message in ws:
+            if json.loads(message.data)["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin
+        )
+        try:
+            cfg = config("tts")
+            cfg.request.update(route)
+            if speed is not None:
+                cfg.request["tts"] = {"provider_options": {"palabra": {"speed": speed}}}
+            stream = await client.open(cfg)
+            await stream.finish()
+        finally:
+            await client.aclose()
+    assert len(seen) == 1
+    assert seen[0]["routing"] == {"mode": "explicit", **route}
+    assert seen[0].get("options") == (
+        None if speed is None else {"provider_options": {"palabra": {"speed": speed}}}
+    )
+
+
 async def test_native_speech_refuses_byok_or_auto_routes_before_network_io():
     seen = []
 
@@ -229,6 +265,11 @@ async def test_native_speech_refuses_byok_or_auto_routes_before_network_io():
             cfg.request["provider"] = "auto"
             with pytest.raises(ValueError, match="concrete"):
                 await client.open(cfg)
+            for kind, provider in [("stt", "palabra"), ("tts", "fixture")]:
+                cfg = config(kind)
+                cfg.request.update(provider=provider, model="auto")
+                with pytest.raises(ValueError, match="concrete"):
+                    await client.open(cfg)
             cfg = config()
             cfg.request["client_session_id"] = str(uuid.uuid4())
             with pytest.raises(ValueError, match="another platform session"):
