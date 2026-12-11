@@ -330,14 +330,14 @@ func (s *sttStream) Close(ctx context.Context) error {
 
 // finishSilentClose handles an opened Pulse stream that accepts its control
 // writes but recognizes no speech. Pulse can leave that socket open without an
-// is_last frame; provider errors still win during the grace, then ending Events
-// lets the batch caller return the valid empty transcript.
+// is_last frame, even if an in-flight empty final was handled during the
+// grace. Provider errors still win until the grace expires.
 func (s *sttStream) finishSilentClose() {
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-		if s.closing.Load() && !s.contentSeen.Load() && !s.finalSeen.Load() {
+		if s.closing.Load() && !s.contentSeen.Load() {
 			s.cancel()
 		}
 	case <-s.ctx.Done():

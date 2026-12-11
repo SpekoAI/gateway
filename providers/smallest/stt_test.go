@@ -248,16 +248,28 @@ func TestSTTCommittedFinalTerminatesAfterClose(t *testing.T) {
 
 func TestSTTSilentSessionEventuallyCloses(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stream := &sttStream{ctx: ctx, cancel: cancel}
-	stream.closing.Store(true)
-	go stream.finishSilentClose()
+	for _, test := range []struct {
+		name           string
+		emptyFinalSeen bool
+	}{
+		{name: "no final"},
+		{name: "in-flight empty final", emptyFinalSeen: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stream := &sttStream{ctx: ctx, cancel: cancel}
+			stream.closing.Store(true)
+			stream.finalSeen.Store(test.emptyFinalSeen)
+			go stream.finishSilentClose()
 
-	select {
-	case <-ctx.Done():
-	case <-time.After(3 * time.Second):
-		t.Fatal("silent Smallest session did not close after its grace period")
+			select {
+			case <-ctx.Done():
+			case <-time.After(3 * time.Second):
+				t.Fatal("silent Smallest session did not close after its grace period")
+			}
+		})
 	}
 }
 
