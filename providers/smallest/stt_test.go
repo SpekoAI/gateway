@@ -112,11 +112,17 @@ func TestSTTAdapterHandshakeAudioAndTranscriptStream(t *testing.T) {
 		t.Fatalf("delta = %+v, err=%v (an empty interim must not have been emitted)", delta, err)
 	}
 	var final struct {
-		Text              string          `json:"text"`
-		IsFinal           bool            `json:"is_final"`
-		Language          string          `json:"language"`
-		Words             json.RawMessage `json:"words"`
-		ProviderRequestID string          `json:"provider_request_id"`
+		Text       string          `json:"text"`
+		IsFinal    bool            `json:"is_final"`
+		Language   string          `json:"language"`
+		Words      json.RawMessage `json:"words"`
+		TimedWords []struct {
+			Text       string   `json:"text"`
+			StartMS    int64    `json:"start_ms"`
+			EndMS      int64    `json:"end_ms"`
+			Confidence *float64 `json:"confidence"`
+		} `json:"timed_words"`
+		ProviderRequestID string `json:"provider_request_id"`
 	}
 	if err := json.Unmarshal(events[3].Data, &final); err != nil {
 		t.Fatalf("final data: %v", err)
@@ -128,6 +134,12 @@ func TestSTTAdapterHandshakeAudioAndTranscriptStream(t *testing.T) {
 	// so losing them is a silent capability regression.
 	if !strings.Contains(string(final.Words), `"hello"`) {
 		t.Fatalf("final words = %s, want the per-word array preserved", final.Words)
+	}
+	if len(final.TimedWords) != 1 {
+		t.Fatalf("normalized word timing = %+v", final.TimedWords)
+	}
+	if word := final.TimedWords[0]; word.Text != "hello" || word.StartMS != 0 || word.EndMS != 300 || word.Confidence == nil || *word.Confidence != 0.9 {
+		t.Fatalf("normalized word = %+v", word)
 	}
 	if events[3].Extensions[extensionID] == nil {
 		t.Fatal("final transcript dropped the raw Smallest payload extension")

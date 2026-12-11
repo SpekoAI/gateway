@@ -410,6 +410,9 @@ func (s *sttStream) readLoop() {
 }
 
 func (s *sttStream) handleMessage(payload []byte) (bool, error) {
+	// A consumer can call Close as soon as it sees the events this frame
+	// emits. Only a frame received during Close can complete that drain.
+	closing := s.closing.Load()
 	var message sttInbound
 	if err := json.Unmarshal(payload, &message); err != nil {
 		return false, &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Smallest sent malformed transcription JSON", Retryable: true, Cause: err}
@@ -471,7 +474,7 @@ func (s *sttStream) handleMessage(payload []byte) (bool, error) {
 		s.finalSeen.Store(true)
 	}
 	// is_last is the session terminator and always accompanies is_final.
-	return message.IsLast || (message.IsFinal && s.closing.Load()), nil
+	return message.IsLast || (message.IsFinal && closing), nil
 }
 
 func (s *sttStream) emit(event runtimepkg.ProviderEvent) error {
