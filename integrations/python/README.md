@@ -491,6 +491,8 @@ What to supply:
   both take; any other is `ValueError` before anything is sent.
 - `RelayError.http_status` carries the HTTP status when the relay rejected
   the HTTP request. In-band stream errors and transport failures leave it unset.
+  Limits. The redirect guard can reject before the SDK captures the status.
+  An ordinary LLM rejection with undecodable text can surface a decoding error.
 
 Commit answers (STT):
 
