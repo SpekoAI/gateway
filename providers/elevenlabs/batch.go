@@ -3,6 +3,7 @@ package elevenlabs
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
