@@ -65,7 +65,11 @@ func (s *ttsStream) billingSnapshot(complete bool) *protocol.BillingObservation 
 
 // batchBilling reads the Interactions usage block into the two dimensions
 // Google invoices for gemini-3.5-transcribe: input AUDIO tokens ($2 per M) and
-// output TEXT tokens ($12 per M). Measured live 2026-11-25 on a 7.9 s clip:
+// output TEXT tokens ($12 per M). gemini-transcribe-1 bills the same two
+// dimensions at $1.25 and $7.50 per M (pricing page, read 2026-12-12); the
+// prices live in the relay's schedule, keyed by the model this observation
+// names, so both ids report the same quantities here. Measured live 2026-11-25
+// on a 7.9 s clip:
 //
 //	{"total_input_tokens":199,"input_tokens_by_modality":[{"modality":"text",
 //	 "tokens":1},{"modality":"audio","tokens":198}],"total_output_tokens":29,

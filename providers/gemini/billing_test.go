@@ -61,6 +61,12 @@ func TestBatchBillingReportsAudioInputAndTextOutputTokens(t *testing.T) {
 		t.Fatalf("quantities = %v, want 198 audio input and 29 output tokens in millis", o.Quantities)
 	}
 
+	// gemini-transcribe-1 reports the same usage block; only the model the
+	// observation names (and so the schedule that prices it) changes.
+	if o := batchBilling(BatchModelTranscribe1, "interaction-2", []byte(measured)); !o.Complete || o.Model != BatchModelTranscribe1 || o.Quantities["input_audio_tokens"] != 198_000 || o.Quantities["output_tokens"] != 29_000 {
+		t.Fatalf("gemini-transcribe-1 observation = %+v", o)
+	}
+
 	silence := `{"total_input_tokens":751,"input_tokens_by_modality":[{"modality":"audio","tokens":750}],"total_output_tokens":0}`
 	if o := batchBilling(BatchModel, "i", []byte(silence)); !o.Complete || o.Quantities["output_tokens"] != 0 || o.Quantities["input_audio_tokens"] != 750_000 {
 		t.Fatalf("silence observation = %+v", o)

@@ -1,6 +1,7 @@
 // Package gemini is the relay's integration for Google's AI Studio speech
-// surface: the Gemini 3.5 Transcribe family (speech-to-text, live and
-// prerecorded) and Gemini Flash speech generation (text-to-speech), on
+// surface: the Gemini Transcribe family (speech-to-text, live and
+// prerecorded: gemini-3.5-transcribe-live / gemini-3.5-transcribe and their
+// stable successors gemini-transcribe-live-1 / gemini-transcribe-1) and Gemini Flash speech generation (text-to-speech), on
 // provider "gemini": the AI Studio generative surface, a global endpoint
 // authenticated with a raw API key in x-goog-api-key. Provider "google" is a
 // separate key; it once carried Cloud Speech V2 and Cloud Text-to-Speech

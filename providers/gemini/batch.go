@@ -30,6 +30,11 @@ const (
 	// BatchModel is the model id the interactions endpoint serves. It differs
 	// from the catalog's customer-facing row id, which names the live socket.
 	BatchModel = "gemini-3.5-transcribe"
+	// BatchModelTranscribe1 is the stable successor (December 2026). It takes
+	// the same Interactions request and returns the same steps[].content[]
+	// shape; the response's model field names it. Its live twin is
+	// gemini-transcribe-live-1.
+	BatchModelTranscribe1 = "gemini-transcribe-1"
 
 	// batchRequestCeilingBytes is the documented ceiling on a whole inline
 	// request ("under 20MB total request size"). It bounds the BASE64 payload,
@@ -65,12 +70,13 @@ const (
 	maxRepairedWordMS int64 = 1500
 )
 
-// batchModels are the model ids this endpoint serves. The live-only id is
-// absent on purpose: gemini-3.5-transcribe-live is a Live API socket and has
-// no Interactions counterpart, so routing it here would bill a request the
-// service refuses.
+// batchModels are the model ids this endpoint serves. The live-only ids are
+// absent on purpose: gemini-3.5-transcribe-live and gemini-transcribe-live-1
+// are Live API sockets with no Interactions counterpart, so routing them here
+// would bill a request the service refuses.
 var batchModels = map[string]struct{}{
-	BatchModel: {},
+	BatchModel:            {},
+	BatchModelTranscribe1: {},
 }
 
 // BatchConfig controls local transport limits for the Interactions adapter.

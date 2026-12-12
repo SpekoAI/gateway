@@ -707,3 +707,43 @@ func TestBatchReportsTheInteractionUsageAsBilling(t *testing.T) {
 		t.Fatalf("bare response: err=%v billing=%+v", err, result.Billing)
 	}
 }
+
+// gemini-transcribe-1 is the stable successor to gemini-3.5-transcribe on the
+// same Interactions request. The REST response names the served model and
+// carries the transcript only in steps[].content[].text (no output_text).
+func TestBatchServesGeminiTranscribe1(t *testing.T) {
+	t.Parallel()
+	server, captured := newFakeInteractions(t, http.StatusOK, `{"id":"interactions/t1","status":"completed","model":"gemini-transcribe-1","object":"interaction","usage":{"total_input_tokens":199,"input_tokens_by_modality":[{"modality":"text","tokens":1},{"modality":"audio","tokens":198}],"total_output_tokens":29,"total_thought_tokens":0},"steps":[{"type":"user_input","content":[{"type":"audio"}]},{"type":"model_output","content":[{"type":"text","text":"the whole transcript"}]}]}`)
+	request := batchRequest(server.URL, []byte("RIFFwav-bytes"))
+	request.Plan.Route.Model = BatchModelTranscribe1
+
+	result, err := newBatchAdapter(t, server).Transcribe(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Transcribe: %v", err)
+	}
+	if captured.body["model"] != "gemini-transcribe-1" {
+		t.Fatalf("model = %v", captured.body["model"])
+	}
+	if result.Text != "the whole transcript" {
+		t.Fatalf("Text = %q", result.Text)
+	}
+	if result.Billing == nil || !result.Billing.Complete || len(result.Billing.Operations) != 1 {
+		t.Fatalf("Billing = %+v", result.Billing)
+	}
+	// The observation names the new model, so the relay prices it on the
+	// gemini-transcribe-1 schedule rather than the 3.5 one.
+	op := result.Billing.Operations[0]
+	if op.Model != BatchModelTranscribe1 || op.Mode != "batch" || op.Quantities["input_audio_tokens"] != 198_000 || op.Quantities["output_tokens"] != 29_000 {
+		t.Fatalf("operation = %+v", op)
+	}
+}
+
+func TestBatchRefusesTranscribeLive1(t *testing.T) {
+	t.Parallel()
+	server, _ := newFakeInteractions(t, http.StatusOK, `{"id":"i1","output_text":"x"}`)
+	request := batchRequest(server.URL, []byte("wav"))
+	request.Plan.Route.Model = "gemini-transcribe-live-1"
+	if _, err := newBatchAdapter(t, server).Transcribe(context.Background(), request); err == nil {
+		t.Fatal("accepted the live-only gemini-transcribe-live-1 on the interactions endpoint")
+	}
+}

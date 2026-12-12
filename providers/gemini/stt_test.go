@@ -468,3 +468,39 @@ func TestProviderCloseStatusReadByCloseHandshakeIsAFailure(t *testing.T) {
 		t.Fatalf("terminal error = %v, want the provider's internal error", s.TerminalError())
 	}
 }
+
+// gemini-transcribe-live-1 is the stable successor to the 3.5 live id on the
+// same BidiGenerateContent protocol: the adapter sends the setup with the new
+// model name and reads the transcript exactly as it does for 3.5.
+func TestTranscribeServesGeminiTranscribeLive1(t *testing.T) {
+	t.Parallel()
+	fake := newFakeTranscribe(t,
+		`{"serverContent":{"inputTranscription":{"text":"hello "}}}`,
+		`{"serverContent":{"inputTranscription":{"text":"world"}}}`,
+		`{"serverContent":{"turnComplete":true}}`,
+	)
+	request := transcribeRequest(fake.endpoint())
+	request.Plan.Route.Model = "gemini-transcribe-live-1"
+	stream, ctx := openTranscribe(t, fake, request)
+
+	if err := stream.WriteAudio(ctx, []byte("caller-pcm")); err != nil {
+		t.Fatalf("WriteAudio: %v", err)
+	}
+	if err := stream.CommitAudio(ctx); err != nil {
+		t.Fatalf("CommitAudio: %v", err)
+	}
+	events := expectEvents(t, stream, ctx, []protocol.EventType{
+		protocol.EventSessionReady,
+		protocol.EventTranscriptDelta, protocol.EventTranscriptDelta,
+		protocol.EventTranscriptFinal,
+	})
+	if text := eventText(t, events[3]); text != "hello world" {
+		t.Fatalf("final = %q, want the joined turn", text)
+	}
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.setup["model"] != "models/gemini-transcribe-live-1" {
+		t.Fatalf("setup model = %v", fake.setup["model"])
+	}
+}
