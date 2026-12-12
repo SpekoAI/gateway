@@ -504,3 +504,41 @@ func TestTranscribeServesGeminiTranscribeLive1(t *testing.T) {
 		t.Fatalf("setup model = %v", fake.setup["model"])
 	}
 }
+
+// The provider-shaped sequence recorded from gemini-transcribe-live-1 on
+// 2026-12-12: changing cumulative interims, then the segment's final in
+// inputTranscription, then generationComplete. Each interim is published as a
+// non-final delta; the final carries the inputTranscription text once.
+func TestTranscribePublishesInterimHypotheses(t *testing.T) {
+	t.Parallel()
+	fake := newFakeTranscribe(t,
+		`{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"1.280s"}}`,
+		`{"serverContent":{"interimInputTranscription":{"text":"Unfortunately"}}}`,
+		`{"serverContent":{"interimInputTranscription":{"text":"Unfortunately, studying traffic"}}}`,
+		`{"serverContent":{"inputTranscription":{"text":"Unfortunately, studying traffic flow is difficult."}}}`,
+		`{"serverContent":{"generationComplete":true}}`,
+	)
+	request := transcribeRequest(fake.endpoint())
+	request.Plan.Route.Model = "gemini-transcribe-live-1"
+	stream, ctx := openTranscribe(t, fake, request)
+
+	if err := stream.WriteAudio(ctx, []byte("caller-pcm")); err != nil {
+		t.Fatalf("WriteAudio: %v", err)
+	}
+	if err := stream.CommitAudio(ctx); err != nil {
+		t.Fatalf("CommitAudio: %v", err)
+	}
+	events := expectEvents(t, stream, ctx, []protocol.EventType{
+		protocol.EventSessionReady,
+		protocol.EventTranscriptDelta, protocol.EventTranscriptDelta, protocol.EventTranscriptDelta,
+		protocol.EventTranscriptFinal,
+	})
+	for i, want := range []string{"Unfortunately", "Unfortunately, studying traffic"} {
+		if text := eventText(t, events[1+i]); text != want {
+			t.Fatalf("interim %d = %q, want %q", i, text, want)
+		}
+	}
+	if text := eventText(t, events[4]); text != "Unfortunately, studying traffic flow is difficult." {
+		t.Fatalf("final = %q, want the inputTranscription text once", text)
+	}
+}
