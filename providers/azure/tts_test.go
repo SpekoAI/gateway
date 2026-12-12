@@ -2,6 +2,7 @@ package azure
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -142,6 +143,32 @@ func TestTTSPostsSSMLAndStreamsSampleAlignedPCM(t *testing.T) {
 	}
 	if err := stream.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestTTSKeepsDiagnosticsForAnEmptyRefusal(t *testing.T) {
+	t.Parallel()
+	server, _ := newFakeSynthesis(t, http.StatusBadRequest, "")
+	ctx := context.Background()
+	stream, err := ttsAdapterFor(t, server).Open(ctx, ttsRequest(server.URL, TTSModelMAIVoice21, "en-IN-Priya"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close(ctx) })
+	if err := stream.AppendText(ctx, "a private sentence"); err != nil {
+		t.Fatalf("AppendText: %v", err)
+	}
+	err = stream.CommitText(ctx)
+	var refusal *runtimepkg.ProviderError
+	if !errors.As(err, &refusal) || refusal.ProviderStatus != 400 || refusal.Message != "Azure TTS rejected the synthesis request with status 400 Bad Request" {
+		t.Fatalf("CommitText: %#v", err)
+	}
+	var diagnostic map[string]string
+	if err := json.Unmarshal(refusal.Extensions[ttsExtensionID+"/diagnostic"], &diagnostic); err != nil {
+		t.Fatalf("diagnostic: %v", err)
+	}
+	if len(diagnostic) != 3 || diagnostic["request_id"] != "tts-req-1" || diagnostic["voice"] != "en-IN-Priya:MAI-Voice-2.1" || diagnostic["xml_lang"] != "en-IN" {
+		t.Fatalf("diagnostic = %v", diagnostic)
 	}
 }
 

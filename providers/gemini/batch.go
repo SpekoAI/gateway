@@ -207,6 +207,9 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 	if err := batchhttp.DecodeJSON(response.Body, &decoded); err != nil {
 		return nil, err
 	}
+	if decoded.Status == "incomplete" {
+		return nil, decoded.incompleteError()
+	}
 	// A completed interaction reports status "completed", and over speech it
 	// also carries a model_output step (or at least the flat output_text). A
 	// 200 with none of those is a response shape this adapter does not
@@ -351,11 +354,12 @@ func wordTimings(words []batchhttp.Word, options protocol.RequestOptions) []runt
 // flat field only as a fallback — so a response that omits the convenience
 // field still yields a transcript.
 type interaction struct {
-	ID         string          `json:"id"`
-	Status     string          `json:"status"`
-	OutputText string          `json:"output_text"`
-	Usage      json.RawMessage `json:"usage"`
-	Steps      []struct {
+	ID                string          `json:"id"`
+	Status            string          `json:"status"`
+	OutputText        string          `json:"output_text"`
+	Usage             json.RawMessage `json:"usage"`
+	IncompleteDetails json.RawMessage `json:"incomplete_details"`
+	Steps             []struct {
 		Type    string `json:"type"`
 		Content []struct {
 			Type        string `json:"type"`
@@ -369,6 +373,29 @@ type interaction struct {
 			} `json:"annotations"`
 		} `json:"content"`
 	} `json:"steps"`
+}
+
+// An explicit incomplete result can still carry partial output. It is not a
+// transcript. Keep only the provider's known reason and integral token counts.
+func (i interaction) incompleteError() *runtimepkg.ProviderError {
+	message := "Gemini transcription incomplete"
+	code := "incomplete"
+	var details struct {
+		Reason string `json:"reason"`
+	}
+	if json.Unmarshal(i.IncompleteDetails, &details) == nil && details.Reason == "max_output_tokens" {
+		message += ": max_output_tokens"
+		code = details.Reason
+	}
+	var usage map[string]json.RawMessage
+	if json.Unmarshal(i.Usage, &usage) == nil {
+		for _, direction := range []string{"output", "input"} {
+			if n, ok := metering.Quantity(usage["total_"+direction+"_tokens"], 1); ok {
+				message += fmt.Sprintf("; %s tokens %d", direction, n)
+			}
+		}
+	}
+	return &runtimepkg.ProviderError{Code: batchhttp.CodeProviderError, Message: message, ProviderCode: code, Retryable: true}
 }
 
 // completed reports whether the interaction shows evidence the model ran.

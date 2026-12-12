@@ -370,6 +370,21 @@ func (s *ttsStream) CommitText(ctx context.Context) error {
 		s.abandonRequest(requestCancel, done)
 		failure := batchhttp.StatusError(ttsExtensionID, response.StatusCode, body)
 		failure.Message = fmt.Sprintf("Azure TTS rejected the synthesis request with status %d", response.StatusCode)
+		if status := http.StatusText(response.StatusCode); status != "" {
+			failure.Message += " " + status
+		}
+		// These are local provider diagnostics. The hosted relay chooses its
+		// public error from the normalized code and never forwards extensions.
+		requestID := runtimepkg.SanitizeProviderCode(response.Header.Get(ttsResponseRequestIDHeaderName))
+		if requestID == "" {
+			requestID = runtimepkg.SanitizeProviderCode(response.Header.Get("Apim-Request-Id"))
+		}
+		if failure.Extensions == nil {
+			failure.Extensions = make(map[string]json.RawMessage)
+		}
+		failure.Extensions[ttsExtensionID+"/diagnostic"] = marshalTTSData(map[string]string{
+			"request_id": requestID, "voice": s.voice, "xml_lang": s.language,
+		})
 		return failure
 	}
 	if err := validateTTSResponse(response); err != nil {

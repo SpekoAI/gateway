@@ -113,6 +113,24 @@ func TestBatchTranscribesInlineAudio(t *testing.T) {
 	}
 }
 
+func TestBatchRejectsPartialOutputFromIncompleteInteraction(t *testing.T) {
+	t.Parallel()
+	server, _ := newFakeInteractions(t, http.StatusOK, `{
+		"status":"incomplete",
+		"incomplete_details":{"reason":"max_output_tokens","detail":"private output"},
+		"usage":{"total_input_tokens":3600,"total_output_tokens":8192},
+		"output_text":"private output"
+	}`)
+	result, err := newBatchAdapter(t, server).Transcribe(context.Background(), batchRequest(server.URL, []byte("wav")))
+	var failure *runtimepkg.ProviderError
+	if result != nil || !errors.As(err, &failure) {
+		t.Fatalf("result = %v, error = %v", result, err)
+	}
+	if failure.ProviderCode != "max_output_tokens" || failure.Error() != "Gemini transcription incomplete: max_output_tokens; output tokens 8192; input tokens 3600" {
+		t.Fatalf("error = %#v", failure)
+	}
+}
+
 // Google's own SDK recomputes output_text from steps rather than trusting it,
 // so the decoder prefers steps — but a response that carries only the flat
 // field still yields a transcript.
