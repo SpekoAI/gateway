@@ -129,6 +129,9 @@ func TestBatchRejectsPartialOutputFromIncompleteInteraction(t *testing.T) {
 	if failure.ProviderCode != "max_output_tokens" || failure.Error() != "Gemini transcription incomplete: max_output_tokens; output tokens 8192; input tokens 3600" {
 		t.Fatalf("error = %#v", failure)
 	}
+	if got := string(failure.Extensions[batchExtensionID+"/diagnostic"]); got != `{"input_tokens":3600,"output_tokens":8192,"reason":"max_output_tokens"}` {
+		t.Fatalf("diagnostic = %s", got)
+	}
 }
 
 // Google's own SDK recomputes output_text from steps rather than trusting it,

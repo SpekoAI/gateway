@@ -387,15 +387,21 @@ func (i interaction) incompleteError() *runtimepkg.ProviderError {
 		message += ": max_output_tokens"
 		code = details.Reason
 	}
+	diagnostic := map[string]any{"reason": code}
 	var usage map[string]json.RawMessage
 	if json.Unmarshal(i.Usage, &usage) == nil {
 		for _, direction := range []string{"output", "input"} {
 			if n, ok := metering.Quantity(usage["total_"+direction+"_tokens"], 1); ok {
 				message += fmt.Sprintf("; %s tokens %d", direction, n)
+				diagnostic[direction+"_tokens"] = n
 			}
 		}
 	}
-	return &runtimepkg.ProviderError{Code: batchhttp.CodeProviderError, Message: message, ProviderCode: code, Retryable: true}
+	// The adapter keeps only the closed reason and checked token counts in this
+	// extension so the hosted connector can log them without reading error text.
+	payload, _ := json.Marshal(diagnostic)
+	return &runtimepkg.ProviderError{Code: batchhttp.CodeProviderError, Message: message, ProviderCode: code, Retryable: true,
+		Extensions: map[string]json.RawMessage{batchExtensionID + "/diagnostic": payload}}
 }
 
 // completed reports whether the interaction shows evidence the model ran.
