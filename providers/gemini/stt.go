@@ -420,6 +420,13 @@ type sttServerMessage struct {
 		InputTranscription *struct {
 			Text string `json:"text"`
 		} `json:"inputTranscription"`
+		// InterimInputTranscription is the provider's speculative hypothesis for
+		// the segment in progress. Each one restates the segment so far (it is
+		// cumulative, not a fragment), and inputTranscription later carries the
+		// authoritative text, so it is published but never joined into the final.
+		InterimInputTranscription *struct {
+			Text string `json:"text"`
+		} `json:"interimInputTranscription"`
 	} `json:"serverContent"`
 	UsageMetadata *json.RawMessage `json:"usageMetadata"`
 	GoAway        *json.RawMessage `json:"goAway"`
@@ -481,6 +488,9 @@ func (s *sttStream) handle(message sttServerMessage, raw []byte) {
 
 func (s *sttStream) handleContent(message sttServerMessage, raw []byte) {
 	content := message.ServerContent
+	if content.InterimInputTranscription != nil && content.InterimInputTranscription.Text != "" {
+		s.publishInterim(content.InterimInputTranscription.Text, raw)
+	}
 	if content.InputTranscription != nil && content.InputTranscription.Text != "" {
 		s.appendFragment(content.InputTranscription.Text, raw, true)
 	}
@@ -524,6 +534,23 @@ func (s *sttStream) retainModelText(text string) {
 	s.turnMu.Lock()
 	s.pendingModel.WriteString(text)
 	s.turnMu.Unlock()
+}
+
+// publishInterim publishes a live hypothesis (documented at
+// ai.google.dev/gemini-api/docs/live-api/live-transcribe, "Interim and finalized
+// transcriptions") as a non-final delta, the shape other adapters use for a
+// cumulative interim. It is not retained: the final is built from
+// inputTranscription only, so the interim text never appears twice. It marks
+// the dedicated input channel as in use, like inputTranscription does.
+func (s *sttStream) publishInterim(text string, raw []byte) {
+	s.turnMu.Lock()
+	s.sawInputText = true
+	s.turnMu.Unlock()
+	s.emit(runtimepkg.ProviderEvent{
+		Type:       protocol.EventTranscriptDelta,
+		Data:       transcriptData(text, false),
+		Extensions: extension(raw),
+	})
 }
 
 // appendFragment publishes one incremental transcript fragment and retains it

@@ -102,9 +102,12 @@ var providerCatalog = []CatalogEntry{
 	{Provider: "alibaba", Kind: protocol.SessionKindTTS, Adapter: "alibaba.tts.v1", DefaultModel: "qwen3-tts-flash-realtime", Transport: protocol.TransportWebSocket, Endpoint: "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime"},
 	// Gemini speech is a SEPARATE provider from google: the AI Studio surface
 	// authenticates with an API key and is global. This row is the Live API transcription socket; the
-	// prerecorded sibling (gemini-3.5-transcribe) is a BatchTranscriber, which
-	// this catalog does not publish.
-	{Provider: "gemini", Kind: protocol.SessionKindSTT, Adapter: "gemini.stt.v1", DefaultModel: "gemini-3.5-transcribe-live", Transport: protocol.TransportWebSocket, Endpoint: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"},
+	// prerecorded siblings (gemini-3.5-transcribe, gemini-transcribe-1) are a
+	// BatchTranscriber, which this catalog does not publish.
+	// gemini-transcribe-live-1 is the stable successor (December 2026) on the
+	// same BidiGenerateContent protocol; 3.5 stays the default so a bare or auto
+	// pin does not move.
+	{Provider: "gemini", Kind: protocol.SessionKindSTT, Adapter: "gemini.stt.v1", DefaultModel: "gemini-3.5-transcribe-live", Models: []string{"gemini-3.5-transcribe-live", "gemini-transcribe-live-1"}, Transport: protocol.TransportWebSocket, Endpoint: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"},
 	// Gemini speech generation on the same AI Studio surface and credential.
 	// The endpoint is the bare models collection: the adapter appends the
 	// model id and picks the arm per utterance — SSE streaming for short text,
