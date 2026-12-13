@@ -1887,9 +1887,59 @@ async def test_native_handoffs_keep_one_live_turn_detector_stream_and_release_ol
             assert all(item._turn_detector is detector for item in recognitions)
 
 
+@pytest.mark.parametrize("override", [False, True])
+async def test_private_turn_rejects_server_detection_before_opening_the_activity(override):
+    client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url="http://127.0.0.1:8080")
+    model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=ControlledVAD())
+    session = AgentSession(stt=model, llm=None, preemptive_generation=False)
+    server_model = SimpleNamespace(capabilities=SimpleNamespace(turn_detection=True))
+    try:
+        if override:
+            model.bind_session(session, complete_turn=pytest.fail)
+            agent = Agent(instructions="Owned private activity")
+            agent._llm = server_model
+            with pytest.raises(ValueError, match="server turn detection"):
+                await session._update_activity(agent)
+        else:
+            session._llm = server_model
+            with pytest.raises(ValueError, match="server turn detection"):
+                model.bind_session(session, complete_turn=pytest.fail)
+        assert session._activity is None
+    finally:
+        await model.aclose()
+        await client.aclose()
+
+
+async def test_private_delayed_endpoint_stays_silent_after_stt_teardown():
+    @dataclasses.dataclass
+    class PendingTurn:
+        skip_reply: bool = False
+
+    client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url="http://127.0.0.1:8080")
+    model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=ControlledVAD())
+    session = AgentSession(stt=model, llm=None, preemptive_generation=False)
+    commits = []
+    try:
+        model.bind_session(session, complete_turn=pytest.fail)
+        session._activity = SimpleNamespace(
+            stt=model, llm=None, _audio_recognition=None, on_end_of_turn=commits.append,
+            preemptive_generation_opts={"enabled": False},
+        )
+        model._bind_native_activity()
+        pending = PendingTurn()
+        await model.aclose()
+        session._activity.on_end_of_turn(pending)
+        assert commits == [PendingTurn(skip_reply=True)]
+    finally:
+        session._activity = None
+        await client.aclose()
+
+
 @pytest.mark.parametrize("input_rate", [16000, 48000])
-async def test_native_turn_waits_for_vad_input_frontier_and_rearms_when_silence_drains(input_rate):
+@pytest.mark.parametrize("exclusive", [False, True])
+async def test_native_turn_waits_for_vad_input_frontier_and_rearms_when_silence_drains(input_rate, exclusive):
     source, terminal, turns, seen = ControlledVAD(), asyncio.Event(), asyncio.Queue(), []
+    automatic = []
 
     async def handle(request):
         ws = web.WebSocketResponse()
@@ -1908,15 +1958,19 @@ async def test_native_turn_waits_for_vad_input_frontier_and_rearms_when_silence_
 
     class OwnedAgent(Agent):
         async def on_user_turn_completed(self, turn_ctx, new_message):
+            automatic.append(new_message.text_content)
             turns.put_nowait(new_message.text_content)
 
     async with peer(handle) as origin:
         client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
         model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=source)
-        session = AgentSession(stt=model, llm=None, tts=None, vad=None, turn_detection="stt", min_endpointing_delay=0.1, max_endpointing_delay=0.1)
+        session = AgentSession(
+            stt=model, llm=None, tts=None, vad=None, turn_detection="stt",
+            min_endpointing_delay=0.1, max_endpointing_delay=0.1, preemptive_generation=False,
+        )
         audio = OwnedAudioInput()
         session.input.audio = audio
-        model.bind_session(session)
+        model.bind_session(session, complete_turn=turns.put_nowait if exclusive else None)
         try:
             options = {"record": False} if "record" in inspect.signature(session.start).parameters else {}
             await session.start(agent=OwnedAgent(instructions="Owned VAD processing frontier"), **options)
@@ -1935,8 +1989,16 @@ async def test_native_turn_waits_for_vad_input_frontier_and_rearms_when_silence_
             await asyncio.sleep(0.25)
             assert turns.empty(), "an unprocessed input frame can still contain continued speech"
             source.processed(pending)
+            if exclusive and input_rate != 16000:
+                # The resampler can retain the last samples of the stamped
+                # recognition frontier until more input arrives.
+                await audio.frames.put(silence)
+                source.processed(await asyncio.wait_for(source.frames.get(), 3))
             assert await asyncio.wait_for(turns.get(), 1) == "complete", "draining silence must rearm a deferred turn without another transcript"
             assert len(seen) == 1
+            await asyncio.sleep(0)
+            assert automatic == ([] if exclusive else ["complete"])
+            assert turns.empty()
         finally:
             await audio.frames.put(None)
             await session.aclose()

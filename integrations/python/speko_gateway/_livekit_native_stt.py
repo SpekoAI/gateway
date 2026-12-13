@@ -259,6 +259,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._awaiting_new_turn = False
         self._last_gate: dict[str, bool] = {}
         self._commit_mark: int | None = None
+        self._commit_input_end: Fraction | None = None
         self._turn_commit: asyncio.Future[None] | None = None
         self._turn_text = ""
         # Interims of fully dropped requests that an explicit commit may have promoted into the pending turn's
@@ -343,14 +344,16 @@ class NativeSpeechStream(stt.RecognizeStream):
     def _source_time(self, local: Fraction, *, end: bool = False) -> float:
         if self._input_timeline is None or not self._input_positions:
             return float(local) + getattr(self, "start_time_offset", 0.0)
-        # At a filtered gap, an end belongs to the preceding frame and a
-        # start to the following one. Do not fabricate PCM for omitted input.
+        return float(self._source_position(local, end=end))
+
+    def _source_position(self, local: Fraction, *, end: bool) -> Fraction:
+        # An end belongs to the preceding frame and a start to the next one.
         search = bisect_left if end else bisect_right
         index = max(0, search(self._input_positions, local) - 1)
-        return float(self._input_sources[index] + (
+        return self._input_sources[index] + (
             Fraction(0) if self._input_synthetic[index]
             else local - self._input_positions[index]
-        ))
+        )
 
     def _frame(self, raw: bytes) -> rtc.AudioFrame:
         assert self._channels is not None
@@ -747,6 +750,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._awaiting_new_turn = False
         self._pending_transcript = True
         self._commit_mark = None
+        self._commit_input_end = None
         self._vad_speaking = True
         self._vad_onset_pending = False
         if not self._stt_turns or (session_open and not self._provider_turns()):
@@ -993,7 +997,44 @@ class NativeSpeechStream(stt.RecognizeStream):
         ):
             self._turn_commit.set_result(None)
             self._commit_mark = None
+            self._commit_input_end = None
             self._promotable = set()
+
+    def awaiting_next_framework_turn(self) -> bool:
+        return self._awaiting_new_turn and self._live_framework_turn()
+
+    def _live_framework_turn(self) -> bool:
+        return (
+            self._wait_for_turn_commit
+            and not self._provider_turns()
+            and not self._task.done()
+            and self._turn_commit is not None
+            and not self._turn_commit.done()
+        )
+
+    def _complete_input_frontier(self) -> bool:
+        return (
+            self._commit_input_end is not None
+            and self._input_end is not None
+            and self._input_end >= self._commit_input_end
+            and self._source_position(Fraction(self._processed_samples, self._sample_rate), end=True)
+            >= self._commit_input_end
+            and not self._awaiting_new_turn
+            and not self._pending_transcript
+            and not self._classifying_boundary
+            and not self._vad_speaking
+            and not self._vad_onset_pending
+            and not self._final_batches
+        )
+
+    def complete_framework_turn(self, transcript: str) -> bool:
+        """The active stream has the canonical text for the complete recipient turn."""
+        return (
+            self._live_framework_turn()
+            and self._complete_input_frontier()
+            and bool(self._turn_text)
+            and " ".join(transcript.split()) == self._turn_text
+        )
 
     def _is_turn(self, transcript: str) -> bool:
         """`transcript` is the pending turn: its text, or its text with one promoted interim of a dropped
@@ -1046,13 +1087,22 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._awaiting_new_turn, self._vad_finished, self._vad_speaking, self._vad_onset_pending,
         )
 
-    def permits_framework_commit(self, transcript: str, *, attempt: bool = False) -> bool:
+    def permits_framework_commit(
+        self, transcript: str, *, attempt: bool = False, complete: bool = False
+    ) -> bool:
         if attempt and self._commit_mark is None:
             # The framework's endpointing delay is over and it is committing: the audio received so far must be
             # analysed first; later audio does not hold this commit. The mark stays for the framework's retries
             # of the same turn (each is another attempt) and clears when speech resumes or the turn commits.
             self._commit_mark = self._processed_samples + self._available_samples
-        permitted = self._gate_open(transcript)
+            if complete and self._input_timeline is not None:
+                self._commit_input_end = self._input_timeline.position
+        permitted = self._gate_open(transcript) and (
+            not complete
+            or not self._live_framework_turn()
+            or self._awaiting_new_turn
+            or self._complete_input_frontier()
+        )
         self._log_gate("sdk", permitted)
         return permitted
 
