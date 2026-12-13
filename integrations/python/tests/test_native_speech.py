@@ -230,7 +230,7 @@ async def test_invalid_speech_requests_fail_before_http_without_private_exceptio
     assert calls == []
 
 
-@pytest.mark.parametrize("status", [301, 302, 307, 400, 401, 403, 409, 429, 503])
+@pytest.mark.parametrize("status", [301, 302, 307, 400, 401, 403, 409, 429, 500, 503])
 async def test_http_errors_never_redirect_retry_or_echo_response_content(status):
     async def handle(_, __):
         return web.Response(
@@ -244,6 +244,7 @@ async def test_http_errors_never_redirect_retry_or_echo_response_content(status)
             await collect(client)
         assert "private-content" not in str(failed.value)
         assert "private-content" not in failed.value.code
+        assert failed.value.http_status == status
         assert failed.value.__context__ is None
     assert calls == ["/v1/tts/speech"]
 

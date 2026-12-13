@@ -552,6 +552,7 @@ async def test_router_stream_failure_names_the_relay_request(ending) -> None:
                 await asyncio.wait_for(anext(stream), 3)
             assert caught.value.retryable is True
             assert caught.value.request_id == "rq_fixture.1"
+            assert caught.value.http_status is None
         finally:
             await client.aclose()
 
@@ -568,31 +569,50 @@ async def test_stream_framing_error_names_the_relay_request() -> None:
     assert caught.value.request_id == "rq_fixture.2"
 
 
-async def test_router_native_rejection_keeps_error_and_does_not_retry() -> None:
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("in_band", [False, True])
+async def test_router_native_rejection_keeps_error_and_does_not_retry(native, in_band) -> None:
     seen = []
 
     async def reject(request):
         seen.append(request.headers.copy())
         await request.read()
+        if in_band:
+            return web.Response(
+                content_type="text/event-stream",
+                text='event: error\ndata: {"error":{"code":"unauthorized","http_status":401,'
+                '"request_id":"router-fixture-request"}}\n\n',
+            )
         return web.json_response(
             {
                 "error": {
                     "code": "unauthorized",
                     "retryable": False,
-                    "request_id": "router-fixture-request",
+                    "http_status": 503,
                 }
             },
             status=401,
+            headers={"Speko-Request-ID": "router-fixture-request"},
         )
 
     app = web.Application()
     app.router.add_post("/v1/llm/responses", reject)
-    async with server(app) as address:
-        client = RelayLLMClient(api_key="router-fixture-only", base_url=address)
+    async with server(app, unix=native) as address:
+        transport = (
+            {
+                "socket_path": address,
+                "local_auth_token": "fixture",
+                "session_id": "session-fixture",
+            }
+            if native
+            else {"base_url": address}
+        )
+        client = RelayLLMClient(api_key="sk_speko_fixture", **transport)
         try:
             with pytest.raises(RelayError) as caught:
                 await asyncio.wait_for(anext(client.stream_response({"input": []})), 3)
             assert caught.value.code == "unauthorized"
+            assert caught.value.http_status == (None if in_band else 401)
             assert caught.value.retryable is False
             assert caught.value.request_id == "router-fixture-request"
         finally:

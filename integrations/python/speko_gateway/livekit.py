@@ -419,9 +419,16 @@ class STT(stt.STT):
             self._stt_turns or self._session_stream or self._drop_final is not None
         ):
             raise ValueError("Complete turns require local detection and unfiltered terminal-drained requests")
+        if complete_turn is not None:
+            self._require_private_model(session.llm)
         self._bound_session = session
         self._complete_turn = complete_turn
         self._native_input_binding = bind_native_input(self, session=session)
+
+    @staticmethod
+    def _require_private_model(model: Any) -> None:
+        if getattr(getattr(model, "capabilities", None), "turn_detection", False):
+            raise ValueError("Complete turns require server turn detection disabled before startup")
 
     def _restore_turn_binding(self) -> None:
         restore_native_transcript(self)
@@ -637,7 +644,13 @@ class STT(stt.STT):
 
         activity.on_end_of_turn = committed
         activity._speko_native_stt_turn_owner = self
-        self._turn_binding = (activity, original, committed)
+        # A final may still be waiting on the SDK's endpoint timer after
+        # STT closes. This private activity must stay silent for its lifetime.
+        # Capture only its SDK hook, never the old observer or stream.
+        def silent_commit(info: Any) -> bool:
+            return original(dataclasses.replace(info, skip_reply=True))
+
+        self._turn_binding = (activity, silent_commit if exclusive else original, committed)
         if getattr(activity, "_audio_recognition", None) is not None:
             bind_native_transcript(self, activity._audio_recognition)
             self._native_turn_policy = NativeTurnPolicy(activity._audio_recognition)

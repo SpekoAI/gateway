@@ -271,6 +271,7 @@ class RelayTTSClient:
                     code=code,
                     retryable=response.status >= 500 or response.status in (408, 429),
                     request_id=request_id,
+                    http_status=response.status,
                 )
             types = response.headers.getall("Content-Type", [])
             encodings = response.headers.getall("Content-Encoding", [])

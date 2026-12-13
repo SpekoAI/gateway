@@ -331,6 +331,12 @@ class NativeInputBinding:
             async def update(agent: Any, *args: Any, **kwargs: Any) -> Any:
                 hooks = None
                 if self.owners:
+                    # The SDK opens the realtime model before the STT pump
+                    # runs. Check both sources of model configuration first.
+                    for owner in self.owners:
+                        if owner._complete_turn is not None:
+                            owner._require_private_model(session.llm)
+                            owner._require_private_model(agent.llm)
                     self.attach_agent(agent)
                     hooks = self._agents[agent]
                     hooks.pending_updates += 1

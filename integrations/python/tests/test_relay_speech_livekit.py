@@ -1887,6 +1887,54 @@ async def test_native_handoffs_keep_one_live_turn_detector_stream_and_release_ol
             assert all(item._turn_detector is detector for item in recognitions)
 
 
+@pytest.mark.parametrize("override", [False, True])
+async def test_private_turn_rejects_server_detection_before_opening_the_activity(override):
+    client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url="http://127.0.0.1:8080")
+    model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=ControlledVAD())
+    session = AgentSession(stt=model, llm=None, preemptive_generation=False)
+    server_model = SimpleNamespace(capabilities=SimpleNamespace(turn_detection=True))
+    try:
+        if override:
+            model.bind_session(session, complete_turn=pytest.fail)
+            agent = Agent(instructions="Owned private activity")
+            agent._llm = server_model
+            with pytest.raises(ValueError, match="server turn detection"):
+                await session._update_activity(agent)
+        else:
+            session._llm = server_model
+            with pytest.raises(ValueError, match="server turn detection"):
+                model.bind_session(session, complete_turn=pytest.fail)
+        assert session._activity is None
+    finally:
+        await model.aclose()
+        await client.aclose()
+
+
+async def test_private_delayed_endpoint_stays_silent_after_stt_teardown():
+    @dataclasses.dataclass
+    class PendingTurn:
+        skip_reply: bool = False
+
+    client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url="http://127.0.0.1:8080")
+    model = STT(client, provider="fixture", model="fixture-model", credential_source="managed", turn_vad=ControlledVAD())
+    session = AgentSession(stt=model, llm=None, preemptive_generation=False)
+    commits = []
+    try:
+        model.bind_session(session, complete_turn=pytest.fail)
+        session._activity = SimpleNamespace(
+            stt=model, llm=None, _audio_recognition=None, on_end_of_turn=commits.append,
+            preemptive_generation_opts={"enabled": False},
+        )
+        model._bind_native_activity()
+        pending = PendingTurn()
+        await model.aclose()
+        session._activity.on_end_of_turn(pending)
+        assert commits == [PendingTurn(skip_reply=True)]
+    finally:
+        session._activity = None
+        await client.aclose()
+
+
 @pytest.mark.parametrize("input_rate", [16000, 48000])
 @pytest.mark.parametrize("exclusive", [False, True])
 async def test_native_turn_waits_for_vad_input_frontier_and_rearms_when_silence_drains(input_rate, exclusive):

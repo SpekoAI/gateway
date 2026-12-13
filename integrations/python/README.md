@@ -483,7 +483,10 @@ What to supply:
 - `stt.bind_session(session)` before the session starts.
   A private screening session can supply `complete_turn` for a local detector.
   Use unfiltered terminal-drained requests with `session_stream=False`,
-  local turn taking and preemptive replies disabled. The framework
+  local turn taking and preemptive replies disabled. Disable server turn
+  detection on the model before binding. Session and agent models are
+  checked before the activity starts. The private activity keeps automatic
+  replies disabled through STT teardown, including delayed finals. The framework
   commits without an automatic reply. The callback receives the
   committed canonical transcript after the native stream has consumed the
   finals and analyzed audio through the commit attempt. Provider endpoint
@@ -497,6 +500,12 @@ What to supply:
   the relay's cell, such as a model recovery probe's. The key is 1 to 256
   visible ASCII characters, which the relay and the native Gateway socket
   both take; any other is `ValueError` before anything is sent.
+- `RelayError.http_status` carries the HTTP status when the relay rejected
+  the HTTP request. In-band stream errors and transport failures leave it unset.
+  On an LLM stream's HTTP 401, the SDK preserves the response's
+  `Speko-Request-ID` when the error body omits the id.
+  Limits. The redirect guard can reject before the SDK captures the status.
+  An ordinary LLM rejection with undecodable text can surface a decoding error.
 
 Commit answers (STT):
 
