@@ -1,6 +1,7 @@
 package relayapi
 
 import (
+	"encoding/hex"
 	"fmt"
 	"strings"
 )
@@ -156,10 +157,20 @@ type ErrorBody struct {
 	Hint      string    `json:"hint"`
 	Retryable bool      `json:"retryable"`
 	RequestID string    `json:"request_id,omitempty"`
+	// AdmissionCancelledSHA256 binds a committed pre-dispatch cancellation to a voice open.
+	AdmissionCancelledSHA256 string `json:"admission_cancelled_sha256,omitempty"`
 }
 
 // Validate checks that a body uses the closed code set and says something.
 func (b ErrorBody) Validate() error {
+	if digest := b.AdmissionCancelledSHA256; digest != "" {
+		if len(digest) != 64 || b.Code != ErrorCodeRequestTimeout || b.RequestID != "" || b.Retryable {
+			return fmt.Errorf("invalid admission cancellation")
+		}
+		if _, err := hex.DecodeString(digest); err != nil || digest != strings.ToLower(digest) {
+			return fmt.Errorf("invalid admission cancellation digest")
+		}
+	}
 	if !validErrorCode(b.Code) {
 		return fmt.Errorf("code: unsupported value %q", b.Code)
 	}

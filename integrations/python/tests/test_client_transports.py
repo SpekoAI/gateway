@@ -1008,3 +1008,46 @@ async def test_gateway_provider_open_error_details(retryable):
 @pytest.mark.parametrize("after_eos", [False, True])
 async def test_gateway_suppressed_terminal_survives_a_node_dropping_empty_finals(shape, nested, manual, after_eos):
     await test_gateway_background_suppression_keeps_filtered_canonical_turns(shape, nested, manual, after_eos, drop_empty=True)
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("case", ["matched", "wrong", "identified", "status", "stream"])
+async def test_only_cancelled_http_open_reports_the_matching_key(native, case):
+    import hashlib
+    import json
+
+    key = f"voice-open-v1:{uuid.uuid4()}"
+    seen = []
+
+    async def reject(request):
+        seen.append(request.headers["Idempotency-Key"])
+        await request.read()
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        body = {"error": {
+            "code": "request_timeout", "retryable": False,
+            "admission_cancelled_sha256": "0" * 64 if case == "wrong" else digest,
+        }}
+        if case == "stream":
+            return web.Response(content_type="text/event-stream",
+                                text=f"event: error\ndata: {json.dumps(body)}\n\n")
+        return web.json_response(
+            body, status=500 if case == "status" else 504,
+            headers={"Speko-Request-ID": "req"} if case == "identified" else {},
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/llm/responses", reject)
+    async with server(app, unix=native) as address:
+        transport = (
+            dict(socket_path=address, local_auth_token="fixture", session_id="fixture")
+            if native else dict(base_url=address)
+        )
+        client = RelayLLMClient(api_key="sk_speko_fixture", **transport)
+        try:
+            with pytest.raises(RelayError) as caught:
+                await anext(client.stream_response({"input": []}, idempotency_key=key))
+            assert caught.value.admission_cancelled is (case == "matched")
+            assert not caught.value.retryable
+        finally:
+            await client.aclose()
+    assert seen == [key]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -10,6 +11,27 @@ import aiohttp
 NATIVE_SOCKET_ORIGIN = "http://speko-gateway"
 NATIVE_LOCAL_AUTHORIZATION = "Speko-Local-Authorization"
 _PLATFORM_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
+
+
+def cancelled_open(body: dict, key: str | None) -> bool:
+    """Only the first, pre-dispatch refusal can carry a voice cancellation."""
+    error = body.get("error")
+    return (
+        isinstance(key, str)
+        and re.fullmatch(
+            r"(?:pickup-primary-stt:)?voice-open-v1:[0-9a-f]{8}-[0-9a-f]{4}-"
+            r"4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            key,
+        )
+        is not None
+        and isinstance(error, dict)
+        and error.get("code") == "request_timeout"
+        and error.get("retryable") is False
+        and "request_id" not in error
+        and "request_id" not in body
+        and error.get("admission_cancelled_sha256")
+        == hashlib.sha256(key.encode("ascii")).hexdigest()
+    )
 
 
 def validate_session_id(session_id: str) -> None:

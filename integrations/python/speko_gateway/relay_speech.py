@@ -39,7 +39,12 @@ from ._relay_continuation import (
     DialRefused,
     DialUnknown,
 )
-from ._relay_socket import NATIVE_SOCKET_ORIGIN, socket_headers, validate_session_id
+from ._relay_socket import (
+    NATIVE_SOCKET_ORIGIN,
+    cancelled_open,
+    socket_headers,
+    validate_session_id,
+)
 from ._user_agent import USER_AGENT
 from .client import CanonicalEvent, GatewayError, SessionConfig
 
@@ -371,7 +376,10 @@ class RelaySpeechClient:
                 on_open_reply()
             ready = _json(reply)
             if ready["type"] == "error":
-                raise _error(ready)
+                failure = _error(ready)
+                if config.kind == "stt":
+                    failure.admission_cancelled = cancelled_open(ready, idempotency_key)
+                raise failure
             route = ready.get("route")
             if (
                 ready["type"] != "session.ready"
