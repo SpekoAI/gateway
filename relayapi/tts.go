@@ -195,8 +195,8 @@ func (c TTSSessionClose) Validate() error {
 	return nil
 }
 
-// TTSSessionReady confirms admission and reports the concrete route. It is
-// always the first event frame; the client must not append text before it.
+// TTSSessionReady confirms admission and reports the concrete route. An optional
+// agent timing hint can precede ready. Wait for ready before appending text.
 // Audio is the format the binary audio frames will carry. Servers that predate
 // the field omit it and do not report the format: depending on their version
 // they send the requested format or pcm_s16le 24 kHz mono, so a client that
