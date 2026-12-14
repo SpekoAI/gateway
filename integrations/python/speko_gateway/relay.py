@@ -21,7 +21,12 @@ from typing import Any, Literal, TypedDict
 import aiohttp
 import aiohttp.http_exceptions
 
-from ._relay_socket import NATIVE_SOCKET_ORIGIN, reject_redirects, socket_headers
+from ._relay_socket import (
+    NATIVE_SOCKET_ORIGIN,
+    cancelled_open,
+    reject_redirects,
+    socket_headers,
+)
 from ._user_agent import USER_AGENT
 from .client import _env_secret
 from .probe import ConversationProbe, active_probe
@@ -170,6 +175,7 @@ class RelayError(RuntimeError):
         request_id: str = "",
         incomplete_stream: bool = False,
         http_status: int | None = None,
+        admission_cancelled: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -177,6 +183,7 @@ class RelayError(RuntimeError):
         self.request_id = request_id
         self.incomplete_stream = incomplete_stream
         self.http_status = http_status
+        self.admission_cancelled = admission_cancelled
 
 
 JSONValue = str | int | float | bool | None | list["JSONValue"] | dict[str, "JSONValue"]
@@ -589,6 +596,7 @@ class RelayLLMClient:
                 request_id=error.request_id,
                 retryable=False,
                 http_status=error.http_status,
+                admission_cancelled=error.admission_cancelled,
             ) from None
         except (aiohttp.ClientError, OSError, TimeoutError, asyncio.TimeoutError):
             if not self._native_socket:
@@ -631,7 +639,15 @@ class RelayLLMClient:
             f"{self._base_url}/v1/llm/responses", json=body, headers=headers
         ) as response:
             if response.status != 200:
-                failure = _envelope_error(response.status, await _decode_json(response))
+                envelope = await _decode_json(response)
+                failure = _envelope_error(response.status, envelope)
+                if (
+                    response.status == 504
+                    and "Speko-Request-ID" not in response.headers
+                ):
+                    failure.admission_cancelled = cancelled_open(
+                        envelope, idempotency_key
+                    )
                 if response.status == 401 and not failure.request_id:
                     failure.request_id = _response_request_id(response)
                 raise failure

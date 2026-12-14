@@ -900,3 +900,48 @@ async def test_turn_silence_update_after_the_relays_terminal_frame_is_not_sent()
         finally:
             await client.aclose()
     assert [control for control in controls if control["type"] == "session.update"] == []
+
+
+@pytest.mark.parametrize("case", ["matched", "wrong", "identified", "retryable", "tts"])
+async def test_cancelled_stt_open_requires_matching_evidence(case):
+    import hashlib
+
+    key = f"voice-open-v1:{uuid.uuid4()}"
+    seen = []
+
+    async def handle(request):
+        seen.append(request.headers["Idempotency-Key"])
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        error = {
+            "code": "request_timeout",
+            "retryable": case == "retryable",
+            "admission_cancelled_sha256": hashlib.sha256(key.encode()).hexdigest(),
+        }
+        if case == "identified":
+            error["request_id"] = "req"
+        if case == "wrong":
+            error["admission_cancelled_sha256"] = "0" * 64
+        await ws.send_json({"type": "error", "error": error})
+        await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        try:
+            with pytest.raises(GatewayError) as caught:
+                await client.open(
+                    config("tts" if case == "tts" else "stt"),
+                    idempotency_key=key,
+                    auto_reconnect=False,
+                )
+            assert caught.value.admission_cancelled is (case == "matched")
+            assert not caught.value.retryable
+        finally:
+            await client.aclose()
+    assert seen == [key]

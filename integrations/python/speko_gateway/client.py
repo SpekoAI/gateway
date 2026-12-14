@@ -41,6 +41,7 @@ class GatewayError(RuntimeError):
         self.retryable = retryable
         self.request_id = request_id
         self.status = status
+        self.admission_cancelled = False
 
 
 @dataclass(frozen=True)

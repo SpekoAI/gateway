@@ -730,6 +730,11 @@
           },
           "request_id": {
             "type": "string"
+          },
+          "admission_cancelled_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Only on a voice-open-v1 first admission cancelled before dispatch. Lowercase SHA-256 of the complete Idempotency-Key. No request ID or automatic retry."
           }
         },
         "required": [

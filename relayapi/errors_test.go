@@ -72,3 +72,24 @@ func TestErrorEventValidation(t *testing.T) {
 	event.Error.Message = ""
 	assertInvalid(t, event.Validate(), "message: required")
 }
+
+func TestCancelledAdmissionIsBoundToAnUnidentifiedTimeout(t *testing.T) {
+	good := relayapi.ErrorBody{Code: relayapi.ErrorCodeRequestTimeout, Message: "Admission cancelled", Hint: "Check the open key", AdmissionCancelledSHA256: strings.Repeat("a", 64)}
+	if err := good.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*relayapi.ErrorBody){
+		func(b *relayapi.ErrorBody) { b.Retryable = true },
+		func(b *relayapi.ErrorBody) { b.RequestID = "req" },
+		func(b *relayapi.ErrorBody) { b.Code = relayapi.ErrorCodeRelayError },
+		func(b *relayapi.ErrorBody) { b.AdmissionCancelledSHA256 = "a" },
+		func(b *relayapi.ErrorBody) { b.AdmissionCancelledSHA256 = strings.Repeat("A", 64) },
+		func(b *relayapi.ErrorBody) { b.AdmissionCancelledSHA256 = strings.Repeat("g", 64) },
+	} {
+		bad := good
+		change(&bad)
+		if bad.Validate() == nil {
+			t.Fatal("invalid cancellation accepted")
+		}
+	}
+}

@@ -963,3 +963,15 @@ cd integrations/python
 uv run --locked --extra dev ruff check .
 uv run --locked --extra dev pytest
 ```
+
+### Voice admission cancellation
+
+For an agent's first streamed LLM or plain STT open with a session, the explicit key
+`voice-open-v1:<fresh UUID>` requests a shorter ordinary admission wait after a slot miss.
+A pickup STT key retains its outer `pickup-primary-stt:` prefix. A supporting relay can
+return a terminal HTTP 504 or initial STT error frame after it commits cancellation
+before dispatch. The SDK sets `admission_cancelled` on that exception only for a
+nonretryable `request_timeout` without a request ID carrying the matching
+`admission_cancelled_sha256`. This is a correlation check on the trusted relay's
+response. It neither releases money nor retries. Older relays, disconnects, in-stream
+errors and plain timeouts give no such evidence.
