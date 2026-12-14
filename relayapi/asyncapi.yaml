@@ -165,10 +165,13 @@ channels:
       operationId: receiveTTSFrames
       summary: Frames the Router sends.
       description: >-
-        session.ready is always the first event frame; exactly one terminal
-        frame — session.closed or error — ends the session.
+        Only agent sessions reserving the voice-tts-v1:<lowercase UUIDv4>
+        idempotency key format may receive one session.admission hint
+        before session.ready or error. Wait for session.ready before sending
+        text. Exactly one terminal frame ends the session.
       message:
         oneOf:
+          - $ref: "#/components/messages/ttsSessionAdmission"
           - $ref: "#/components/messages/ttsSessionReady"
           - $ref: "#/components/messages/ttsUtteranceStarted"
           - $ref: "#/components/messages/ttsAudioOutput"
@@ -617,12 +620,26 @@ components:
         with a terminal session.closed frame.
       payload:
         $ref: "#/components/schemas/TTSSessionClose"
+    ttsSessionAdmission:
+      name: session.admission
+      title: TTS session.admission
+      summary: Optional timing hint only. It grants no lease or permission to retry.
+      payload:
+        type: object
+        additionalProperties: false
+        required: [type, path]
+        properties:
+          type:
+            type: string
+            enum: [session.admission]
+          path:
+            type: string
+            enum: [slot, ordinary]
     ttsSessionReady:
       name: session.ready
       title: TTS session.ready
       summary: >-
-        Confirms admission and reports the concrete route; always the first
-        event frame.
+        Confirms admission and reports the concrete route.
       payload:
         $ref: "#/components/schemas/TTSSessionReady"
     ttsUtteranceStarted:

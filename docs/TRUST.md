@@ -25,6 +25,10 @@ flowchart LR
   its local Gateway requests and on its Speko Router requests. The marker
   holds no account or installation identifier and is not proof of identity.
   A copy without package metadata sends `speko-gateway/unknown`.
+- When an agent requests TTS admission timing, the Python helper sends
+  a fresh UUIDv4 prefixed with `voice-tts-v1:` as the idempotency key to
+  the relay. The prefix advertises support for a timing frame. It carries
+  no caller data and grants no authority.
 
 ## Speech adapter metadata
 
