@@ -1,5 +1,5 @@
-# json-mirror: asyncapi.json sha256:13beec6833bbdf2417622bae18eed98dbcedf6fe3c7222fd5e44063714dd3817
-# yaml-body: sha256:41c1bbe7c4801d2f9b122e42db4bccb9a8857ccaa189264361aabb8541c9835f
+# json-mirror: asyncapi.json sha256:3f71921ec4da3f32dc5edf4466f91925318202b7f1cd1c3fc67212a34438d091
+# yaml-body: sha256:c1feec4114fa9efaa974eb523b6053d4107ae5a2826ac02bc834a423e30d4c19
 #
 # This YAML document is the hand-authored, human-readable source of the
 # WebSocket contract. asyncapi.json is its checked-in JSON mirror: the same
@@ -165,10 +165,13 @@ channels:
       operationId: receiveTTSFrames
       summary: Frames the Router sends.
       description: >-
-        session.ready is always the first event frame; exactly one terminal
-        frame — session.closed or error — ends the session.
+        Only agent sessions reserving the voice-tts-v1:<lowercase UUIDv4>
+        idempotency key format may receive one session.admission hint
+        before session.ready or error. Wait for session.ready before sending
+        text. Exactly one terminal frame ends the session.
       message:
         oneOf:
+          - $ref: "#/components/messages/ttsSessionAdmission"
           - $ref: "#/components/messages/ttsSessionReady"
           - $ref: "#/components/messages/ttsUtteranceStarted"
           - $ref: "#/components/messages/ttsAudioOutput"
@@ -617,12 +620,26 @@ components:
         with a terminal session.closed frame.
       payload:
         $ref: "#/components/schemas/TTSSessionClose"
+    ttsSessionAdmission:
+      name: session.admission
+      title: TTS session.admission
+      summary: Optional timing hint only. It grants no lease or permission to retry.
+      payload:
+        type: object
+        additionalProperties: false
+        required: [type, path]
+        properties:
+          type:
+            type: string
+            enum: [session.admission]
+          path:
+            type: string
+            enum: [slot, ordinary]
     ttsSessionReady:
       name: session.ready
       title: TTS session.ready
       summary: >-
-        Confirms admission and reports the concrete route; always the first
-        event frame.
+        Confirms admission and reports the concrete route.
       payload:
         $ref: "#/components/schemas/TTSSessionReady"
     ttsUtteranceStarted:
@@ -1722,8 +1739,8 @@ components:
     TTSSessionReady:
       type: object
       description: >-
-        Confirms admission and reports the concrete route. It is always the
-        first event frame; the client must not append text before it. audio
+        Confirms admission and reports the concrete route. An optional agent
+        timing hint can precede ready. Wait for ready before appending text. audio
         is the format the binary audio frames will carry. Servers that
         predate the field omit it and do not report the format: depending on
         their version they send the requested format or pcm_s16le 24 kHz

@@ -975,3 +975,12 @@ nonretryable `request_timeout` without a request ID carrying the matching
 `admission_cancelled_sha256`. This is a correlation check on the trusted relay's
 response. It neither releases money nor retries. Older relays, disconnects, in-stream
 errors and plain timeouts give no such evidence.
+
+### First TTS admission event
+
+On an unkeyed TTS open, pass `on_tts_admission` to request the optional
+`session.admission` frame with a fresh `voice-tts-v1:<lowercase UUIDv4>` key.
+The callback receives `slot` or `ordinary` once before `on_open_reply`.
+The latter still observes the actual configure response. An older relay can
+send that response directly. The hint only selects a wait budget. It carries
+no lease, cancellation or permission to send text or repeat the request.
