@@ -945,3 +945,49 @@ async def test_cancelled_stt_open_requires_matching_evidence(case):
         finally:
             await client.aclose()
     assert seen == [key]
+
+
+@pytest.mark.parametrize("path", ["slot", "ordinary", "older", "twice", "unknown", "error"])
+async def test_tts_admission_is_one_optional_hint_before_the_configure_reply(path):
+    seen = []
+    keys = []
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        keys.append(request.headers["Idempotency-Key"])
+        await ws.receive_json()
+        if path != "older":
+            hint = {"type": "session.admission", "path": path if path in ("slot", "unknown") else "ordinary"}
+            await ws.send_json(hint)
+            if path == "twice":
+                await ws.send_json(hint)
+        if path == "error":
+            await ws.send_json({"type": "error", "error": {"code": "request_timeout"}})
+        elif path not in ("twice", "unknown"):
+            await ready(ws)
+        await ws.receive()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin
+        )
+        try:
+            opening = client.open(
+                config("tts"), on_tts_admission=seen.append, on_open_reply=lambda: seen.append("reply")
+            )
+            if path in ("twice", "unknown", "error"):
+                with pytest.raises(GatewayError) as failed:
+                    await opening
+                if path == "error":
+                    assert failed.value.code == "request_timeout"
+                assert seen == (["reply"] if path == "unknown" else ["ordinary", "reply"])
+            else:
+                stream = await opening
+                assert stream.metadata["request_id"] == "request-fixture"
+                assert seen == (["reply"] if path == "older" else [path, "reply"])
+                await stream.abandon()
+            assert len(keys) == 1 and keys[0].startswith("voice-tts-v1:")
+        finally:
+            await client.aclose()

@@ -258,6 +258,7 @@ class RelaySpeechClient:
         idempotency_key: str | None = None,
         auto_reconnect: bool | None = None,
         on_open_reply: Callable[[], None] | None = None,
+        on_tts_admission: Callable[[str], None] | None = None,
     ) -> RelaySpeechSession | ContinuingSpeechSession:
         """Open a native relay speech session.
 
@@ -283,8 +284,14 @@ class RelaySpeechClient:
         replayed with the other setting gets ``idempotency_conflict``.
 
         For plain sessions, ``on_open_reply`` runs when the initial configure
-        reply arrives, before validation or socket cleanup.
+        reply arrives, before validation or socket cleanup. For an unkeyed
+        TTS open, ``on_tts_admission`` opts into one optional earlier timing
+        hint ("slot" or "ordinary"). It never replaces the configure reply.
         """
+        if on_tts_admission is not None:
+            if config.kind != "tts" or idempotency_key is not None:
+                raise ValueError("TTS admission timing requires an unkeyed TTS open")
+            idempotency_key = f"voice-tts-v1:{uuid.uuid4()}"
         if config.kind not in _EVENTS:
             raise ValueError("RelaySpeechClient supports only STT and TTS")
         execution = config.execution
@@ -372,6 +379,19 @@ class RelaySpeechClient:
             )
             await websocket.send_json(configure)
             reply = await websocket.receive()
+            if on_tts_admission is not None:
+                try:
+                    first = _json(reply)
+                except GatewayError:
+                    if on_open_reply is not None:
+                        on_open_reply()
+                    raise
+                if first in (
+                    {"type": "session.admission", "path": "slot"},
+                    {"type": "session.admission", "path": "ordinary"},
+                ):
+                    on_tts_admission(first["path"])
+                    reply = await websocket.receive()
             if on_open_reply is not None:
                 on_open_reply()
             ready = _json(reply)
