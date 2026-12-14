@@ -39,6 +39,9 @@ const (
 	// protocol with its own session body. Public route: GET
 	// /v1/realtime?model=<id>; the exact model selects this protocol.
 	SpeechProtocolXAIRealtimeV1 SpeechProtocol = "xai.realtime.v1"
+	// SpeechProtocolFishRealtimeV1 is Fish Audio Realtime-1 Mini on the
+	// OpenAI Realtime event shape, metered in connected seconds.
+	SpeechProtocolFishRealtimeV1 SpeechProtocol = "fishaudio.realtime.v1"
 	// SpeechProtocolOpenAIRealtimeTranslationV1 is OpenAI realtime speech
 	// translation (gpt-realtime-translate) on the vendor's dedicated
 	// wss://api.openai.com/v1/realtime/translations socket — the only
@@ -74,7 +77,8 @@ const (
 func ValidSpeechProtocol(p SpeechProtocol) bool {
 	switch p {
 	case SpeechProtocolOpenAIRealtimeV1, SpeechProtocolOpenAILiveV1, SpeechProtocolGoogleLiveV1, SpeechProtocolXAIRealtimeV1,
-		SpeechProtocolOpenAIRealtimeTranslationV1, SpeechProtocolAlibabaLiveTranslateV1, SpeechProtocolInworldRealtimeV1:
+		SpeechProtocolOpenAIRealtimeTranslationV1, SpeechProtocolAlibabaLiveTranslateV1, SpeechProtocolInworldRealtimeV1,
+		SpeechProtocolFishRealtimeV1:
 		return true
 	}
 	return false
@@ -84,7 +88,7 @@ func ValidSpeechProtocol(p SpeechProtocol) bool {
 // natively, or "" for protocols the Router does not expose.
 func (p SpeechProtocol) PublicRoute() string {
 	switch p {
-	case SpeechProtocolOpenAIRealtimeV1, SpeechProtocolXAIRealtimeV1, SpeechProtocolInworldRealtimeV1:
+	case SpeechProtocolOpenAIRealtimeV1, SpeechProtocolXAIRealtimeV1, SpeechProtocolInworldRealtimeV1, SpeechProtocolFishRealtimeV1:
 		return "/v1/realtime"
 	case SpeechProtocolOpenAILiveV1:
 		return "/v1/live"
@@ -568,7 +572,7 @@ func ProviderControlAllowed(protocol SpeechProtocol, controlType string) bool {
 	switch protocol {
 	case SpeechProtocolOpenAILiveV1:
 		return liveProviderControls[controlType]
-	case SpeechProtocolOpenAIRealtimeV1, SpeechProtocolXAIRealtimeV1:
+	case SpeechProtocolOpenAIRealtimeV1, SpeechProtocolXAIRealtimeV1, SpeechProtocolFishRealtimeV1:
 		return realtimeProviderControls[controlType]
 	case SpeechProtocolOpenAIRealtimeTranslationV1:
 		return translationProviderControls[controlType]
@@ -586,7 +590,7 @@ func ProviderControlTypes(protocol SpeechProtocol) []string {
 	switch protocol {
 	case SpeechProtocolOpenAILiveV1:
 		table = liveProviderControls
-	case SpeechProtocolOpenAIRealtimeV1, SpeechProtocolXAIRealtimeV1:
+	case SpeechProtocolOpenAIRealtimeV1, SpeechProtocolXAIRealtimeV1, SpeechProtocolFishRealtimeV1:
 		table = realtimeProviderControls
 	case SpeechProtocolOpenAIRealtimeTranslationV1:
 		table = translationProviderControls
