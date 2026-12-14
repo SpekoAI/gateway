@@ -1023,15 +1023,21 @@ async def test_only_cancelled_http_open_reports_the_matching_key(native, case):
         seen.append(request.headers["Idempotency-Key"])
         await request.read()
         digest = hashlib.sha256(key.encode()).hexdigest()
-        body = {"error": {
-            "code": "request_timeout", "retryable": False,
-            "admission_cancelled_sha256": "0" * 64 if case == "wrong" else digest,
-        }}
+        body = {
+            "error": {
+                "code": "request_timeout",
+                "retryable": False,
+                "admission_cancelled_sha256": "0" * 64 if case == "wrong" else digest,
+            }
+        }
         if case == "stream":
-            return web.Response(content_type="text/event-stream",
-                                text=f"event: error\ndata: {json.dumps(body)}\n\n")
+            return web.Response(
+                content_type="text/event-stream",
+                text=f"event: error\ndata: {json.dumps(body)}\n\n",
+            )
         return web.json_response(
-            body, status=500 if case == "status" else 504,
+            body,
+            status=500 if case == "status" else 504,
             headers={"Speko-Request-ID": "req"} if case == "identified" else {},
         )
 
@@ -1039,8 +1045,13 @@ async def test_only_cancelled_http_open_reports_the_matching_key(native, case):
     app.router.add_post("/v1/llm/responses", reject)
     async with server(app, unix=native) as address:
         transport = (
-            dict(socket_path=address, local_auth_token="fixture", session_id="fixture")
-            if native else dict(base_url=address)
+            {
+                "socket_path": address,
+                "local_auth_token": "fixture",
+                "session_id": "fixture",
+            }
+            if native
+            else {"base_url": address}
         )
         client = RelayLLMClient(api_key="sk_speko_fixture", **transport)
         try:

@@ -915,7 +915,8 @@ async def test_cancelled_stt_open_requires_matching_evidence(case):
         await ws.prepare(request)
         await ws.receive_json()
         error = {
-            "code": "request_timeout", "retryable": case == "retryable",
+            "code": "request_timeout",
+            "retryable": case == "retryable",
             "admission_cancelled_sha256": hashlib.sha256(key.encode()).hexdigest(),
         }
         if case == "identified":
@@ -928,12 +929,17 @@ async def test_cancelled_stt_open_requires_matching_evidence(case):
 
     async with server(handle) as origin:
         client = RelaySpeechClient(
-            api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
         )
         try:
             with pytest.raises(GatewayError) as caught:
-                await client.open(config("tts" if case == "tts" else "stt"),
-                                  idempotency_key=key, auto_reconnect=False)
+                await client.open(
+                    config("tts" if case == "tts" else "stt"),
+                    idempotency_key=key,
+                    auto_reconnect=False,
+                )
             assert caught.value.admission_cancelled is (case == "matched")
             assert not caught.value.retryable
         finally:

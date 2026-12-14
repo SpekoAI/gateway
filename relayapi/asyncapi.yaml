@@ -1,5 +1,5 @@
-# json-mirror: asyncapi.json sha256:23dc89b80d40e74a5413a5806ca9cd7690623e36c16480d0fcf9355c198378e2
-# yaml-body: sha256:abc3a1ea460963971c820ca0c892c697eeec4b185a1de2c5f4fc96da566ff3f7
+# json-mirror: asyncapi.json sha256:13beec6833bbdf2417622bae18eed98dbcedf6fe3c7222fd5e44063714dd3817
+# yaml-body: sha256:41c1bbe7c4801d2f9b122e42db4bccb9a8857ccaa189264361aabb8541c9835f
 #
 # This YAML document is the hand-authored, human-readable source of the
 # WebSocket contract. asyncapi.json is its checked-in JSON mirror: the same

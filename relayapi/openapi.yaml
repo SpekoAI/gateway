@@ -1,5 +1,5 @@
-# json-mirror: openapi.json sha256:4ba0c8b2a7e9f25dd84548894068e78da2be7b9f39a705bb6cfabcb2262ae25d
-# yaml-body: sha256:5a3b0158828579eeb620d99c269f080f1318afa64477e78b48b48b3679e99704
+# json-mirror: openapi.json sha256:ff1b245b35d6827bb579851c163f76d7d315ed2a63ff42f60bf29b35e85936f2
+# yaml-body: sha256:e8c66a892952922a30754732f44efada97dfdacd7227c99a2b3708ce861cc0b5
 #
 # This YAML document is the hand-authored, human-readable source of the HTTP
 # contract. openapi.json is its checked-in JSON mirror: the same document,
