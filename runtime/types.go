@@ -192,7 +192,16 @@ type AdapterRequest struct {
 	// only in a mode it otherwise keeps off (Nari's server VAD) turns that mode
 	// on and sends protocol.EventSpeechEnded; every other adapter ignores it.
 	TurnEvents bool
+
+	// SilentCoverage asks a supporting STT adapter to report finalized silence
+	// in provider event order. Only direct adapter consumers opt in.
+	SilentCoverage bool
 }
+
+// EventSTTSilentCoverage is internal to the adapter's event stream. Data
+// carries covered_ms and the finalized audio window on the same clock as
+// transcript.final. It carries no transcript and never ends a turn by itself.
+const EventSTTSilentCoverage protocol.EventType = "stt.silent_coverage"
 
 // AudioDeliveryMode describes the cadence of audio supplied to an adapter.
 type AudioDeliveryMode string

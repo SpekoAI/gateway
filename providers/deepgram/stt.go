@@ -169,13 +169,14 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 	conn.SetReadLimit(a.maxMessageBytes)
 	streamCtx, cancel := context.WithCancel(context.Background())
 	stream := &stream{
-		conn:      conn,
-		ctx:       streamCtx,
-		cancel:    cancel,
-		events:    make(chan runtimepkg.ProviderEvent, a.eventBuffer),
-		flux:      isFluxModel(request.Plan.Route.Model),
-		extension: extensionID,
-		mono:      request.Media.Channels == 1,
+		conn:           conn,
+		ctx:            streamCtx,
+		cancel:         cancel,
+		events:         make(chan runtimepkg.ProviderEvent, a.eventBuffer),
+		flux:           isFluxModel(request.Plan.Route.Model),
+		extension:      extensionID,
+		mono:           request.Media.Channels == 1,
+		silentCoverage: request.SilentCoverage && !isFluxModel(request.Plan.Route.Model),
 		// Opus frames carry no fixed byte rate, so an Opus stream cannot
 		// bound covered_ms by the audio sent and never carries it.
 		pcmBytesPerSecond: pcmBytesPerSecond(*request.Media),
@@ -348,6 +349,7 @@ type stream struct {
 	// and bounds which vendor windows are believable; sentBytes counts only
 	// audio whose write succeeded and bounds what covered_ms publishes.
 	mono              bool
+	silentCoverage    bool
 	coveredEnd        float64
 	pcmBytesPerSecond int64
 	attemptedBytes    atomic.Int64
@@ -715,14 +717,27 @@ func (s *stream) emitResults(message inboundMessage, raw json.RawMessage) error 
 			return err
 		}
 	}
-	// An empty final still finalizes its window (silence), so the chain
-	// advances before the empty result is dropped.
-	s.extendCovered(message, raw)
-	transcript := ""
-	if alternatives := message.Channel.Alternatives; len(alternatives) > 0 && alternatives[0].Transcript != nil {
-		transcript = *alternatives[0].Transcript
+	alternatives := message.Channel.Alternatives
+	if len(alternatives) == 0 || alternatives[0].Transcript == nil {
+		// A missing transcript cannot prove that a window was silent.
+		return nil
 	}
+	previous := s.coveredEnd
+	s.extendCovered(message, raw)
+	transcript := *alternatives[0].Transcript
 	if transcript == "" {
+		// Keep silence in order with words. A separately polled watermark
+		// could run ahead of a transcript still queued in Events.
+		if s.silentCoverage && s.coveredEnd > previous {
+			return s.emit(runtimepkg.ProviderEvent{
+				Type: runtimepkg.EventSTTSilentCoverage,
+				Data: marshalData(map[string]any{
+					"audio_start_ms": milliseconds(message.Start),
+					"audio_end_ms":   milliseconds(s.coveredEnd),
+					"covered_ms":     s.covered(message),
+				}),
+			})
+		}
 		return nil
 	}
 	kind := protocol.EventTranscriptDelta

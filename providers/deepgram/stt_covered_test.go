@@ -357,3 +357,38 @@ func hasCoveredMS(t *testing.T, data json.RawMessage) bool {
 	_, ok := fields["covered_ms"]
 	return ok
 }
+
+func TestListenSilentCoverageIsOrderedAndOptIn(t *testing.T) {
+	t.Parallel()
+	for _, enabled := range []bool{false, true} {
+		s := coveredStream(10, 1)
+		s.silentCoverage = enabled
+		for _, raw := range []string{
+			`{"type":"Results","start":0,"duration":0.28,"is_final":true,"channel":{"alternatives":[{"transcript":"before"}]}}`,
+			`{"type":"Results","start":0.28,"duration":0.2,"is_final":false,"channel":{"alternatives":[{"transcript":""}]}}`,
+			`{"type":"Results","start":0.28,"duration":0.2,"is_final":true,"channel":{"alternatives":[{}]}}`,
+			`{"type":"Results","start":0.48,"duration":0.12,"is_final":true,"channel":{"alternatives":[{"transcript":""}]}}`,
+			`{"type":"Results","start":0.28,"duration":0.3605,"is_final":true,"channel":{"alternatives":[{"transcript":"","words":[{"word":"private"}]}]}}`,
+			`{"type":"Results","start":0.28,"duration":0.3605,"is_final":true,"channel":{"alternatives":[{"transcript":""}]}}`,
+			`{"type":"Results","start":0.6405,"duration":0.3595,"is_final":true,"channel":{"alternatives":[{"transcript":"after"}]}}`,
+		} {
+			if err := s.handleMessage([]byte(raw), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		close(s.events)
+		if first := <-s.events; first.Type != protocol.EventTranscriptFinal {
+			t.Fatalf("first = %+v", first)
+		}
+		if enabled {
+			event := <-s.events
+			if event.Type != runtimepkg.EventSTTSilentCoverage || len(event.Extensions) != 0 || event.Billing != nil ||
+				string(event.Data) != `{"audio_end_ms":641,"audio_start_ms":280,"covered_ms":640}` {
+				t.Fatalf("silence = %+v (%s)", event, event.Data)
+			}
+		}
+		if last := <-s.events; last.Type != protocol.EventTranscriptFinal || len(s.events) != 0 {
+			t.Fatalf("last = %+v, extra events = %d", last, len(s.events))
+		}
+	}
+}
