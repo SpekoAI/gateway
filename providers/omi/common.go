@@ -31,6 +31,31 @@ const (
 	batchAutoLanguage = "auto"
 )
 
+// servingModels lists, for each routed model, the other models Omi may report
+// as the one that served it. Since 2026-12-10 Omi serves a request for
+// omi-medical-1 with Medical-2 (docs.omi.health/changelog). On 2026-12-15 an
+// upload to the US host asking for omi-medical-1 answered model omi-medical-1
+// and model_build omi-medical-2@6db09d588eab. The route, the price and the
+// billed model stay omi-medical-1.
+var servingModels = map[string][]string{
+	Model: {"omi-medical-2"},
+}
+
+// servedAsRequested reports whether reported, a served model or the model
+// part of a build id, is the requested model or one Omi serves it with. Any
+// other model is a silent substitution and must fail.
+func servedAsRequested(requested, reported string) bool {
+	if reported == requested {
+		return true
+	}
+	for _, model := range servingModels[requested] {
+		if reported == model {
+			return true
+		}
+	}
+	return false
+}
+
 // languages are the base codes Omi transcribes on both surfaces. Only en is
 // medically validated; the others are Omi's "testing only" languages.
 var languages = map[string]struct{}{

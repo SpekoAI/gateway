@@ -608,8 +608,10 @@ func parseBatchResponse(body []byte, headerRequestID string, requested batchRequ
 	// host may omit model, so the build id (<model>@<hash>) is checked too.
 	served := strings.TrimSpace(payload.Model)
 	built, _, _ := strings.Cut(strings.TrimSpace(payload.ModelBuild), "@")
-	if (served != "" && served != requested.model) || (built != "" && built != requested.model) {
-		return nil, &runtimepkg.ProviderError{Code: batchhttp.CodeUnavailable, Message: fmt.Sprintf("Omi served model %q, requested %q", firstNonEmpty(served, built), requested.model)}
+	for _, reported := range []string{served, built} {
+		if reported != "" && !servedAsRequested(requested.model, reported) {
+			return nil, &runtimepkg.ProviderError{Code: batchhttp.CodeUnavailable, Message: fmt.Sprintf("Omi served model %q, requested %q", reported, requested.model)}
+		}
 	}
 	requestID := firstNonEmpty(strings.TrimSpace(payload.RequestID), strings.TrimSpace(headerRequestID))
 	if len(requestID) > 512 {
