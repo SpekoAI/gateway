@@ -102,7 +102,7 @@ def _judge_final(
     started = asyncio.get_running_loop().time()
     # A correlated Nova final can span multiple stable windows, each with its own
     # canonical text on its last attributed part. Empty acknowledgements add no words.
-    if any(part.nova_commit for part in parts):
+    if any(getattr(part, "nova_commit", None) for part in parts):
         canonical = (part.text if part.canonical_text is None else part.canonical_text for part in parts)
         text = " ".join(chunk for chunk in canonical if chunk)
     else:
@@ -870,8 +870,9 @@ class NativeSpeechStream(stt.RecognizeStream):
                         )
                     self._finals.append(event)
                     if self._drop_final is not None:
+                        commit = getattr(event, "nova_commit", None)
                         if (
-                            self._open_parts and self._open_parts[0].nova_commit
+                            self._open_parts and getattr(self._open_parts[0], "nova_commit", None)
                             and self._open_parts[-1].speaker_scope != event.speaker_scope
                         ):
                             self._judge(tuple(self._open_parts))
@@ -881,10 +882,10 @@ class NativeSpeechStream(stt.RecognizeStream):
                         # keep its words with the tail. Otherwise _kept_finals filters
                         # them at publication. Ordinary finals are judged as they arrive.
                         provisional = (
-                            self._commit_release is not None and event.nova_commit
-                            or self._open_parts[0].nova_commit and not event.nova_commit
+                            self._commit_release is not None and commit
+                            or getattr(self._open_parts[0], "nova_commit", None) and not commit
                         )
-                        if _final_closes(event) and not event.nova_prefix and not provisional:
+                        if _final_closes(event) and not getattr(event, "nova_prefix", False) and not provisional:
                             self._judge(tuple(self._open_parts))
                             self._open_parts = []
                     if (
