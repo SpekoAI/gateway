@@ -348,11 +348,28 @@ func TestBatchWithoutDurationLeavesBillingIncomplete(t *testing.T) {
 	}
 }
 
+// TestBatchAcceptsMedical2ServingMedical1 replays the US host's answer to an
+// omi-medical-1 upload on 2026-12-15: Omi serves that id with Medical-2.
+func TestBatchAcceptsMedical2ServingMedical1(t *testing.T) {
+	t.Parallel()
+	fake := newFakeOmiAPI(t, http.StatusOK, `{"text":"Patient reports chest pain.","language":"en","segments":[],"duration":10.56,"model":"omi-medical-1","model_build":"omi-medical-2@6db09d588eab","request_id":"req_m2","metadata":{"api_version":"2026-07-01","model_build":"omi-medical-2@6db09d588eab"},"profile":"default","language_source":"requested"}`)
+	result, err := transcribe(t, fake, BatchConfig{}, uploadRequest(fake.endpoint(), "en", wav(3200, 3200)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Text != "Patient reports chest pain." {
+		t.Fatalf("text = %q", result.Text)
+	}
+	checkBilling(t, result, 10560, "req_m2")
+}
+
 func TestBatchRefusesAnotherServedModel(t *testing.T) {
 	t.Parallel()
 	for _, body := range []string{
 		`{"text":"x","duration":1.0,"model_build":"omi-general-1@abc"}`,
 		`{"text":"x","duration":1.0,"model":"omi-general-1"}`,
+		`{"text":"x","duration":1.0,"model":"omi-medical-1","model_build":"omi-general-1@abc"}`,
+		`{"text":"x","duration":1.0,"model":"omi-general-1","model_build":"omi-medical-2@6db09d588eab"}`,
 	} {
 		fake := newFakeOmiAPI(t, http.StatusOK, body)
 		_, err := transcribe(t, fake, BatchConfig{}, uploadRequest(fake.endpoint(), "en", wav(3200, 3200)))

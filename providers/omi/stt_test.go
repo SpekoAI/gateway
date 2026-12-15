@@ -449,6 +449,21 @@ func TestOpenFailsWhenOmiServesAnotherModel(t *testing.T) {
 	}
 }
 
+func TestOpenAcceptsMedical2ServingMedical1(t *testing.T) {
+	t.Parallel()
+	fake := newFakeStream(t)
+	fake.served = "omi-medical-2"
+	stream, err := newTestSTT(t, fake, STTConfig{}).Open(context.Background(), sttRequest(fake.endpoint()))
+	if err != nil {
+		t.Fatalf("Open error = %v", err)
+	}
+	defer func() { _ = stream.Close(context.Background()) }()
+	ready := nextSTTEvent(t, stream)
+	if ready.Type != protocol.EventSessionReady || dataOf(t, ready)["provider_model"] != "omi-medical-2" {
+		t.Fatalf("first event = %s %s, want session.ready served by omi-medical-2", ready.Type, ready.Data)
+	}
+}
+
 func TestOpenTimesOutWithoutReady(t *testing.T) {
 	t.Parallel()
 	fake := newFakeStream(t)

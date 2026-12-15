@@ -792,8 +792,9 @@ type readyFrame struct {
 	} `json:"model"`
 }
 
-// opened handles ready: a model other than the one asked for fails Open,
-// because Omi serves an unknown model silently as omi-medical-1. Otherwise it
+// opened handles ready: a model other than the one asked for, or one Omi
+// serves it with (servingModels), fails Open, because Omi serves an unknown
+// model silently as omi-medical-1. Otherwise it
 // releases Open, then queues session.ready and the opening usage. The sends
 // follow settleSetup because the runtime only starts draining Events once
 // Open has returned. A repeated ready announces nothing new.
@@ -807,7 +808,7 @@ func (s *sttStream) opened(raw []byte) {
 	if ready.Model != nil {
 		served = strings.TrimSpace(ready.Model.Served)
 	}
-	if served != s.model {
+	if !servedAsRequested(s.model, served) {
 		s.fail(&runtimepkg.ProviderError{
 			Code:    "provider_unavailable",
 			Message: fmt.Sprintf("Omi STT served model %q, requested %q", served, s.model),
