@@ -210,7 +210,7 @@ func sttRequest(endpoint string) runtimepkg.AdapterRequest {
 		Kind: protocol.SessionKindSTT,
 		Plan: protocol.SessionPlan{
 			Execution: protocol.Execution{ProviderRoute: protocol.RouteSpekoRelay, CredentialSource: protocol.CredentialsManaged},
-			Route: protocol.PlanRoute{Provider: ProviderName, Model: Model, Adapter: STTAdapterID, Transport: protocol.TransportWebSocket, Endpoint: endpoint,
+			Route: protocol.PlanRoute{Provider: ProviderName, Model: ModelMedical1, Adapter: STTAdapterID, Transport: protocol.TransportWebSocket, Endpoint: endpoint,
 				Credential: &protocol.DelegatedCredential{Kind: protocol.CredentialRelayAccess, Value: testKey, ExpiresAt: time.Now().Add(time.Minute)}},
 		},
 		Media:   &protocol.MediaFormat{Encoding: "pcm_s16le", SampleRateHz: 16_000, Channels: 1},
@@ -356,7 +356,7 @@ func TestOpenSendsTheStartFrameAndWaitsForReady(t *testing.T) {
 		t.Fatalf("session_id = %q, want a v4 UUID", sessionID)
 	}
 	want := map[string]any{
-		"type": "start", "api_key": testKey, "session_id": sessionID, "model": Model,
+		"type": "start", "api_key": testKey, "session_id": sessionID, "model": ModelMedical1,
 		"streaming_mode": "realtime", "event_schema": "omi-agent-v1", "audio_format": "pcm_s16le",
 		"sample_rate_hz": float64(16000), "channels": float64(1), "language": "en",
 		"diarization": map[string]any{"enabled": false},
@@ -366,11 +366,11 @@ func TestOpenSendsTheStartFrameAndWaitsForReady(t *testing.T) {
 	}
 	ready := nextSTTEvent(t, stream)
 	data := dataOf(t, ready)
-	if ready.Type != protocol.EventSessionReady || data["provider_model"] != Model || data["provider_request_id"] != sessionID || data["max_session_s"] != float64(1800) {
+	if ready.Type != protocol.EventSessionReady || data["provider_model"] != ModelMedical1 || data["provider_request_id"] != sessionID || data["max_session_s"] != float64(1800) {
 		t.Fatalf("first event = %s %s, want session.ready", ready.Type, ready.Data)
 	}
 	usage := nextSTTEvent(t, stream)
-	if usage.Type != protocol.EventUsageObserved || usage.Billing == nil || usage.Billing.Complete || usage.Billing.Model != Model ||
+	if usage.Type != protocol.EventUsageObserved || usage.Billing == nil || usage.Billing.Complete || usage.Billing.Model != ModelMedical1 ||
 		usage.Billing.Mode != "streaming" || usage.Billing.Language != "" || usage.Billing.ProviderRequestID != sessionID {
 		t.Fatalf("opening usage = %s %+v", usage.Type, usage.Billing)
 	}
@@ -444,7 +444,7 @@ func TestOpenFailsWhenOmiServesAnotherModel(t *testing.T) {
 	_, err := newTestSTT(t, fake, STTConfig{}).Open(context.Background(), sttRequest(fake.endpoint()))
 	var providerErr *runtimepkg.ProviderError
 	if !errors.As(err, &providerErr) || providerErr.Code != "provider_unavailable" || providerErr.Retryable ||
-		!strings.Contains(providerErr.Message, "omi-general-1") || !strings.Contains(providerErr.Message, Model) {
+		!strings.Contains(providerErr.Message, "omi-general-1") || !strings.Contains(providerErr.Message, ModelMedical1) {
 		t.Fatalf("Open error = %#v, want a served-model mismatch", err)
 	}
 }
@@ -491,7 +491,7 @@ func TestOpenServesMedical2ByItsOwnID(t *testing.T) {
 func TestOpenRefusesMedical1ServingMedical2(t *testing.T) {
 	t.Parallel()
 	fake := newFakeStream(t)
-	fake.served = Model
+	fake.served = ModelMedical1
 	request := sttRequest(fake.endpoint())
 	request.Plan.Route.Model = ModelMedical2
 	_, err := newTestSTT(t, fake, STTConfig{}).Open(context.Background(), request)
@@ -665,7 +665,7 @@ func TestCloseSendsStopAndBillsTheRecordsAudioMS(t *testing.T) {
 	billing := usage.Billing
 	_, start, _, _, _, controls := fake.snapshot()
 	if !billing.Complete || billing.Quantities["duration_seconds"] != 1990 || billing.QuantityDenominator("duration_seconds") != 1000 ||
-		billing.Mode != "streaming" || billing.Model != Model || billing.Language != "" || billing.ProviderRequestID != start["session_id"] {
+		billing.Mode != "streaming" || billing.Model != ModelMedical1 || billing.Language != "" || billing.ProviderRequestID != start["session_id"] {
 		t.Fatalf("closing billing = %+v", billing)
 	}
 	// The public payload is the correlation ID and the bytes sent; Omi's

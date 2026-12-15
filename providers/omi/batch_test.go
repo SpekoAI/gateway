@@ -183,7 +183,7 @@ func uploadRequest(endpoint, language string, audio []byte) runtimepkg.BatchTran
 		Plan: protocol.SessionPlan{
 			PlanID: "plan_1", SessionID: "sess_1", AttemptID: "attempt_1",
 			Execution: protocol.Execution{ProviderRoute: protocol.RouteProviderDirect, CredentialSource: protocol.CredentialsBYOK},
-			Route: protocol.PlanRoute{Provider: ProviderName, Model: Model, Adapter: BatchAdapterID, Transport: protocol.TransportHTTP, Endpoint: endpoint,
+			Route: protocol.PlanRoute{Provider: ProviderName, Model: ModelMedical1, Adapter: BatchAdapterID, Transport: protocol.TransportHTTP, Endpoint: endpoint,
 				Credential: &protocol.DelegatedCredential{Kind: protocol.CredentialBearer, Value: testKey, ExpiresAt: time.Now().Add(time.Minute)}},
 		},
 		Options:    protocol.RequestOptions{Language: language},
@@ -217,7 +217,7 @@ func transcribe(t *testing.T, fake *fakeOmiAPI, config BatchConfig, request runt
 
 func checkBilling(t *testing.T, result *runtimepkg.BatchTranscription, thousandths int64, requestID string) {
 	t.Helper()
-	checkBillingFor(t, result, Model, thousandths, requestID)
+	checkBillingFor(t, result, ModelMedical1, thousandths, requestID)
 }
 
 func checkBillingFor(t *testing.T, result *runtimepkg.BatchTranscription, model string, thousandths int64, requestID string) {
@@ -244,7 +244,7 @@ func TestBatchUploadsVerboseJSONAndBillsTheVendorDuration(t *testing.T) {
 	if upload.authorization != "Bearer "+testKey || upload.path != batchPath {
 		t.Fatalf("auth = %q path = %q", upload.authorization, upload.path)
 	}
-	want := map[string]string{"model": Model, "language": "es", "response_format": "verbose_json"}
+	want := map[string]string{"model": ModelMedical1, "language": "es", "response_format": "verbose_json"}
 	if fmt.Sprint(upload.fields) != fmt.Sprint(want) {
 		t.Fatalf("fields = %v, want %v", upload.fields, want)
 	}

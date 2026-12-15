@@ -31,9 +31,8 @@ const (
 	// BatchEndpoint is the prerecorded twin of the realtime socket, on the
 	// same US host. It serves the same model.
 	BatchEndpoint = "https://api.us.omi.health/v1/audio/transcriptions"
-	// BatchModel is the model an upload asks for on the omi-medical-1 row.
-	// Every model the socket accepts (models) is also accepted here, under
-	// its own id.
+	// BatchModel is the model an upload asks for by default. Every model the
+	// socket accepts (models) is also accepted here, under its own id.
 	BatchModel = Model
 	// BatchMaxAudioBytes is the largest PCM payload an upload carries: the
 	// relay catalog's MaxPCMBytes for this row. The WAV header and the

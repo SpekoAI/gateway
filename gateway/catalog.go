@@ -198,10 +198,11 @@ var providerCatalog = []CatalogEntry{
 	{Provider: "hopper", Kind: protocol.SessionKindTTS, Adapter: "hopper.tts.v1", DefaultModel: "qwen3-tts", DefaultVoice: "elena", Transport: protocol.TransportHTTP, Endpoint: "https://api.withhopper.com/v1/audio/speech"},
 	// Omi Health: omi-medical-1 and omi-medical-2 over the US (Ohio) realtime
 	// socket, with the key inside the JSON start frame. 16 kHz mono PCM16
-	// only. A bare pin stays on omi-medical-1. The prerecorded sibling (POST
+	// only. omi-medical-2 is the default since Omi retired omi-medical-1
+	// (2026-12-10); omi-medical-1 stays accepted. The prerecorded sibling (POST
 	// /v1/audio/transcriptions) is a BatchTranscriber, which this catalog
 	// does not publish.
-	{Provider: "omi", Kind: protocol.SessionKindSTT, Adapter: "omi.stt.v1", DefaultModel: "omi-medical-1", Models: []string{"omi-medical-1", "omi-medical-2"}, Transport: protocol.TransportWebSocket, Endpoint: "wss://api.us.omi.health/v1/stream"},
+	{Provider: "omi", Kind: protocol.SessionKindSTT, Adapter: "omi.stt.v1", DefaultModel: "omi-medical-2", Models: []string{"omi-medical-2", "omi-medical-1"}, Transport: protocol.TransportWebSocket, Endpoint: "wss://api.us.omi.health/v1/stream"},
 	{Provider: "speechmatics", Kind: protocol.SessionKindSTT, Adapter: "speechmatics.stt.v1", DefaultModel: "standard", Models: []string{"standard", "enhanced"}, Transport: protocol.TransportWebSocket, Endpoint: "wss://global.rt.speechmatics.com/v2/"},
 }
 

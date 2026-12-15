@@ -1,6 +1,7 @@
 // Package omi is the relay's integration for Omi Health, which serves the
-// omi-medical-1 and omi-medical-2 transcription models over a realtime socket
-// and a prerecorded upload. One API key serves both surfaces.
+// omi-medical-2 transcription model (the default) and its retired
+// predecessor's id, omi-medical-1, over a realtime socket and a prerecorded
+// upload. One API key serves both surfaces.
 //
 // # Wire facts this package is built on
 //
