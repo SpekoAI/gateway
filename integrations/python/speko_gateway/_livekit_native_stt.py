@@ -100,7 +100,13 @@ def _judge_final(
     """Starts `drop_final` on one provider final as it arrives, so the app reads its own state at that
     moment. A final with no words is never judged."""
     started = asyncio.get_running_loop().time()
-    text = parts[-1].canonical_text or " ".join(part.text for part in parts)
+    # A correlated Nova final can span multiple stable windows, each with its own
+    # canonical text on its last attributed part. Empty acknowledgements add no words.
+    if any(part.nova_commit for part in parts):
+        canonical = (part.text if part.canonical_text is None else part.canonical_text for part in parts)
+        text = " ".join(chunk for chunk in canonical if chunk)
+    else:
+        text = parts[-1].canonical_text or " ".join(part.text for part in parts)
     if not text.strip():
         return _Decision(None, started)
     try:
@@ -864,8 +870,21 @@ class NativeSpeechStream(stt.RecognizeStream):
                         )
                     self._finals.append(event)
                     if self._drop_final is not None:
+                        if (
+                            self._open_parts and self._open_parts[0].nova_commit
+                            and self._open_parts[-1].speaker_scope != event.speaker_scope
+                        ):
+                            self._judge(tuple(self._open_parts))
+                            self._open_parts = []
                         self._open_parts.append(event)
-                        if _final_closes(event):
+                        # The early commit is provisional until the VAD ends. On a resume,
+                        # keep its words with the tail. Otherwise _kept_finals filters
+                        # them at publication. Ordinary finals are judged as they arrive.
+                        provisional = (
+                            self._commit_release is not None and event.nova_commit
+                            or self._open_parts[0].nova_commit and not event.nova_commit
+                        )
+                        if _final_closes(event) and not event.nova_prefix and not provisional:
                             self._judge(tuple(self._open_parts))
                             self._open_parts = []
                     if (

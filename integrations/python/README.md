@@ -753,6 +753,13 @@ The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
   platform's decision, not the wrapper's.
 - Custom audio processing that replaces a frame must keep its userdata and
   duration.
+- On an opted-in Nova stream, stable prefixes marked `interim: true` and
+  their correlated answer form one final for `drop_final`. The predicate
+  receives each window's canonical words once, including when a silent
+  tail produces an empty acknowledgement. An early flush waits for the
+  local endpoint. If speech resumes, its remaining words join the same
+  check. A prefix without its matching answer cannot cross a physical
+  stream or close into a completed turn.
 - `STT(drop_final=...)` (native relay STT, streaming) drops provider
   transcripts before the turn is formed (an echo guard, for example). It is
   called as `drop_final(text, final=True)` when each provider final arrives,

@@ -48,6 +48,10 @@ class LiveKitSpeechEvent:
     # The input.commit a relay final answers, "" on a final the provider sent
     # on its own (and on every other event).
     commit_id: str = ""
+    # A stable prefix tagged by the physical Nova socket stays part of its commit's final,
+    # including each part of an attributed prefix. Other providers also use "interim".
+    nova_commit: str | None = None
+    nova_prefix: bool = False
 
 
 @dataclass(frozen=True)
@@ -358,6 +362,7 @@ class LiveKitSTTStream:
         event: its usage has arrived and no transcript follows, only the
         socket is left to close. A failed commit fails the stream instead."""
         failed_commit = False
+        prefix = None
         async for event in self._session.events():
             if event.type == "error":
                 raise _stream_error(event)
@@ -373,6 +378,8 @@ class LiveKitSTTStream:
                 )
                 continue
             if event.type in _CONTINUATION_EVENTS:
+                if prefix is not None:
+                    raise _commit_failed()
                 self._continuation_event(event)
                 # The stream sees session.reconnecting (interim text is void)
                 # and session.gap (the turn's transcript may miss words).
@@ -388,12 +395,22 @@ class LiveKitSTTStream:
                     raise _commit_failed()
                 failed_commit = True
                 continue
+            if event.type == "transcript.final":
+                commit = getattr(event, "nova_commit", None)
+                scope = (getattr(event, "speaker_scope", None), commit)
+                if prefix is not None and prefix != scope:
+                    raise _commit_failed()
+                prefix = scope if commit and event.data.get("interim") is True else None
+                if prefix is not None and event.data.get("commit_id"):
+                    raise _commit_failed()
+            elif prefix is not None and event.type == "session.closed":
+                raise _commit_failed()
             if terminal and event.type == "session.closed" and not failed_commit:
                 yield LiveKitSpeechEvent(type="session.closed")
                 continue
             for mapped in _speech_events(event, local_speakers=self._local_speakers):
                 yield self._scoped(mapped)
-        if failed_commit:
+        if failed_commit or prefix is not None:
             raise _commit_failed()
 
     def _continuation_event(self, event: CanonicalEvent) -> None:
@@ -462,6 +479,8 @@ def _speech_events(
         language=str(data.get("language", "")),
         speaker_id=_speaker(data.get("speaker"), local_speakers=local_speakers),
         speaker_scope=getattr(event, "speaker_scope", None),
+        nova_commit=getattr(event, "nova_commit", None),
+        nova_prefix=bool(getattr(event, "nova_commit", None)) and data.get("interim") is True,
         canonical_text=str(data.get("text", ""))
         if event.type == "transcript.final"
         else None,

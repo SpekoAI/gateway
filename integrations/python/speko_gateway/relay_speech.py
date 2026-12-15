@@ -968,6 +968,11 @@ class RelaySpeechSession:
                         del data["commit_id"]
                     else:
                         _log.info("relay speech final %.0f ms after commit", (time.monotonic() - sent) * 1000)
+                nova_commit = None
+                if event == "transcript.final" and self.nova_commit_coverage:
+                    nova_commit = data.get("commit_id")
+                    if nova_commit is None and data.get("interim") is True and len(self._commits) == 1:
+                        nova_commit = next(iter(self._commits))
                 segments = data.get("segments")
                 if (
                     event == "transcript.final"
@@ -978,7 +983,8 @@ class RelaySpeechSession:
                     data["audio_start_ms"] = segments[0].get("start_ms")
                     data["audio_end_ms"] = segments[-1].get("end_ms")
                 yield CanonicalEvent(
-                    type=_EVENT_NAMES.get(event, event), data=data, speaker_scope=self._speaker_scope
+                    type=_EVENT_NAMES.get(event, event), data=data, speaker_scope=self._speaker_scope,
+                    nova_commit=nova_commit,
                 )
             if not self._terminal and not self._closed and not self._closing:
                 raise GatewayError(

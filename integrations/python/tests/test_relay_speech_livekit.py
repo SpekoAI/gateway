@@ -5510,7 +5510,12 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
     answered, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     resumed = mode in {"resume", "resume_late"}
     held = mode in {"late", "resume_late", "timeout"}
-    positions, received = [], bytearray()
+    positions, received, checked = [], bytearray(), []
+
+    async def guard(text, *, final):
+        assert final
+        checked.append(text)
+        return text in {"echo first", "echo first continued second"}
     source = owned_probability_vad(
         "inference", min_speech_duration=0.02, min_silence_duration=0.25, prefix_padding_duration=0
     )
@@ -5533,12 +5538,16 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
                 index = len(positions)
                 assert control["commit_id"] == f"voice-nova-v1:{index}"
                 text = "first" if index == 1 else "second" if index == 2 and resumed else ""
+                if index == 1 and mode in {"filtered", "resume", "close", "cancel", "timeout"}:
+                    await ws.send_json({"type": "transcript.final", "text": "echo", "interim": True})
                 answered.set()
                 if mode == "timeout":
                     continue
                 if held and index == 1:
                     await release.wait()
                 await ws.send_json({"type": "transcript.final", "text": text, "commit_id": control["commit_id"]})
+                if index == 1 and mode == "resume":
+                    await ws.send_json({"type": "transcript.final", "text": "continued"})
             elif control["type"] == "session.close":
                 await ws.send_json({"type": "session.closed", "usage": {}})
                 await ws.close()
@@ -5556,7 +5565,7 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
         model = STT(
             client, provider="deepgram", model="nova-3", credential_source="managed",
             turn_vad=source, auto_reconnect=False, session_stream=True,
-            drop_final=(lambda *_args, **_kwargs: True) if mode == "filtered" else None,
+            drop_final=guard,
         )
         options = APIConnectOptions(max_retry=0, timeout=0.5) if mode == "timeout" else DEFAULT_API_CONNECT_OPTIONS
         stream = model.stream(manual_turns=True, conn_options=options)
@@ -5585,7 +5594,7 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
                 assert not any(event.type in (stt.SpeechEventType.FINAL_TRANSCRIPT, stt.SpeechEventType.END_OF_SPEECH) for event in events)
             if mode == "cancel":
                 await asyncio.wait_for(stream.aclose(), 2)
-                assert not completed.is_set()
+                assert not completed.is_set() and not checked
                 return
             if resumed:
                 push(True, 2)
@@ -5595,7 +5604,7 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
                 if mode == "timeout":
                     with pytest.raises(APIConnectionError):
                         await asyncio.wait_for(collector, 3)
-                    assert not completed.is_set()
+                    assert not completed.is_set() and not checked
                     return
                 if held:
                     async def caught_up():
@@ -5624,8 +5633,11 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
         assert timings[0].used is (not resumed and mode != "close")
     end = len(sent) // 2
     assert positions == ([end, end] if mode == "disabled" else [7 * 512, end, end] if resumed else [7 * 512, end])
+    filtered = mode in {"filtered", "resume", "close"}
+    phrase = "first continued second" if mode == "resume" else "first second" if resumed else "first"
+    assert checked == [("echo " if filtered else "") + phrase]
     assert [event.alternatives[0].text for event in events if event.type is stt.SpeechEventType.FINAL_TRANSCRIPT] == (
-        [] if mode == "filtered" else ["first", "second"] if resumed else ["first"]
+        [] if filtered else ["first", "second"] if resumed else ["first"]
     )
     ends = [event for event in events if event.type is stt.SpeechEventType.END_OF_SPEECH]
     assert len(ends) == 1
