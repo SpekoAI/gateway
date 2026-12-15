@@ -5499,3 +5499,135 @@ async def test_stt_turns_commit_a_bound_turn_while_the_local_vad_still_hears_spe
             await session.aclose()
             await model.aclose()
             await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "mode", ["unchanged", "resume", "resume_late", "late", "filtered", "disabled", "cancel", "timeout", "close"]
+)
+async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode, caplog):
+    """A 128 ms pause can start finalization. Only the normal 250 ms end publishes a turn."""
+    caplog.set_level(logging.INFO)
+    answered, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    resumed = mode in {"resume", "resume_late"}
+    held = mode in {"late", "resume_late", "timeout"}
+    positions, received = [], bytearray()
+    source = owned_probability_vad(
+        "inference", min_speech_duration=0.02, min_silence_duration=0.25, prefix_padding_duration=0
+    )
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json({
+            "type": "session.ready", "request_id": "nova", "commit_ids": True,
+            "route": {"provider": "deepgram", "model": "nova-3", "region": "owned"},
+        })
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                received.extend(message.data)
+                continue
+            control = json.loads(message.data)
+            if control["type"] == "input.commit":
+                positions.append(len(received) // 2)
+                index = len(positions)
+                assert control["commit_id"] == f"voice-nova-v1:{index}"
+                text = "first" if index == 1 else "second" if index == 2 and resumed else ""
+                answered.set()
+                if mode == "timeout":
+                    continue
+                if held and index == 1:
+                    await release.wait()
+                await ws.send_json({"type": "transcript.final", "text": text, "commit_id": control["commit_id"]})
+            elif control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    class Owner(RelaySpeechClient):
+        async def open(self, *args, **kwargs):
+            session = await super().open(*args, nova_commit_coverage=True, **kwargs)
+            assert session.nova_commit_coverage
+            session.nova_flush_overlap = mode != "disabled"
+            return session
+
+    async with peer(handle) as origin:
+        client = Owner(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = STT(
+            client, provider="deepgram", model="nova-3", credential_source="managed",
+            turn_vad=source, auto_reconnect=False, session_stream=True,
+            drop_final=(lambda *_args, **_kwargs: True) if mode == "filtered" else None,
+        )
+        options = APIConnectOptions(max_retry=0, timeout=0.5) if mode == "timeout" else DEFAULT_API_CONNECT_OPTIONS
+        stream = model.stream(manual_turns=True, conn_options=options)
+        events, sent = [], bytearray()
+
+        def push(voice, windows):
+            for _ in range(windows):
+                data = (b"\xff\x0f" if voice else b"\0\0") * 512
+                sent.extend(data)
+                stream.push_frame(rtc.AudioFrame(data=data, sample_rate=16000, num_channels=1, samples_per_channel=512))
+
+        async def collect():
+            async for event in stream:
+                events.append(event)
+                if event.type is stt.SpeechEventType.END_OF_SPEECH:
+                    completed.set()
+
+        collector = asyncio.create_task(collect())
+        try:
+            push(True, 3)
+            push(False, 4)
+            if mode != "disabled":
+                await asyncio.wait_for(answered.wait(), 2)
+                if not held:
+                    await asyncio.wait_for(asyncio.shield(stream._commit_answer), 2)
+                assert not any(event.type in (stt.SpeechEventType.FINAL_TRANSCRIPT, stt.SpeechEventType.END_OF_SPEECH) for event in events)
+            if mode == "cancel":
+                await asyncio.wait_for(stream.aclose(), 2)
+                assert not completed.is_set()
+                return
+            if resumed:
+                push(True, 2)
+                push(False, 4)
+            if mode != "close":
+                push(False, 4)
+                if mode == "timeout":
+                    with pytest.raises(APIConnectionError):
+                        await asyncio.wait_for(collector, 3)
+                    assert not completed.is_set()
+                    return
+                if held:
+                    async def caught_up():
+                        while not stream._commit_release.done() or stream._processed_samples < len(sent) // 2:
+                            await asyncio.sleep(0)
+
+                    await asyncio.wait_for(caught_up(), 2)
+                    assert not completed.is_set()
+                release.set()
+                await asyncio.wait_for(completed.wait(), 2)
+            stream.end_input()
+            await asyncio.wait_for(collector, 3)
+        finally:
+            release.set()
+            await stream.aclose()
+            await asyncio.gather(collector, return_exceptions=True)
+            await model.aclose()
+            await client.aclose()
+    assert received == sent
+    timings = [record for record in caplog.records if record.message == "native stt Nova flush"]
+    if mode == "disabled":
+        assert not timings
+    else:
+        assert len(timings) == 1
+        assert timings[0].overlap_ms >= 0 and timings[0].answer_ready is (not held)
+        assert timings[0].used is (not resumed and mode != "close")
+    end = len(sent) // 2
+    assert positions == ([end, end] if mode == "disabled" else [7 * 512, end, end] if resumed else [7 * 512, end])
+    assert [event.alternatives[0].text for event in events if event.type is stt.SpeechEventType.FINAL_TRANSCRIPT] == (
+        [] if mode == "filtered" else ["first", "second"] if resumed else ["first"]
+    )
+    ends = [event for event in events if event.type is stt.SpeechEventType.END_OF_SPEECH]
+    assert len(ends) == 1
+    if mode != "close":
+        assert ends[0].alternatives[0].end_time == pytest.approx((end - 8 * 512) / 16000, abs=1 / 16000)

@@ -259,6 +259,7 @@ class RelaySpeechClient:
         auto_reconnect: bool | None = None,
         on_open_reply: Callable[[], None] | None = None,
         on_tts_admission: Callable[[str], None] | None = None,
+        nova_commit_coverage: bool = False,
     ) -> RelaySpeechSession | ContinuingSpeechSession:
         """Open a native relay speech session.
 
@@ -282,6 +283,11 @@ class RelaySpeechClient:
         default (a plain session): a retry of an open sent before the upgrade
         matches. Pass ``auto_reconnect=True`` with a key to continue; a key
         replayed with the other setting gets ``idempotency_conflict``.
+
+        For a plain mono PCM Nova-3 stream with local turn detection,
+        ``nova_commit_coverage=True`` asks a supporting relay to distinguish
+        a stable prefix from the answer to an audio commit. It changes only
+        the generated commit ID. Older relays still echo the ID.
 
         For plain sessions, ``on_open_reply`` runs when the initial configure
         reply arrives, before validation or socket cleanup. For an unkeyed
@@ -331,6 +337,24 @@ class RelaySpeechClient:
             configure["voice"] = request.get("voice", "")
         if request.get(config.kind):
             configure["options"] = request[config.kind]
+        if nova_commit_coverage is not False:
+            media = config.media or {}
+            if (
+                nova_commit_coverage is not True
+                or config.kind != "stt"
+                or (provider, model) != ("deepgram", "nova-3")
+                or auto_reconnect is not False
+                or request.get("turn_events") is True
+                or media.get("encoding") != "pcm_s16le"
+                or type(media.get("channels")) is not int
+                or media["channels"] != 1
+                or type(media.get("sample_rate_hz")) is not int
+                or media["sample_rate_hz"] <= 0
+            ):
+                raise ValueError(
+                    "nova_commit_coverage requires plain mono PCM Nova-3 STT "
+                    "with local turns and auto_reconnect=False"
+                )
         # Not passed: continue only exact sessions (covered_ms). An open with
         # the caller's own idempotency_key may retry one sent before the
         # upgrade: its configure bytes stay as they were unless the caller
@@ -437,6 +461,7 @@ class RelaySpeechClient:
                 },
                 text_limit=text_limit,
                 commit_ids=ready.get("commit_ids") is True,
+                nova_commit_coverage=nova_commit_coverage,
                 close_timeout=self._close_timeout,
             )
 
@@ -630,6 +655,7 @@ class RelaySpeechSession:
         *,
         text_limit: int | None = None,
         commit_ids: bool = False,
+        nova_commit_coverage: bool = False,
         close_timeout: float = CLOSE_TIMEOUT_SECONDS,
     ) -> None:
         self._websocket, self._kind, self.metadata = websocket, kind, metadata
@@ -653,8 +679,14 @@ class RelaySpeechSession:
         # The relay echoes commit ids: each audio commit sends one, and the
         # final that carries it back is that commit's answer.
         self._commit_ids, self._commit_seq = commit_ids, 0
+        self._commit_prefix = "voice-nova-v1:" if nova_commit_coverage else "speko-c"
         self._commits: dict[str, float] = {}
         self._text_limit, self._text_characters = text_limit, 0
+
+    @property
+    def nova_commit_coverage(self) -> bool:
+        """Whether this physical session opted into Nova's correlated coverage markers."""
+        return self._commit_prefix == "voice-nova-v1:" and self._commit_ids
 
     async def _send(self, value: dict[str, Any] | bytes) -> None:
         async with self._lock:
@@ -695,7 +727,7 @@ class RelaySpeechSession:
         commit = {"type": "input.commit"}
         if self._commit_ids:
             self._commit_seq += 1
-            commit["commit_id"] = f"speko-c{self._commit_seq}"
+            commit["commit_id"] = f"{self._commit_prefix}{self._commit_seq}"
             self._commits[commit["commit_id"]] = self._commit_sent_at
         await self._send(commit)
 

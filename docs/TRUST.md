@@ -195,7 +195,10 @@ BYOK unchanged) and the public `relayapi` wire contract.
   finals (OpenAI) can move the replay point or merge turns across a replay.
 - When the relay says it echoes commit ids, the Python relay STT client
   sends a `commit_id` with each `input.commit`: `speko-c` and a counter that
-  starts at 1 in each session. It carries no content.
+  starts at 1 in each session. A plain Nova-3 mono PCM session explicitly
+  opened with `nova_commit_coverage=True` uses `voice-nova-v1:` followed by
+  the same counter. It signals that the client handles partial windows.
+  Neither form includes caller data or grants authority.
 
 ## Telemetry and billing
 

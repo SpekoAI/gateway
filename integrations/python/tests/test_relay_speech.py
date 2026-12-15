@@ -991,3 +991,75 @@ async def test_tts_admission_is_one_optional_hint_before_the_configure_reply(pat
             assert len(keys) == 1 and keys[0].startswith("voice-tts-v1:")
         finally:
             await client.aclose()
+
+
+@pytest.mark.parametrize("echo", [True, False])
+@pytest.mark.parametrize("opt_in", [True, False])
+async def test_nova_commit_coverage_id_is_local_to_plain_opt_in(echo, opt_in):
+    controls = []
+    cfg = config()
+    cfg.request.update(provider="deepgram", model="nova-3")
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        configure = await ws.receive_json()
+        assert configure == {
+            "type": "session.configure",
+            "routing": {"mode": "explicit", "provider": "deepgram", "model": "nova-3"},
+            "audio": cfg.media, "language": "en",
+        }
+        await ws.send_json({
+            "type": "session.ready", "request_id": "request-fixture", "commit_ids": echo,
+            "route": {"provider": "deepgram", "model": "nova-3", "region": "fixture-region"},
+        })
+        for _ in range(2):
+            control = await ws.receive_json()
+            controls.append(control)
+            if opt_in and echo:
+                await ws.send_json({"type": "transcript.final", "text": "first", "interim": True})
+            answer = {"commit_id": control["commit_id"]} if echo else {}
+            await ws.send_json({"type": "transcript.final", "text": "last", **answer})
+        assert await ws.receive_json() == {"type": "session.close"}
+        await ws.send_json({"type": "session.closed", "usage": {}})
+        await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        try:
+            session = await client.open(cfg, auto_reconnect=False, nova_commit_coverage=opt_in)
+            await session.commit_audio()
+            await session.commit_audio()
+            await session.finish()
+            finals = [e.data async for e in session.events() if e.type == "transcript.final"]
+        finally:
+            await client.aclose()
+    prefix = "voice-nova-v1:" if opt_in else "speko-c"
+    ids = [{"commit_id": f"{prefix}{i}"} if echo else {} for i in (1, 2)]
+    assert controls == [{"type": "input.commit", **key} for key in ids]
+    assert [f for f in finals if not f.get("interim")] == [{"text": "last", **key} for key in ids]
+    assert [f["text"] for f in finals if f.get("interim")] == (["first", "first"] if opt_in and echo else [])
+
+
+@pytest.mark.parametrize("unsupported", ["turn_events", "continuation", "default", "tts", "other", "stereo", "codec"])
+async def test_nova_commit_coverage_rejects_incompatible_open_before_io(unsupported):
+    cfg = config("tts" if unsupported == "tts" else "stt")
+    cfg.request.update(provider="deepgram", model="nova-3")
+    if unsupported == "turn_events":
+        cfg.request["turn_events"] = True
+    if unsupported == "other":
+        cfg.request["model"] = "other"
+    if unsupported == "stereo":
+        cfg.media["channels"] = 2
+    if unsupported == "codec":
+        cfg.media["encoding"] = "opus"
+    client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url="http://127.0.0.1:1")
+    try:
+        with pytest.raises(ValueError, match="nova_commit_coverage"):
+            await client.open(
+                cfg, auto_reconnect=None if unsupported == "default" else unsupported == "continuation",
+                nova_commit_coverage=True,
+            )
+    finally:
+        await client.aclose()

@@ -276,6 +276,11 @@ class LiveKitSTTStream:
         return self._session.metadata.get("commit_ids") is True
 
     @property
+    def nova_flush_overlap(self) -> bool:
+        """The session owner can permit overlapping Nova finalization with local silence."""
+        return self.commit_ids and getattr(self._session, "nova_flush_overlap", False) is True
+
+    @property
     def turn_events(self) -> bool:
         """True when the relay granted the provider's own end of turn (speech.ended)."""
         return self._session.metadata.get("turn_events") is True
