@@ -2,6 +2,7 @@ package protocol_test
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ func TestSpeechProtocolsAndPublicRoutes(t *testing.T) {
 		{protocol.SpeechProtocolOpenAIRealtimeTranslationV1, "/v1/realtime/translations"},
 		{protocol.SpeechProtocolAlibabaLiveTranslateV1, "/v1/realtime/translations/qwen"},
 		{protocol.SpeechProtocolInworldRealtimeV1, "/v1/realtime"},
+		{protocol.SpeechProtocolFishRealtimeV1, "/v1/realtime"},
 	} {
 		if !protocol.ValidSpeechProtocol(tc.protocol) {
 			t.Fatalf("%s must be valid", tc.protocol)
@@ -62,6 +64,18 @@ func TestSpeechProtocolsAndPublicRoutes(t *testing.T) {
 	// response.speak stays Inworld-only.
 	inworld := protocol.SpeechProtocolInworldRealtimeV1
 	realtime := protocol.ProviderControlTypes(protocol.SpeechProtocolOpenAIRealtimeV1)
+	fish := protocol.SpeechProtocolFishRealtimeV1
+	if got := protocol.ProviderControlTypes(fish); !slices.Equal(got, realtime) {
+		t.Fatalf("Fish Realtime control types = %v, want %v", got, realtime)
+	}
+	for _, name := range realtime {
+		if !protocol.ProviderControlAllowed(fish, name) {
+			t.Fatalf("Fish Realtime must allow %s", name)
+		}
+	}
+	if protocol.ProviderControlAllowed(fish, "response.speak") {
+		t.Fatal("Fish Realtime must refuse the Inworld response.speak control")
+	}
 	if got := protocol.ProviderControlTypes(inworld); len(got) != len(realtime)+1 {
 		t.Fatalf("inworld control types = %v, want realtime %v plus response.speak", got, realtime)
 	}
