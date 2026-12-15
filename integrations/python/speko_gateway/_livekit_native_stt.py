@@ -100,7 +100,13 @@ def _judge_final(
     """Starts `drop_final` on one provider final as it arrives, so the app reads its own state at that
     moment. A final with no words is never judged."""
     started = asyncio.get_running_loop().time()
-    text = parts[-1].canonical_text or " ".join(part.text for part in parts)
+    # A correlated Nova final can span multiple stable windows, each with its own
+    # canonical text on its last attributed part. Empty acknowledgements add no words.
+    if any(getattr(part, "nova_commit", None) for part in parts):
+        canonical = (part.text if part.canonical_text is None else part.canonical_text for part in parts)
+        text = " ".join(chunk for chunk in canonical if chunk)
+    else:
+        text = parts[-1].canonical_text or " ".join(part.text for part in parts)
     if not text.strip():
         return _Decision(None, started)
     try:
@@ -285,6 +291,10 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._commit_answer: asyncio.Future[None] | None = None
         self._commit_published: asyncio.Future[None] | None = None
         self._commit_end: int | None = None
+        # An early Nova commit only finalizes audio. The local detector still decides whether
+        # its answer ends this turn or belongs to the prefix of a continuing utterance.
+        self._commit_release: asyncio.Future[bool] | None = None
+        self._overlap_started = 0.0
         # Whether the framework was told START_OF_SPEECH with no END_OF_SPEECH since: every turn closes one.
         # `_speech_generation` counts the intervals opened. `_publishing`: the receiver is publishing a turn
         # (awaiting drop_final), time that no relay deadline counts.
@@ -457,6 +467,9 @@ class NativeSpeechStream(stt.RecognizeStream):
                 await utils.aio.cancel_and_wait(self._closing)
             if self._receiver is not None:
                 await utils.aio.cancel_and_wait(self._receiver)
+            for pending in (self._commit_answer, self._commit_published, self._commit_release):
+                if pending is not None and not pending.done():
+                    pending.cancel()
             if self._gateway_stream is not None:
                 stream = self._gateway_stream
                 abandon = getattr(stream, "abandon", None) if failed else None
@@ -651,6 +664,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                         await self._vad_start(boundary)
                     else:
                         await self._vad_end(boundary)
+                elif samples and self._vad_speaking and self._probability_vad is not None:
+                    await self._overlap_nova(self._probability_vad.silence_samples)
                 self._reconsider_turn()
                 self._arm_vad_tail()
             elif self._probability_vad is None:
@@ -855,8 +870,22 @@ class NativeSpeechStream(stt.RecognizeStream):
                         )
                     self._finals.append(event)
                     if self._drop_final is not None:
+                        commit = getattr(event, "nova_commit", None)
+                        if (
+                            self._open_parts and getattr(self._open_parts[0], "nova_commit", None)
+                            and self._open_parts[-1].speaker_scope != event.speaker_scope
+                        ):
+                            self._judge(tuple(self._open_parts))
+                            self._open_parts = []
                         self._open_parts.append(event)
-                        if _final_closes(event):
+                        # The early commit is provisional until the VAD ends. On a resume,
+                        # keep its words with the tail. Otherwise _kept_finals filters
+                        # them at publication. Ordinary finals are judged as they arrive.
+                        provisional = (
+                            self._commit_release is not None and commit
+                            or getattr(self._open_parts[0], "nova_commit", None) and not commit
+                        )
+                        if _final_closes(event) and not getattr(event, "nova_prefix", False) and not provisional:
                             self._judge(tuple(self._open_parts))
                             self._open_parts = []
                     if (
@@ -881,6 +910,13 @@ class NativeSpeechStream(stt.RecognizeStream):
                         # connection timeout bounds; publication then waits on the app's drop_final deadline only.
                         published = self._commit_published
                         answer.set_result(None)
+                        # Keep wire order. A resumed caller retains the filtered prefix for
+                        # the next commit, without publishing a separate LiveKit turn.
+                        release = self._commit_release
+                        if release is not None and not await asyncio.wait_for(release, self._conn_options.timeout):
+                            if published is not None and not published.done():
+                                published.set_result(None)
+                            continue
                         self._publish_enter()
                         try:
                             await self._emit_turn(self._commit_end, continues=True)
@@ -1217,16 +1253,45 @@ class NativeSpeechStream(stt.RecognizeStream):
             await self._emit_turn(None, continues=True, timed=False)
         self._reconsider_turn()
 
-    async def _commit(self, stream: LiveKitSTTStream, receiver: asyncio.Task[None], speech_end: int | None) -> None:
-        """Session mode at a VAD end: commit the audio so far and wait until the receiver has published the turn
-        that the commit's answer closes."""
+    async def _overlap_nova(self, silence: int) -> None:
+        """Start at most one flush per local speech interval, with no extra audio or admission."""
+        if self._commit_release is not None:
+            if not silence and not self._commit_release.done():
+                self._commit_release.set_result(False)
+            return
+        stream = self._gateway_stream
+        if (
+            silence * 1000 < self._sample_rate * 128
+            or not self._session_stream
+            or self._stt_turns
+            or self._channels != 1
+            or getattr(getattr(self._vad_stream, "_opts", None), "min_silence_duration", None) != 0.25
+            or stream is None
+            or getattr(stream, "turn_events", False) is True
+            or getattr(stream, "nova_flush_overlap", False) is not True
+        ):
+            return
+        loop = asyncio.get_running_loop()
+        self._commit_release = loop.create_future()
+        self._overlap_started = loop.time()
+        await self._begin_commit(stream, self._processed_samples - silence)
+
+    async def _begin_commit(self, stream: LiveKitSTTStream, speech_end: int | None) -> None:
         if getattr(stream, "commit_ids", False) is not True:
             raise GatewayError("Native session STT needs the relay's commit ids", retryable=False)
         loop = asyncio.get_running_loop()
-        answer, published = loop.create_future(), loop.create_future()
-        self._commit_answer, self._commit_published, self._commit_end = answer, published, speech_end
-        try:
+        self._commit_answer, self._commit_published = loop.create_future(), loop.create_future()
+        self._commit_end = speech_end
+        if self._commit_release is not None:
+            await asyncio.wait_for(stream.flush(), self._conn_options.timeout)
+        else:
             await stream.flush()
+
+    async def _await_commit(self, receiver: asyncio.Task[None]) -> None:
+        """Wait for the receiver to retain the prefix or publish the completed turn."""
+        answer, published = self._commit_answer, self._commit_published
+        assert answer is not None and published is not None
+        try:
             done, _ = await asyncio.wait(
                 {answer, receiver}, timeout=self._conn_options.timeout, return_when=asyncio.FIRST_COMPLETED
             )
@@ -1248,9 +1313,26 @@ class NativeSpeechStream(stt.RecognizeStream):
     async def _finish_turn(self, speech_end: int | None = None, *, close: bool = False) -> None:
         assert self._gateway_stream is not None and self._receiver is not None
         stream, receiver = self._gateway_stream, self._receiver
+        if self._commit_release is not None:
+            # Only silence followed the flush if the final VAD endpoint is unchanged.
+            release = self._commit_release
+            if not release.done():
+                release.set_result(not close and speech_end == self._commit_end)
+            ready = self._commit_answer is not None and self._commit_answer.done()
+            elapsed = asyncio.get_running_loop().time() - self._overlap_started
+            await self._await_commit(receiver)
+            self._commit_release = None
+            _log.info(
+                "native stt Nova flush",
+                extra={"overlap_ms": round(elapsed * 1000), "answer_ready": ready, "used": release.result()},
+            )
+            if release.result():
+                self._reconsider_turn()
+                return
         if self._session_stream and not close:
             # The request stays open for the next turn.
-            await self._commit(stream, receiver, speech_end)
+            await self._begin_commit(stream, speech_end)
+            await self._await_commit(receiver)
             self._reconsider_turn()
             return
         self._finishing = True

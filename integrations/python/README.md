@@ -536,6 +536,13 @@ Commit answers (STT):
 
 - When the relay's `session.ready` has `commit_ids: true`, each
   `commit_audio()` sends `input.commit` with its own `commit_id`.
+- With local turn detection on a mono PCM Deepgram Nova-3 stream,
+  `RelaySpeechClient.open(..., auto_reconnect=False, nova_commit_coverage=True)`
+  uses the `voice-nova-v1:` commit ID prefix. A supporting relay can return
+  a stable prefix as an interim final and acknowledge the commit later.
+  Accumulate these parts until the matching acknowledgement. A relay that
+  only echoes the ID keeps its usual timing. Without ID support the client
+  sends no ID. This option does not change configuration or replay audio.
 - The `transcript.final` that answers a commit carries that id in
   `event.data["commit_id"]`. A final the provider sent on its own carries
   none, and an id the session did not send is removed.
@@ -661,11 +668,20 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   opens at the first speech, and every frame after that goes to the provider,
   silence included, so the provider's own endpointer and speaker labels see
   the whole call. `recognize()` keeps one request per buffer.
-- At a VAD end of speech the stream sends `input.commit` and waits for the
+- Normally at a VAD end of speech the stream sends `input.commit` and waits for the
   final that answers it (`commit_id`); that commit's finals, with any the
   provider sent on its own since the last turn, form the turn, then
   `END_OF_SPEECH`. The request stays open. The relay must echo commit ids
   (`session.ready` `commit_ids: true`); the Speko Router always does.
+- An owner of an opted-in Nova session can expose `nova_flush_overlap=True`
+  on its stream wrapper. On the mono local probability VAD with a 250 ms
+  end threshold and correlated commits, the stream can send one
+  `input.commit` after 128 ms of captured silence. It holds the answer
+  until the normal end. If speech resumes, the answer stays in the same
+  filtered turn. The next commit covers the remaining speech and waits
+  for that first answer before sending. No frame is resent. Close still
+  flushes any remaining input. A missing answer or endpoint fails within
+  the connection timeout once the other arrives.
 - `speaker_id` keeps one scope for the whole request, so the same vendor
   label is the same person across turns.
 - Needs `auto_reconnect=False`: a dropped request is not replayed, and the
@@ -737,6 +753,13 @@ The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
   platform's decision, not the wrapper's.
 - Custom audio processing that replaces a frame must keep its userdata and
   duration.
+- On an opted-in Nova stream, stable prefixes marked `interim: true` and
+  their correlated answer form one final for `drop_final`. The predicate
+  receives each window's canonical words once, including when a silent
+  tail produces an empty acknowledgement. An early flush waits for the
+  local endpoint. If speech resumes, its remaining words join the same
+  check. A prefix without its matching answer cannot cross a physical
+  stream or close into a completed turn.
 - `STT(drop_final=...)` (native relay STT, streaming) drops provider
   transcripts before the turn is formed (an echo guard, for example). It is
   called as `drop_final(text, final=True)` when each provider final arrives,

@@ -963,3 +963,96 @@ async def test_a_turn_silence_send_cut_off_after_its_frame_went_out_is_sent_agai
         {"min_ms": 400, "max_ms": 1200},
         {"min_ms": 1300, "max_ms": 3600},
     ]
+
+
+@pytest.mark.parametrize("mode", ["drop", "keep", "silence", "legacy", "truncated", "failed"])
+async def test_nova_stable_windows_are_filtered_as_one_final(mode):
+    """Join only trusted prefixes of one outstanding commit. Never release an orphaned prefix."""
+    source = ControlledVAD()
+    judged = []
+
+    def guard(text, *, final):
+        judged.append((text, final))
+        return mode != "keep" and text in {"echo these words", "echo these words now"}
+
+    class Owner(RelaySpeechClient):
+        async def open(self, *args, **kwargs):
+            return await super().open(*args, nova_commit_coverage=mode != "legacy", **kwargs)
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(ready(route={"provider": "deepgram", "model": "nova-3", "region": "owned"}))
+        count = 0
+        async for message in ws:
+            if message.type is aiohttp.WSMsgType.BINARY:
+                continue
+            control = json.loads(message.data)
+            if control["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+                break
+            assert control["type"] == "input.commit"
+            count += 1
+            if count == 1:
+                # Splitting a stable final by speaker must not duplicate any canonical text.
+                await ws.send_json({
+                    "type": "transcript.final", "text": "echo these", "interim": True,
+                    "segments": [
+                        {"speaker": "0", "text": "echo", "start_ms": 0, "end_ms": 5},
+                        {"speaker": "1", "text": "these", "start_ms": 5, "end_ms": 10},
+                    ],
+                })
+                await ws.send_json({"type": "transcript.final", "text": "words", "interim": True})
+                if mode in {"truncated", "failed"}:
+                    if mode == "truncated":
+                        await ws.send_json({"type": "session.closed", "usage": {}})
+                    else:
+                        await ws.send_json({"type": "error", "error": {"code": "provider_unavailable"}})
+                    await ws.close()
+                    break
+            text = ("" if mode == "silence" else "now") if count == 1 else "next" if count == 2 else ""
+            await ws.send_json({"type": "transcript.final", "text": text, "commit_id": control["commit_id"]})
+        return ws
+
+    async with peer(handle) as origin:
+        client = Owner(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        model = STT(
+            client, provider="deepgram", model="nova-3", credential_source="managed",
+            turn_vad=source, auto_reconnect=False, session_stream=True, drop_final=guard,
+        )
+        stream = model.stream(manual_turns=True)
+
+        async def turn():
+            await push(stream, source, audio(320))
+            source.emit(vad.VADEventType.START_OF_SPEECH)
+            source.emit(vad.VADEventType.END_OF_SPEECH)
+            words = []
+            while True:
+                event = await next_event(stream)
+                if event.type is stt.SpeechEventType.END_OF_SPEECH:
+                    return words
+                if event.type is stt.SpeechEventType.FINAL_TRANSCRIPT:
+                    words.append(event.alternatives[0].text)
+
+        try:
+            if mode in {"truncated", "failed"}:
+                with pytest.raises(APIConnectionError):
+                    await turn()
+                assert judged == []
+                return
+            first = await turn()
+            assert first == (["echo", "these", "words", "now"] if mode in {"keep", "legacy"} else [])
+            if mode == "legacy":
+                assert judged == [("echo these", True), ("words", True), ("now", True)]
+            else:
+                assert judged == [("echo these words" if mode == "silence" else "echo these words now", True)]
+            assert await turn() == ["next"]
+            assert judged[-1] == ("next", True)
+            stream.end_input()
+            assert [event async for event in stream] == []
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await client.aclose()

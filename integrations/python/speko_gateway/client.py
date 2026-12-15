@@ -80,6 +80,9 @@ class CanonicalEvent:
     extensions: dict[str, Any] = field(default_factory=dict)
     # Process-local identity of the physical STT socket, never a field decoded from the relay wire.
     speaker_scope: str | None = field(default=None, repr=False, compare=False)
+    # The physical relay stream alone can associate a stable Nova prefix with its outstanding
+    # commit. A session owner may move sockets or strip a synthetic commit ID during rollover.
+    nova_commit: str | None = field(default=None, repr=False, compare=False)
 
 
 class GatewayClient:
