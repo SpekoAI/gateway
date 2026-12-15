@@ -162,6 +162,8 @@ The hosted Speko Router uses a second, isolated plan family.
 - It dials providers only at its embedded catalog's endpoint. The endpoint
   in the plan is an assertion to compare.
 - It reads its one provider secret only after full verification.
+- Recognizing the Fish Realtime Mini protocol still requires a signed relay
+  plan and a matching embedded catalog entry before connector dispatch.
 
 This repository contributes the verifier (`runtime.RelayPlanVerifier`), the
 relay-route adapter arms (credential kind `relay_access` beside `bearer`;

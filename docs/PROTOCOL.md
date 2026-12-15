@@ -654,8 +654,8 @@ connectors.
 - Speech-to-speech relay plans (`kind: "s2s"`) also assert the native
   `protocol` (`protocol.SpeechProtocol`): `openai.realtime.v1`,
   `openai.live.v1`, `google.live.v1`, `xai.realtime.v1`,
-  `openai.realtime.translation.v1`, `alibaba.livetranslate.v1` or
-  `inworld.realtime.v1`. The
+  `openai.realtime.translation.v1`, `alibaba.livetranslate.v1`,
+  `inworld.realtime.v1` or `fishaudio.realtime.v1`. The
   connector checks it against its embedded catalog before it reads a
   credential and dispatches the matching adapter.
 - Live plans may carry the `backend_input`, `backend_output` and
