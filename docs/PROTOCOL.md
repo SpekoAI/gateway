@@ -258,8 +258,10 @@ reflected in finals already sent, this one included.
   A missing transcript cannot advance coverage. A direct adapter consumer
   can set `AdapterRequest.SilentCoverage` to receive a timing-only
   `runtime.EventSTTSilentCoverage` in order with the transcripts when
-  finalized silence advances the chain. This internal event never reaches
-  a Gateway session or the relay wire.
+  finalized silence advances the chain. If a final covers audio whose
+  write is still in progress, the opted-in adapter waits for that write
+  to settle before publishing the result. Only successful writes count.
+  The internal event never reaches a Gateway session or the relay wire.
 - Soniox real-time, on mono PCM without Soniox's own translation: it is the
   vendor's `final_audio_proc_ms` once every final token before it has been
   emitted. Only finals with text carry it; an empty final (a commit answering

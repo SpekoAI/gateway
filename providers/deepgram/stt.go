@@ -355,6 +355,12 @@ type stream struct {
 	attemptedBytes    atomic.Int64
 	sentBytes         atomic.Int64
 
+	// Only an opted-in Listen final ahead of the sent count needs a
+	// rendezvous. The reader owns all events, including close. The writer
+	// only wakes it after accounting for the current write.
+	coverageMu    sync.Mutex
+	coverageReady chan struct{}
+
 	// billingModel, billingLanguage and billingFeatures are the frozen
 	// identity of the request that was actually dispatched. They are read
 	// back off the built endpoint so a dimension a caller set through the
@@ -377,15 +383,47 @@ func (s *stream) WriteAudio(ctx context.Context, audio []byte) error {
 	// Attempted before the write, so a final for audio still in flight is a
 	// believable window and extends the chain; a failed write takes it back.
 	s.attemptedBytes.Add(size)
-	if err := s.write(ctx, websocket.MessageBinary, audio); err != nil {
+	err := s.write(ctx, websocket.MessageBinary, audio)
+	s.finishAudioWrite(size, err)
+	return err
+}
+
+func (s *stream) finishAudioWrite(size int64, err error) {
+	if err != nil {
 		s.attemptedBytes.Add(-size)
-		return err
+	} else {
+		s.sentBytes.Add(size)
 	}
-	// Sent only once the write succeeded. A final read before this line
-	// publishes a low covered_ms (more replay, never a skip); the next final
-	// publishes the full chain end.
-	s.sentBytes.Add(size)
-	return nil
+	if s.silentCoverage {
+		s.coverageMu.Lock()
+		if s.coverageReady != nil {
+			close(s.coverageReady)
+			s.coverageReady = nil
+		}
+		s.coverageMu.Unlock()
+	}
+}
+
+// A final can arrive after the peer received the audio but before its
+// WriteAudio returned. Resolve that one write before publishing the final
+// so no duplicate result or subsequent window is needed. Never wait for
+// future audio. No lock spans socket I/O, waiting or event delivery.
+func (s *stream) awaitCoveredWrite() error {
+	s.coverageMu.Lock()
+	sent := s.sentBytes.Load()
+	if s.attemptedBytes.Load() <= sent || floorMilliseconds(s.coveredEnd) <= sent*1000/s.pcmBytesPerSecond {
+		s.coverageMu.Unlock()
+		return nil
+	}
+	ready := make(chan struct{})
+	s.coverageReady = ready
+	s.coverageMu.Unlock()
+	select {
+	case <-ready:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
 }
 
 func (s *stream) CommitAudio(ctx context.Context) error {
@@ -724,6 +762,11 @@ func (s *stream) emitResults(message inboundMessage, raw json.RawMessage) error 
 	}
 	previous := s.coveredEnd
 	s.extendCovered(message, raw)
+	if s.silentCoverage && s.coveredEnd > previous {
+		if err := s.awaitCoveredWrite(); err != nil {
+			return err
+		}
+	}
 	transcript := *alternatives[0].Transcript
 	if transcript == "" {
 		// Keep silence in order with words. A separately polled watermark

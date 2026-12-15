@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SpekoAI/gateway/protocol"
@@ -390,5 +391,106 @@ func TestListenSilentCoverageIsOrderedAndOptIn(t *testing.T) {
 		if last := <-s.events; last.Type != protocol.EventTranscriptFinal || len(s.events) != 0 {
 			t.Fatalf("last = %+v, extra events = %d", last, len(s.events))
 		}
+	}
+}
+
+// The provider sees the last audio before the local write returns and
+// never sends another final. The reader must publish the actual coverage
+// once, before any later events, without waiting for a repeat result.
+func TestListenCoverageDuringWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		words string
+		kind  protocol.EventType
+	}{
+		{"silence", "", runtimepkg.EventSTTSilentCoverage},
+		{"words", "tail", protocol.EventTranscriptFinal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := coveredStream(3, 0.28)
+				s.silentCoverage = true
+				const size = 11536 // 360.5 ms
+				s.attemptedBytes.Add(size)
+				// An earlier final within the successful count must not wait on
+				// this later write. Only the following result overlaps it.
+				if err := s.handleMessage([]byte(`{"type":"Results","start":0,"duration":0.28,"is_final":true,"channel":{"alternatives":[{"transcript":"first"}]}}`), time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				result := []byte(`{"type":"Results","start":0.28,"duration":0.3605,"is_final":true,"channel":{"alternatives":[{"transcript":"` + tc.words + `"}]}}`)
+				done := make(chan error, 1)
+				go func() {
+					if err := s.handleMessage(result, time.Now()); err != nil {
+						done <- err
+						return
+					}
+					done <- s.handleMessage([]byte(`{"type":"SpeechStarted","timestamp":0.65}`), time.Now())
+				}()
+				synctest.Wait()
+				if first := <-s.events; first.Type != protocol.EventTranscriptFinal || len(s.events) != 0 {
+					t.Fatal("coverage or subsequent event overtook the pending write")
+				}
+				s.finishAudioWrite(size, nil)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				event := <-s.events
+				var data struct {
+					Text    string `json:"text"`
+					Covered *int64 `json:"covered_ms"`
+					End     int64  `json:"audio_end_ms"`
+				}
+				if err := json.Unmarshal(event.Data, &data); err != nil || event.Type != tc.kind || data.Text != tc.words || data.Covered == nil || *data.Covered != 640 || data.End != 641 {
+					t.Fatalf("final = %s %s (%v)", event.Type, event.Data, err)
+				}
+				if next := <-s.events; next.Type != protocol.EventSpeechStarted || len(s.events) != 0 {
+					t.Fatal("coverage did not precede the next event exactly once")
+				}
+				if tc.words == "" {
+					if err := s.handleMessage(result, time.Now()); err != nil || len(s.events) != 0 {
+						t.Fatal("duplicate silence republished coverage")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestListenCoverageWriteFailureAndAbort(t *testing.T) {
+	t.Parallel()
+	for _, abort := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			s := coveredStream(1, 0.25)
+			s.silentCoverage = true
+			s.ctx, s.cancel = context.WithCancel(context.Background())
+			defer s.cancel()
+			s.attemptedBytes.Add(8000)
+			done := make(chan error, 1)
+			go func() {
+				done <- s.handleMessage([]byte(`{"type":"Results","start":0,"duration":0.5,"is_final":true,"channel":{"alternatives":[{"transcript":""}]}}`), time.Now())
+			}()
+			synctest.Wait()
+			if len(s.events) != 0 {
+				t.Fatal("published before the write settled")
+			}
+			if abort {
+				s.cancel()
+				if err := <-done; err != context.Canceled || len(s.events) != 0 {
+					t.Fatalf("canceled reader = %v, events = %d", err, len(s.events))
+				}
+				close(s.events)
+				s.finishAudioWrite(8000, context.Canceled)
+				return
+			}
+			s.finishAudioWrite(8000, context.DeadlineExceeded)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			event := <-s.events
+			if event.Type != runtimepkg.EventSTTSilentCoverage || string(event.Data) != `{"audio_end_ms":500,"audio_start_ms":0,"covered_ms":250}` {
+				t.Fatalf("failed write advanced coverage: %s", event.Data)
+			}
+		})
 	}
 }
