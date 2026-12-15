@@ -188,7 +188,7 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		return nil, fmt.Errorf("omi stt requires websocket transport, got %q", request.Plan.Route.Transport)
 	}
 	model := strings.TrimSpace(request.Plan.Route.Model)
-	if model != Model {
+	if !routedModel(model) {
 		return nil, fmt.Errorf("omi stt does not support model %q", model)
 	}
 	language, err := realtimeLanguage(request.Options.Language)

@@ -110,3 +110,20 @@ func TestTheCatalogRowMatchesTheAdapter(t *testing.T) {
 		t.Fatalf("RealtimeEndpoint = %s", RealtimeEndpoint)
 	}
 }
+
+// Omi retired omi-medical-1 and serves its id with Medical-2, so the default is
+// omi-medical-2. omi-medical-1 stays accepted, so existing pins keep working.
+func TestDefaultIsMedical2AndMedical1StaysAccepted(t *testing.T) {
+	t.Parallel()
+	if Model != "omi-medical-2" || BatchModel != Model {
+		t.Fatalf("default model = %q, batch %q; want omi-medical-2", Model, BatchModel)
+	}
+	for _, model := range []string{"omi-medical-1", "omi-medical-2"} {
+		if !routedModel(model) {
+			t.Errorf("%s is refused", model)
+		}
+	}
+	if routedModel("omi-general-1") {
+		t.Error("omi-general-1 is accepted")
+	}
+}

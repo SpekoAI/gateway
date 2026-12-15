@@ -13,9 +13,16 @@ import (
 const (
 	// ProviderName is the only provider this package serves.
 	ProviderName = "omi"
-	// Model is the only model routed. Omi also serves omi-general-1, which
-	// the partner agreement leaves out.
-	Model = "omi-medical-1"
+	// ModelMedical2 is Omi's default model since 2026-12-10. It has the same
+	// languages, limits and prices as omi-medical-1 (docs.omi.health, read
+	// 2026-12-15), and Omi accepts its id on the socket and on uploads.
+	ModelMedical2 = "omi-medical-2"
+	// ModelMedical1 is the first model routed. Omi retired it and serves the
+	// id with Medical-2; it stays accepted so existing pins keep working.
+	ModelMedical1 = "omi-medical-1"
+	// Model is the default model. Omi also serves omi-general-1, which the
+	// partner agreement leaves out.
+	Model = ModelMedical2
 
 	// officialHost is Omi's US (Ohio) host. It is the only host either
 	// adapter accepts.
@@ -31,14 +38,27 @@ const (
 	batchAutoLanguage = "auto"
 )
 
+// models are the model ids both adapters accept.
+var models = map[string]struct{}{
+	ModelMedical1: {},
+	ModelMedical2: {},
+}
+
+// routedModel reports whether model is one both adapters accept.
+func routedModel(model string) bool {
+	_, ok := models[model]
+	return ok
+}
+
 // servingModels lists, for each routed model, the other models Omi may report
 // as the one that served it. Since 2026-12-10 Omi serves a request for
 // omi-medical-1 with Medical-2 (docs.omi.health/changelog). On 2026-12-15 an
 // upload to the US host asking for omi-medical-1 answered model omi-medical-1
 // and model_build omi-medical-2@6db09d588eab. The route, the price and the
-// billed model stay omi-medical-1.
+// billed model of that request stay omi-medical-1. A request for
+// omi-medical-2 must be served by omi-medical-2.
 var servingModels = map[string][]string{
-	Model: {"omi-medical-2"},
+	ModelMedical1: {ModelMedical2},
 }
 
 // servedAsRequested reports whether reported, a served model or the model
@@ -113,7 +133,7 @@ func supportedLanguage(base, original string) (string, error) {
 	}
 	return "", &runtimepkg.ProviderError{
 		Code:    "unsupported_language",
-		Message: "Omi omi-medical-1 transcribes en, es, pt, fr, de, nl, ar and hi, got " + strings.TrimSpace(original),
+		Message: "Omi transcribes en, es, pt, fr, de, nl, ar and hi, got " + strings.TrimSpace(original),
 		Hint:    "Route this language to another provider.",
 	}
 }

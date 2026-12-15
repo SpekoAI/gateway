@@ -183,7 +183,7 @@ func uploadRequest(endpoint, language string, audio []byte) runtimepkg.BatchTran
 		Plan: protocol.SessionPlan{
 			PlanID: "plan_1", SessionID: "sess_1", AttemptID: "attempt_1",
 			Execution: protocol.Execution{ProviderRoute: protocol.RouteProviderDirect, CredentialSource: protocol.CredentialsBYOK},
-			Route: protocol.PlanRoute{Provider: ProviderName, Model: Model, Adapter: BatchAdapterID, Transport: protocol.TransportHTTP, Endpoint: endpoint,
+			Route: protocol.PlanRoute{Provider: ProviderName, Model: ModelMedical1, Adapter: BatchAdapterID, Transport: protocol.TransportHTTP, Endpoint: endpoint,
 				Credential: &protocol.DelegatedCredential{Kind: protocol.CredentialBearer, Value: testKey, ExpiresAt: time.Now().Add(time.Minute)}},
 		},
 		Options:    protocol.RequestOptions{Language: language},
@@ -217,12 +217,17 @@ func transcribe(t *testing.T, fake *fakeOmiAPI, config BatchConfig, request runt
 
 func checkBilling(t *testing.T, result *runtimepkg.BatchTranscription, thousandths int64, requestID string) {
 	t.Helper()
+	checkBillingFor(t, result, ModelMedical1, thousandths, requestID)
+}
+
+func checkBillingFor(t *testing.T, result *runtimepkg.BatchTranscription, model string, thousandths int64, requestID string) {
+	t.Helper()
 	if result.Billing == nil || result.Billing.Validate() != nil || len(result.Billing.Operations) != 1 {
 		t.Fatalf("billing = %+v", result.Billing)
 	}
 	observation := result.Billing.Operations[0]
 	if !result.Billing.Complete || !observation.Complete || observation.Quantities["duration_seconds"] != thousandths ||
-		observation.Mode != "batch" || observation.Model != Model || observation.Language != "" || observation.ProviderRequestID != requestID {
+		observation.Mode != "batch" || observation.Model != model || observation.Language != "" || observation.ProviderRequestID != requestID {
 		t.Fatalf("billing observation = %+v", observation)
 	}
 }
@@ -239,7 +244,7 @@ func TestBatchUploadsVerboseJSONAndBillsTheVendorDuration(t *testing.T) {
 	if upload.authorization != "Bearer "+testKey || upload.path != batchPath {
 		t.Fatalf("auth = %q path = %q", upload.authorization, upload.path)
 	}
-	want := map[string]string{"model": Model, "language": "es", "response_format": "verbose_json"}
+	want := map[string]string{"model": ModelMedical1, "language": "es", "response_format": "verbose_json"}
 	if fmt.Sprint(upload.fields) != fmt.Sprint(want) {
 		t.Fatalf("fields = %v, want %v", upload.fields, want)
 	}
@@ -363,6 +368,41 @@ func TestBatchAcceptsMedical2ServingMedical1(t *testing.T) {
 	checkBilling(t, result, 10560, "req_m2")
 }
 
+// The body follows the 2026-12-14 upload that asked for omi-medical-2.
+func TestBatchUploadsMedical2ByItsOwnID(t *testing.T) {
+	t.Parallel()
+	fake := newFakeOmiAPI(t, http.StatusOK, `{"text":"Patient reports chest pain.","language":"en","segments":[],"duration":10.56,"model":"omi-medical-2","model_build":"omi-medical-2@6db09d588eab","request_id":"req_m2_direct"}`)
+	request := uploadRequest(fake.endpoint(), "en", wav(3200, 3200))
+	request.Plan.Route.Model = ModelMedical2
+	result, err := transcribe(t, fake, BatchConfig{}, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.captured().fields["model"]; got != ModelMedical2 {
+		t.Fatalf("upload model = %q, want %s", got, ModelMedical2)
+	}
+	checkBillingFor(t, result, ModelMedical2, 10560, "req_m2_direct")
+}
+
+// The alias holds in one direction only: omi-medical-1 serving a request for
+// omi-medical-2 is a substitution.
+func TestBatchRefusesMedical1ServingMedical2(t *testing.T) {
+	t.Parallel()
+	for _, body := range []string{
+		`{"text":"x","duration":1.0,"model":"omi-medical-1"}`,
+		`{"text":"x","duration":1.0,"model":"omi-medical-2","model_build":"omi-medical-1@9e0248f339dc"}`,
+	} {
+		fake := newFakeOmiAPI(t, http.StatusOK, body)
+		request := uploadRequest(fake.endpoint(), "en", wav(3200, 3200))
+		request.Plan.Route.Model = ModelMedical2
+		_, err := transcribe(t, fake, BatchConfig{}, request)
+		var providerErr *runtimepkg.ProviderError
+		if !errors.As(err, &providerErr) || providerErr.Code != batchhttp.CodeUnavailable || !strings.Contains(providerErr.Message, `requested "omi-medical-2"`) {
+			t.Errorf("%s: error = %v", body, err)
+		}
+	}
+}
+
 func TestBatchRefusesAnotherServedModel(t *testing.T) {
 	t.Parallel()
 	for _, body := range []string{
@@ -454,6 +494,11 @@ func TestBatchRefusesWhatItCannotServeWithoutUploading(t *testing.T) {
 		}
 	}
 	fake := newFakeOmiAPI(t, http.StatusOK, verboseResponse)
+	general := uploadRequest(fake.endpoint(), "en", wav(3200, 3200))
+	general.Plan.Route.Model = "omi-general-1"
+	if _, err := transcribe(t, fake, BatchConfig{}, general); err == nil {
+		t.Fatal("omi-general-1 was accepted")
+	}
 	if _, err := newTestBatch(t, BatchConfig{}).Transcribe(context.Background(), uploadRequest("https://api.omi.health"+batchPath, "en", wav(3200, 3200))); err == nil {
 		t.Fatal("the region-picking host was accepted")
 	}

@@ -31,7 +31,8 @@ const (
 	// BatchEndpoint is the prerecorded twin of the realtime socket, on the
 	// same US host. It serves the same model.
 	BatchEndpoint = "https://api.us.omi.health/v1/audio/transcriptions"
-	// BatchModel is the model an upload asks for.
+	// BatchModel is the model an upload asks for by default. Every model the
+	// socket accepts (models) is also accepted here, under its own id.
 	BatchModel = Model
 	// BatchMaxAudioBytes is the largest PCM payload an upload carries: the
 	// relay catalog's MaxPCMBytes for this row. The WAV header and the
@@ -131,7 +132,7 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 		return nil, fmt.Errorf("omi batch adapter cannot serve provider %q", request.Plan.Route.Provider)
 	}
 	model := strings.TrimSpace(request.Plan.Route.Model)
-	if model != BatchModel {
+	if !routedModel(model) {
 		return nil, fmt.Errorf("omi batch does not support model %q", model)
 	}
 	language, err := batchLanguage(request.Options.Language)
