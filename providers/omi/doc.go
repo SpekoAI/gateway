@@ -55,6 +55,10 @@
 //     its result inline or behind a download_url, which may be a signed
 //     storage URL that must not receive the key.
 //   - REST errors are {"error":{code, message}}.
+//   - Since 2026-12-10 Omi serves a request for omi-medical-1 with Medical-2.
+//     An upload still answers model omi-medical-1, but model_build reads
+//     omi-medical-2@<hash> (omi-medical-2@6db09d588eab on 2026-12-15). Both
+//     adapters accept that pair and refuse any other served model.
 //
 // Omi has no token exchange, so there is no short-lived credential for a
 // managed provider-direct plan: the key is used on BYOK plans and, labelled
