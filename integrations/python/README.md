@@ -238,6 +238,22 @@ stream's lease itself.
   usage is reported. The next reply opens a new stream. The relay does not
   say when a provider has finished cancelling, so only uninterrupted replies
   share a stream.
+- For a replacement reply, call `TTS.prepare_replacement(current, owner=token)`
+  and create its stream inside `with bind_tts_reply(token):` from
+  `speko_gateway.livekit`. Use a new object per reply and pass that same
+  object to both calls. Preparation requires a non-null token. Unrelated
+  speech can create streams without a binding.
+- Preparation can start while the previous reply is still releasing
+  its stream. It waits for release and opens a replacement only if that
+  reply was interrupted and its stream has closed. During cleanup, the newest
+  eligible reply replaces any pending request. Once admission starts it stays
+  with that reply. The SDK checks the owner's predicate and settings before
+  and after admission and sends no text.
+  An unused stream retains the same 15-second idle limit.
+- Only the preparing reply receives a failed open. Another reply can speak
+  while the first is still current without consuming that failure. An
+  explicit `concurrency_exhausted` refusal without a request ID allows
+  the normal open on first text. An uncertain opening is never retried.
 - A stream holds the organization's TTS slot until it has closed, so the
   stream that replaces it opens only after that: after an interruption, an
   idle close, an option change and at the character limit.
@@ -293,6 +309,13 @@ session = AgentSession(
 
 Function tools are supported. Image and audio content is skipped: only text
 is forwarded.
+
+Custom speech pipelines can opt in with `LLM.chat(speech_boundaries=True)`.
+A `SpeechBoundary` chunk carries no text, tool or usage. It marks the end of
+the first assistant message when its content exactly matches the uninterrupted
+text deltas, totals at most 240 characters and ends in `.`, `!` or `?`.
+Known abbreviations get no marker. Apply your normal speech filters and keep
+reading the stream for later items, errors and terminal usage.
 
 | `reasoning_effort` | Meaning |
 | --- | --- |
@@ -502,8 +525,10 @@ What to supply:
   both take; any other is `ValueError` before anything is sent.
 - `RelayError.http_status` carries the HTTP status when the relay rejected
   the HTTP request. In-band stream errors and transport failures leave it unset.
-  On an LLM stream's HTTP 401, the SDK preserves the response's
+  On an LLM stream's HTTP 401 or 429, the SDK preserves the response's
   `Speko-Request-ID` when the error body omits the id.
+  For HTTP 429, `RelayError.retry_after_seconds` carries the router's integer
+  `Retry-After` delay in seconds. The SDK makes no retry.
   Limits. The redirect guard can reject before the SDK captures the status.
   An ordinary LLM rejection with undecodable text can surface a decoding error.
 

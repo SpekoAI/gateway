@@ -522,6 +522,98 @@ async def test_llm_stream_maps_relay_events_to_chunks() -> None:
     assert client.closed is False
 
 
+def _opening_events(text: str) -> list[tuple[str, dict]]:
+    def message(body: str) -> dict:
+        return {
+            "output_index": 0,
+            "item": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": body}],
+            },
+        }
+
+    return [
+        ("response.created", {"response_id": "resp_test"}),
+        ("response.item.added", message("")),
+        ("response.text.delta", {"output_index": 0, "delta": text[:-1]}),
+        ("response.text.delta", {"output_index": 0, "delta": text[-1:]}),
+        ("response.item.completed", message(text)),
+    ]
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+async def test_llm_opening_boundary_keeps_text_tools_and_usage(opt_in: bool) -> None:
+    client = FakeRelayClient(_opening_events("Blue.") + _relay_events()[-2:])
+    plugin = LLM(client)  # type: ignore[arg-type]
+    ctx = agents_llm.ChatContext.empty()
+    ctx.add_message(role="user", content="Hi")
+    async with plugin.chat(chat_ctx=ctx, speech_boundaries=opt_in) as stream:
+        chunks = [chunk async for chunk in stream]
+    assert len(chunks) == 4 + int(opt_in)
+    if opt_in:
+        boundary = chunks.pop(2)
+        assert isinstance(boundary, speko_livekit.SpeechBoundary)
+        assert boundary.id == "resp_test"
+        assert boundary.delta is None and boundary.usage is None
+    assert [chunk.delta.content for chunk in chunks[:2]] == ["Blue", "."]
+    assert [call.name for call in chunks[2].delta.tool_calls] == ["lookup"]
+    assert chunks[-1].usage.total_tokens == 110
+    assert "speech_boundaries" not in client.requests[0]
+    await plugin.aclose()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no stop",
+        "abbreviation",
+        "overflow",
+        "missing shell",
+        "missing id",
+        "tool shell",
+        "wrong index",
+        "interleaved",
+        "not assistant",
+        "changed",
+        "malformed",
+    ],
+)
+async def test_llm_skips_uncertain_speech_boundaries(case: str) -> None:
+    text = {
+        "no stop": "Sky",
+        "abbreviation": "Ask Dr.",
+        "overflow": "x" * 240 + ".",
+    }.get(case, "Blue.")
+    events = _opening_events(text)
+    if case == "missing id":
+        events[0][1].clear()
+    elif case == "missing shell":
+        events.pop(1)
+    elif case == "tool shell":
+        events[1][1]["item"] = {"type": "function_call"}
+    elif case == "wrong index":
+        events[2][1]["output_index"] = 1
+    elif case == "interleaved":
+        events.insert(-1, ("response.item.added", {"output_index": 1}))
+    elif case == "not assistant":
+        events[-1][1]["item"]["role"] = "user"
+    elif case == "changed":
+        events[-1][1]["item"]["content"][0]["text"] = "Red."
+    elif case == "malformed":
+        events[-1][1]["output_index"] = False
+    client = FakeRelayClient(events + [_relay_events()[-1]])
+    plugin = LLM(client)  # type: ignore[arg-type]
+    ctx = agents_llm.ChatContext.empty()
+    ctx.add_message(role="user", content="Hi")
+    async with plugin.chat(chat_ctx=ctx, speech_boundaries=True) as stream:
+        chunks = [chunk async for chunk in stream]
+    assert len(chunks) == 3
+    assert "".join(chunk.delta.content for chunk in chunks[:2]) == text
+    assert chunks[-1].usage.total_tokens == 110
+    await plugin.aclose()
+
+
 async def test_llm_request_body_maps_history_and_tools() -> None:
     client = FakeRelayClient(_relay_events())
     plugin = LLM(client)  # type: ignore[arg-type]

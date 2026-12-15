@@ -31,7 +31,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextvars import Context, copy_context
+from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import aiohttp
@@ -195,6 +198,21 @@ class NativeTTSReply:
             self._shared._release(self._conn)
 
 
+@dataclass
+class _Preparation:
+    options: dict[str, Any]
+    current: Callable[[], bool]
+    owner: object
+    context: Context
+
+
+@dataclass
+class _FailedPreparation:
+    owner: object
+    current: Callable[[], bool]
+    error: Exception
+
+
 class NativeTTS:
     def __init__(self, client: Any) -> None:
         self._client = client
@@ -202,18 +220,119 @@ class NativeTTS:
         self._conn: _Conn | None = None
         self._closing: set[asyncio.Task[None]] = set()
         self._closed = False
+        self._interrupted = False
+        self._preparing: asyncio.Task[None] | None = None
+        self._pending: _Preparation | None = None
+        self._failures: list[_FailedPreparation] = []
 
-    async def acquire(self, options: dict[str, Any]) -> NativeTTSReply:
+    def prepare_replacement(
+        self, options: dict[str, Any], current: Callable[[], bool], *, owner: object
+    ) -> None:
+        """Open only a replacement for a busy, interrupted stream. Never send text."""
+        # A cancelled reply still owns the lock until its send and receive
+        # tasks have stopped. Only its release can say if it was interrupted.
+        if self._closed or (
+            not self._interrupted and (self._conn is None or self._conn.sink is None)
+        ):
+            return
+        # A token identifies one reply, even if it briefly loses the floor.
+        if not current() or any(f.owner is owner for f in self._failures):
+            return
+        # Replace only the unspent request. All waiters keep joining the same
+        # coordinator, including those already waiting for the old lease.
+        self._pending = _Preparation(options, current, owner, copy_context())
+        if self._preparing is None:
+            task = asyncio.create_task(
+                self._prepare_after_close(), name="speko.tts.replace"
+            )
+            # An eager task can finish before create_task returns.
+            self._preparing = None if task.done() else task
+            task.add_done_callback(_retrieve)
+
+    async def _prepare_after_close(self) -> None:
+        try:
+            async with self._lock:
+                if self._closed or not self._interrupted:
+                    return
+                if self._closing:
+                    await asyncio.wait(self._closing)
+                # The worker's admission predicate belongs to the selected
+                # caller. Creating the task in its context also works on 3.10.
+                while self._pending is not None:
+                    request = self._pending
+                    await request.context.run(
+                        asyncio.create_task, self._open_replacement(request)
+                    )
+        finally:
+            self._pending = None
+            self._preparing = None
+
+    async def _open_replacement(self, request: _Preparation) -> None:
+        # A newer turn may have arrived before this task started.
+        if self._pending is not request:
+            return
+        self._pending = None
+        current, owner = request.current, request.owner
+        if self._closed or not self._interrupted or not current():
+            return
+        self._failures = [f for f in self._failures if f.current()]
+        self._interrupted = False
+        try:
+            conn = await self._open(request.options)
+        except Exception as error:  # noqa: BLE001
+            # A late text consumer must see the same outcome as one
+            # already waiting. Never retry an ambiguous open for it
+            # or forward a failed handshake to a different owner.
+            # Only an explicit refusal without a purchase ID
+            # leaves the usual on-demand capacity recovery intact.
+            refused = (
+                isinstance(error, GatewayError)
+                and error.code == "concurrency_exhausted"
+                and not error.request_id
+            )
+            if not refused and not self._closed and current():
+                # Future checks can come from a different speech task.
+                self._failures.append(
+                    _FailedPreparation(
+                        owner, partial(request.context.run, current), error
+                    )
+                )
+            return
+        try:
+            if self._closed or not current():
+                return
+            self._conn = conn
+            conn.idle_timer = asyncio.get_running_loop().call_later(
+                _IDLE_CLOSE, self._retire_idle, conn
+            )
+        finally:
+            if self._conn is not conn:
+                self._retire(conn)
+
+    async def acquire(
+        self, options: dict[str, Any], *, owner: object | None = None
+    ) -> NativeTTSReply:
         """Wait for the previous reply to let go, then take the stream, opening it if needed."""
+        # An arriving reply joins the open, including its failure. Cancelling
+        # that reply must not cancel the shared handshake or the old close.
+        if self._preparing is not None:
+            await asyncio.shield(self._preparing)
         await self._lock.acquire()
         try:
             if self._closed:
                 raise GatewayError("Relay speech session is closed", retryable=False)
+            for index, failure in enumerate(self._failures):
+                if failure.owner is owner:
+                    del self._failures[index]
+                    if failure.current():
+                        raise failure.error
+                    break
             conn = self._conn
             if conn is not None and (conn.dead or conn.options != options):
                 self._retire(conn)
                 conn = None
             if conn is None:
+                self._interrupted = False
                 conn = self._conn = await self._open(options)
             return NativeTTSReply(self, conn)
         except BaseException:
@@ -242,6 +361,7 @@ class NativeTTS:
                 return
             if conn.busy:
                 # Interrupted: nothing says when the provider has cancelled.
+                self._interrupted = True
                 self._retire(conn, cancel=True)
                 return
             # A reply that sent nothing leaves the bound of the last one running.
@@ -269,6 +389,13 @@ class NativeTTS:
 
     async def aclose(self) -> None:
         self._closed = True
+        self._pending = None
+        self._failures.clear()
+        if self._preparing is not None:
+            task = self._preparing
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._preparing = None
         if self._conn is not None:
             self._retire(self._conn)
         if self._closing:
