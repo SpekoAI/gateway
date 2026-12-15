@@ -464,6 +464,44 @@ func TestOpenAcceptsMedical2ServingMedical1(t *testing.T) {
 	}
 }
 
+func TestOpenServesMedical2ByItsOwnID(t *testing.T) {
+	t.Parallel()
+	fake := newFakeStream(t)
+	fake.served = ModelMedical2
+	request := sttRequest(fake.endpoint())
+	request.Plan.Route.Model = ModelMedical2
+	stream := openSTT(t, fake, STTConfig{}, request)
+	_, start, _, _, _, _ := fake.snapshot()
+	if start["model"] != ModelMedical2 {
+		t.Fatalf("start frame model = %v, want %s", start["model"], ModelMedical2)
+	}
+	ready := nextSTTEvent(t, stream)
+	if ready.Type != protocol.EventSessionReady || dataOf(t, ready)["provider_model"] != ModelMedical2 {
+		t.Fatalf("first event = %s %s, want session.ready served by %s", ready.Type, ready.Data, ModelMedical2)
+	}
+	usage := nextSTTEvent(t, stream)
+	if usage.Type != protocol.EventUsageObserved || usage.Billing == nil || usage.Billing.Model != ModelMedical2 || usage.Billing.Mode != "streaming" {
+		t.Fatalf("opening usage = %s %+v, want a streaming observation for %s", usage.Type, usage.Billing, ModelMedical2)
+	}
+}
+
+// Omi serves an unknown model silently as omi-medical-1, so omi-medical-1
+// serving a request for omi-medical-2 is a substitution. The alias holds in
+// one direction only.
+func TestOpenRefusesMedical1ServingMedical2(t *testing.T) {
+	t.Parallel()
+	fake := newFakeStream(t)
+	fake.served = Model
+	request := sttRequest(fake.endpoint())
+	request.Plan.Route.Model = ModelMedical2
+	_, err := newTestSTT(t, fake, STTConfig{}).Open(context.Background(), request)
+	var providerErr *runtimepkg.ProviderError
+	if !errors.As(err, &providerErr) || providerErr.Code != "provider_unavailable" ||
+		!strings.Contains(providerErr.Message, `served model "omi-medical-1", requested "omi-medical-2"`) {
+		t.Fatalf("Open error = %#v, want a served-model mismatch", err)
+	}
+}
+
 func TestOpenTimesOutWithoutReady(t *testing.T) {
 	t.Parallel()
 	fake := newFakeStream(t)

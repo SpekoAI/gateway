@@ -1,6 +1,6 @@
 // Package omi is the relay's integration for Omi Health, which serves the
-// omi-medical-1 transcription model over a realtime socket and a prerecorded
-// upload. One API key serves both surfaces.
+// omi-medical-1 and omi-medical-2 transcription models over a realtime socket
+// and a prerecorded upload. One API key serves both surfaces.
 //
 // # Wire facts this package is built on
 //
@@ -59,6 +59,12 @@
 //     An upload still answers model omi-medical-1, but model_build reads
 //     omi-medical-2@<hash> (omi-medical-2@6db09d588eab on 2026-12-15). Both
 //     adapters accept that pair and refuse any other served model.
+//   - omi-medical-2 is Omi's default model and is accepted by its own id on
+//     both surfaces, with the same languages, limits and prices as
+//     omi-medical-1 (docs.omi.health, read 2026-12-15). On 2026-12-14 the
+//     socket answered ready.model.served omi-medical-2 and an upload answered
+//     build omi-medical-2@6db09d588eab. A request for omi-medical-2 must be
+//     served by omi-medical-2.
 //
 // Omi has no token exchange, so there is no short-lived credential for a
 // managed provider-direct plan: the key is used on BYOK plans and, labelled
