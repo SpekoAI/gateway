@@ -245,8 +245,10 @@ stream's lease itself.
   speech can create streams without a binding.
 - Preparation can start while the previous reply is still releasing
   its stream. It waits for release and opens a replacement only if that
-  reply was interrupted and its stream has closed. It checks the owner's
-  predicate and settings before and after admission and sends no text.
+  reply was interrupted and its stream has closed. During cleanup, the newest
+  eligible reply replaces any pending request. Once admission starts it stays
+  with that reply. The SDK checks the owner's predicate and settings before
+  and after admission and sends no text.
   An unused stream retains the same 15-second idle limit.
 - Only the preparing reply receives a failed open. Another reply can speak
   while the first is still current without consuming that failure. An
