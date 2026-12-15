@@ -238,11 +238,20 @@ stream's lease itself.
   usage is reported. The next reply opens a new stream. The relay does not
   say when a provider has finished cancelling, so only uninterrupted replies
   share a stream.
-- After an interruption, `TTS.prepare_replacement(current)` may start the
-  next native open before text arrives. It waits for the previous close,
-  checks the owner's predicate and settings on each side of admission,
-  and sends no text. A reply joins an in-flight open. An unused stream
-  retains the same 15-second idle limit.
+- For a replacement reply, call `TTS.prepare_replacement(current, owner=token)`
+  and create its stream inside `with bind_tts_reply(token):` from
+  `speko_gateway.livekit`. Use a new object per reply and pass that same
+  object to both calls. Preparation requires a non-null token. Unrelated
+  speech can create streams without a binding.
+- Preparation can start while the previous reply is still releasing
+  its stream. It waits for release and opens a replacement only if that
+  reply was interrupted and its stream has closed. It checks the owner's
+  predicate and settings before and after admission and sends no text.
+  An unused stream retains the same 15-second idle limit.
+- Only the preparing reply receives a failed open. Another reply can speak
+  while the first is still current without consuming that failure. An
+  explicit `concurrency_exhausted` refusal without a request ID allows
+  the normal open on first text. An uncertain opening is never retried.
 - A stream holds the organization's TTS slot until it has closed, so the
   stream that replaces it opens only after that: after an interruption, an
   idle close, an option change and at the character limit.

@@ -9,11 +9,11 @@ from contextlib import asynccontextmanager
 
 import pytest
 from aiohttp import web
-from livekit.agents import APIConnectOptions
+from livekit.agents import APIConnectionError, APIConnectOptions
 
 from speko_gateway import RelaySpeechClient
 from speko_gateway import _livekit_native_tts as native_tts
-from speko_gateway.livekit import TTS
+from speko_gateway.livekit import TTS, bind_tts_reply
 
 PCM = {name: bytes([value, 0]) * 480 for name, value in (("one", 1), ("two", 2))}
 # livekit-agents before 1.6 holds the last frame back until the next one, with
@@ -449,17 +449,21 @@ async def test_replacement_overlaps_model_without_sending_text_or_stealing_a_slo
 ):
     relay = Relay(one_slot=True, hold_first=True)
     async with model_on(relay) as model:
-        model.prepare_replacement(lambda: True)
+        owner = object()
+        model.prepare_replacement(lambda: True, owner=owner)
         assert model._native._preparing is None
         await interrupt(model, relay, heard=True)
         model.prepare_replacement(lambda: True)
-        model.prepare_replacement(lambda: True)
+        assert model._native._preparing is None  # no owner
+        model.prepare_replacement(lambda: True, owner=owner)
+        model.prepare_replacement(lambda: True, owner=owner)
         await until(lambda: model._native._conn is not None)
         assert relay.closed[0] and relay.refused == 0
         assert relay.controls[0][-2:] == ["input.cancel", "session.close"]
         assert relay.connections == 2 and relay.controls[1] == []
         assert model._native._conn.idle_timer is not None
-        assert PCM["two"] in await speak(model)
+        with bind_tts_reply(owner):
+            assert PCM["two"] in await speak(model)
         assert relay.connections == 2
 
 
@@ -479,7 +483,7 @@ async def test_stale_replacement_never_speaks(monkeypatch, stale: str) -> None:
             return await original(options)
 
         monkeypatch.setattr(native, "_open", delayed)
-        model.prepare_replacement(lambda: current)
+        model.prepare_replacement(lambda: current, owner=object())
         if stale != "before":
             await asyncio.wait_for(waiting.wait(), 2)
             if stale == "shutdown":
@@ -517,12 +521,13 @@ async def test_failed_replacement_belongs_only_to_the_preparing_reply(
             raise GatewayError("rejected", retryable=False)
 
         monkeypatch.setattr(native, "_open", delayed)
-        model.prepare_replacement(lambda: current)
+        owner = object()
+        model.prepare_replacement(lambda: current, owner=owner)
         await asyncio.wait_for(entered.wait(), 2)
         current = current_at_failure
         monkeypatch.setattr(native, "_open", original)
         task = (
-            asyncio.create_task(native.acquire(model._session_options()))
+            asyncio.create_task(native.acquire(model._session_options(), owner=owner))
             if waiting
             else None
         )
@@ -530,7 +535,9 @@ async def test_failed_replacement_belongs_only_to_the_preparing_reply(
         resume.set()
         await until(lambda: native._preparing is None)
         if task is None:
-            task = asyncio.create_task(native.acquire(model._session_options()))
+            task = asyncio.create_task(
+                native.acquire(model._session_options(), owner=owner)
+            )
         if current:
             with pytest.raises(GatewayError, match="rejected"):
                 await task
@@ -561,13 +568,148 @@ async def test_preparation_defers_only_an_unpurchased_capacity_refusal(
             )
 
         monkeypatch.setattr(native, "_open", refuse)
-        model.prepare_replacement(lambda: True)
+        owner = object()
+        model.prepare_replacement(lambda: True, owner=owner)
         await until(lambda: native._preparing is None)
         monkeypatch.setattr(native, "_open", original)
         if identified:
             with pytest.raises(GatewayError, match="capacity"):
-                await native.acquire(model._session_options())
+                await native.acquire(model._session_options(), owner=owner)
             assert relay.connections == 1
         else:
-            assert PCM["two"] in await speak(model)
+            with bind_tts_reply(owner):
+                assert PCM["two"] in await speak(model)
             assert relay.connections == 2
+
+
+@pytest.mark.parametrize("other", [None, []], ids=["unbound", "equal-token"])
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_other_reply_cannot_take_or_clear_a_live_replacements_error(
+    monkeypatch, other, waiting
+) -> None:
+    from speko_gateway.client import GatewayError
+
+    relay = Relay(one_slot=True, hold_first=True)
+    async with model_on(relay) as model:
+        await interrupt(model, relay, heard=True)
+        native = model._native
+        original = native._open
+        entered, resume = asyncio.Event(), asyncio.Event()
+        owner = []  # Distinct tokens may compare equal and need not be hashable.
+
+        async def fail(options):
+            entered.set()
+            await resume.wait()
+            raise GatewayError("uncertain", code="lost_handshake", retryable=True)
+
+        monkeypatch.setattr(native, "_open", fail)
+        model.prepare_replacement(lambda: True, owner=owner)
+        await asyncio.wait_for(entered.wait(), 2)
+        monkeypatch.setattr(native, "_open", original)
+        if not waiting:
+            resume.set()
+            await until(lambda: native._preparing is None)
+        with bind_tts_reply(owner):
+            with bind_tts_reply(other):
+                unrelated = asyncio.create_task(speak(model, "other reply"))
+            # Capture ownership at creation. Text may arrive from another task.
+            intended = model.stream()
+        try:
+            await asyncio.sleep(0)
+            resume.set()
+            assert PCM["two"] in await unrelated
+            intended.push_text("must not be replayed")
+            intended.end_input()
+            with pytest.raises(APIConnectionError, match="lost_handshake"):
+                await asyncio.wait_for(anext(intended), 2)
+            assert relay.connections == 2 and relay.texts[1] == ["other reply"]
+            assert not native._lock.locked() and not native._failures
+        finally:
+            await intended.aclose()
+
+
+async def test_later_interruption_cannot_overwrite_a_live_failure(monkeypatch) -> None:
+    from speko_gateway.client import GatewayError
+
+    relay = Relay(one_slot=True)
+    async with model_on(relay) as model:
+        native = model._native
+        options = model._session_options()
+        original = native._open
+        first, second = object(), object()
+        attempts = 0
+
+        async def fail(options):
+            nonlocal attempts
+            attempts += 1
+            raise GatewayError(f"failure {attempts}", retryable=False)
+
+        for owner in (first, second):
+            previous = await native.acquire(options)
+            await previous.append_text("interrupted")
+            previous.release()
+            monkeypatch.setattr(native, "_open", fail)
+            if owner is second:
+                # The old reply hasn't produced text yet. A second request
+                # from it cannot spend the next interruption on another open.
+                model.prepare_replacement(lambda: True, owner=first)
+                await until(lambda: native._preparing is None)
+                assert attempts == 1
+            model.prepare_replacement(lambda: True, owner=owner)
+            await until(lambda: native._preparing is None)
+            monkeypatch.setattr(native, "_open", original)
+        for index, owner in enumerate((first, second), 1):
+            with pytest.raises(GatewayError, match=f"failure {index}"):
+                await native.acquire(options, owner=owner)
+        assert attempts == relay.connections == 2 and relay.refused == 0
+        assert not native._lock.locked() and not native._failures
+
+
+@pytest.mark.parametrize(
+    "ending", ["interrupted", "finished", "stale", "cancel-waiter", "shutdown"]
+)
+async def test_prepare_requested_before_release_checks_the_actual_interruption(
+    ending: str,
+) -> None:
+    relay = Relay(one_slot=True)
+    async with model_on(relay) as model:
+        native = model._native
+        previous = await native.acquire(model._session_options())
+        owner = object()
+        current = True
+        try:
+            await previous.append_text("old speech")
+            model.prepare_replacement(lambda: current, owner=owner)
+            pending = native._preparing
+            assert pending is not None
+            await asyncio.sleep(0)
+            assert not pending.done() and relay.connections == 1
+            if ending == "finished":
+                await previous.commit()
+                await until(lambda: not native._conn.busy)
+            elif ending == "stale":
+                current = False
+            elif ending == "cancel-waiter":
+                waiter = asyncio.create_task(
+                    native.acquire(model._session_options(), owner=owner)
+                )
+                await asyncio.sleep(0)
+                waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+                assert not pending.done()
+            elif ending == "shutdown":
+                await asyncio.wait_for(model.aclose(), 2)
+        finally:
+            previous.release()
+        await until(lambda: native._preparing is None and not native._closing)
+        assert not native._lock.locked() and relay.refused == 0
+        if ending in ("interrupted", "cancel-waiter"):
+            assert relay.closed[0] and relay.controls[1] == []
+            assert relay.controls[0][-2:] == ["input.cancel", "session.close"]
+            with bind_tts_reply(owner):
+                assert PCM["one"] in await speak(model, "next line")
+            assert relay.connections == 2 and relay.texts[1] == ["next line"]
+        else:
+            assert relay.connections == 1
+            assert (native._conn is not None) == (ending == "finished")

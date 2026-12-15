@@ -8,12 +8,21 @@ trust boundary: the conversation content travels to the relay.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import inspect
 import logging
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextvars import ContextVar
 from typing import Any
 
 import aiohttp
@@ -80,7 +89,27 @@ from .relay import (
 )
 from .relay_speech import RelaySpeechClient
 
-__all__ = ["LLM", "STT", "TTS", "DrainingVAD", "SpeechBoundary", "realtime_options"]
+__all__ = [
+    "LLM",
+    "STT",
+    "TTS",
+    "DrainingVAD",
+    "SpeechBoundary",
+    "bind_tts_reply",
+    "realtime_options",
+]
+
+_tts_reply: ContextVar[object | None] = ContextVar("speko.tts.reply", default=None)
+
+
+@contextlib.contextmanager
+def bind_tts_reply(owner: object | None) -> Iterator[None]:
+    """Bind the token passed to prepare_replacement while creating a TTS stream."""
+    token = _tts_reply.set(owner)
+    try:
+        yield
+    finally:
+        _tts_reply.reset(token)
 
 
 def realtime_options(client: RelaySpeechClient) -> dict[str, Any]:
@@ -1525,16 +1554,22 @@ class TTS(tts.TTS):
         """Open the standby sessions before the first reply needs one."""
         self._fill_standbys()
 
-    def prepare_replacement(self, current: Callable[[], bool]) -> None:
+    def prepare_replacement(
+        self, current: Callable[[], bool], *, owner: object | None = None
+    ) -> None:
         """Overlap an interrupted native stream's replacement with a live reply.
 
+        Pass a unique token for this reply and bind it with bind_tts_reply
+        when creating the stream. Without a token no preparation starts.
         The owner must still hold the turn and the same speech settings when
         the old stream closes and the replacement arrives. Never sends text.
         """
-        if self._native is not None and not self._closed:
+        if owner is not None and self._native is not None and not self._closed:
             options = self._session_options()
             self._native.prepare_replacement(
-                options, lambda: options == self._session_options() and current()
+                options,
+                lambda: options == self._session_options() and current(),
+                owner=owner,
             )
 
     def update_options(
@@ -1687,6 +1722,7 @@ class SynthesisStream(tts.SynthesizeStream):
     ) -> None:
         super().__init__(tts=tts_instance, conn_options=conn_options)
         self._plugin = tts_instance
+        self._reply_owner = _tts_reply.get()
         self._bridge = bridge
         self._options = options
         self._session: _TTSSession | None = None
@@ -1759,7 +1795,7 @@ class SynthesisStream(tts.SynthesizeStream):
     async def _open_for_text(self, first_token: str) -> None:
         if self._plugin._native is not None:
             self._reply = self._session = await self._plugin._native.acquire(
-                self._options
+                self._options, owner=self._reply_owner
             )
             self._attach_stream(self._reply)
             return
