@@ -621,6 +621,37 @@ async def test_router_native_rejection_keeps_error_and_does_not_retry(native, in
     assert_marker(seen[0])
 
 
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("retry_after,seconds", [("3", 3), ("0", 0), ("-1", None), ("9" * 50, None)])
+async def test_llm_capacity_rejection_keeps_http_identity_and_retry_delay(native, retry_after, seconds):
+    async def reject(request):
+        await request.read()
+        return web.json_response(
+            {"error": {"code": "concurrency_exhausted", "retry_after_seconds": 99}},
+            status=429,
+            headers={"Speko-Request-ID": "req-live", "Retry-After": retry_after},
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/llm/responses", reject)
+    async with server(app, unix=native) as address:
+        transport = (
+            {"socket_path": address, "local_auth_token": "fixture", "session_id": "session-fixture"}
+            if native
+            else {"base_url": address}
+        )
+        client = RelayLLMClient(api_key="sk_speko_fixture", **transport)
+        try:
+            with pytest.raises(RelayError) as caught:
+                await anext(client.stream_response({"input": []}))
+            assert caught.value.code == "concurrency_exhausted"
+            assert caught.value.http_status == 429
+            assert caught.value.request_id == "req-live"
+            assert caught.value.retry_after_seconds == seconds
+        finally:
+            await client.aclose()
+
+
 async def test_gateway_native_unix_http_and_websocket_preserve_protocol() -> None:
     seen = []
     commands = []

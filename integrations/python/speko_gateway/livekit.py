@@ -63,7 +63,7 @@ from ._livekit_native_transcript import (
 )
 from ._livekit_native_tts import NativeTTS, NativeTTSReply
 from ._livekit_native_turns import NativeTurnPolicy
-from ._livekit_tts_text import NativeTextBuffer
+from ._livekit_tts_text import NativeTextBuffer, _abbreviation
 from ._speech_client import SpeechClient
 from ._tts_neutral import neutral_provider_options
 from ._voice import CredentialSource, stt_options_payload, tts_options_payload
@@ -80,7 +80,7 @@ from .relay import (
 )
 from .relay_speech import RelaySpeechClient
 
-__all__ = ["LLM", "STT", "TTS", "DrainingVAD", "realtime_options"]
+__all__ = ["LLM", "STT", "TTS", "DrainingVAD", "SpeechBoundary", "realtime_options"]
 
 
 def realtime_options(client: RelaySpeechClient) -> dict[str, Any]:
@@ -1525,6 +1525,18 @@ class TTS(tts.TTS):
         """Open the standby sessions before the first reply needs one."""
         self._fill_standbys()
 
+    def prepare_replacement(self, current: Callable[[], bool]) -> None:
+        """Overlap an interrupted native stream's replacement with a live reply.
+
+        The owner must still hold the turn and the same speech settings when
+        the old stream closes and the replacement arrives. Never sends text.
+        """
+        if self._native is not None and not self._closed:
+            options = self._session_options()
+            self._native.prepare_replacement(
+                options, lambda: options == self._session_options() and current()
+            )
+
     def update_options(
         self,
         *,
@@ -2021,6 +2033,7 @@ class LLM(llm.LLM):
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[Any] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+        speech_boundaries: bool = False,
     ) -> RelayLLMStream:
         if isinstance(self._client, RelayLLMClient) and self._client._native_socket:
             conn_options = dataclasses.replace(conn_options, max_retry=0)
@@ -2030,6 +2043,7 @@ class LLM(llm.LLM):
             chat_ctx=chat_ctx,
             tools=tools or [],
             conn_options=conn_options,
+            speech_boundaries=speech_boundaries,
         )
 
     def _request_body(
@@ -2066,6 +2080,71 @@ class LLM(llm.LLM):
         await super().aclose()
 
 
+class SpeechBoundary(llm.ChatChunk):
+    """A completed opening message. Carries no new text, usage or tool call.
+
+    Opt in with LLM.chat(speech_boundaries=True). Continue reading the stream
+    for later items, errors and the response's own terminal usage.
+    """
+
+
+class _OpeningMessage:
+    """Match the relay's first assistant item to its deltas. Keep at most
+    one short utterance. A different or interleaved shape gets no hint.
+    """
+
+    def __init__(self) -> None:
+        self.created = False
+        self.text: str | None = None
+        self.done = False
+
+    @staticmethod
+    def _matches(payload: dict[str, Any], text: str) -> bool:
+        return payload.get("item") == {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+        }
+
+    def observe(self, event: str, payload: dict[str, Any]) -> bool:
+        if not self.created:
+            response_id = payload.get("response_id")
+            self.created = (
+                event == "response.created"
+                and isinstance(response_id, str)
+                and response_id.startswith("resp_")
+                and len(response_id) > len("resp_")
+            )
+            self.done = not self.created
+            return False
+        index = payload.get("output_index")
+        if type(index) is not int or index != 0:
+            self.done = True
+            return False
+        if self.text is None:
+            if event == "response.item.added" and self._matches(payload, ""):
+                self.text = ""
+            else:
+                self.done = True
+            return False
+        if event == "response.text.delta":
+            delta = payload.get("delta")
+            if isinstance(delta, str) and delta and len(self.text) + len(delta) <= 240:
+                self.text += delta
+            else:
+                self.done = True
+            return False
+        self.done = True
+        return (
+            event == "response.item.completed"
+            and self.text.endswith((".", "!", "?"))
+            and not (
+                self.text.endswith(".") and _abbreviation(self.text, len(self.text) - 1)
+            )
+            and self._matches(payload, self.text)
+        )
+
+
 class RelayLLMStream(llm.LLMStream):
     def __init__(
         self,
@@ -2075,7 +2154,9 @@ class RelayLLMStream(llm.LLMStream):
         chat_ctx: llm.ChatContext,
         tools: list[llm.Tool],
         conn_options: APIConnectOptions,
+        speech_boundaries: bool = False,
     ) -> None:
+        self._speech_boundaries = speech_boundaries
         super().__init__(
             llm_instance,
             chat_ctx=chat_ctx,
@@ -2096,9 +2177,15 @@ class RelayLLMStream(llm.LLMStream):
         response_id = utils.shortuuid()
         _report_probe_marker("llm.requested")
         first_token_reported = False
+        opening = _OpeningMessage() if self._speech_boundaries else None
         events = self._client.stream_response(request)
         try:
             async for event, payload in events:
+                if opening is not None:
+                    if opening.observe(event, payload):
+                        self._event_ch.send_nowait(SpeechBoundary(id=response_id))
+                    if opening.done:
+                        opening = None
                 if event == "response.created":
                     response_id = str(payload.get("response_id", response_id))
                     continue

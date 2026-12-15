@@ -442,3 +442,132 @@ async def test_the_stream_rotates_before_exceeding_its_character_limit() -> None
         await speak(model, "hello there")
         await until(lambda: relay.closed[0])
         assert relay.connections == 2
+
+
+async def test_replacement_overlaps_model_without_sending_text_or_stealing_a_slot() -> (
+    None
+):
+    relay = Relay(one_slot=True, hold_first=True)
+    async with model_on(relay) as model:
+        model.prepare_replacement(lambda: True)
+        assert model._native._preparing is None
+        await interrupt(model, relay, heard=True)
+        model.prepare_replacement(lambda: True)
+        model.prepare_replacement(lambda: True)
+        await until(lambda: model._native._conn is not None)
+        assert relay.closed[0] and relay.refused == 0
+        assert relay.controls[0][-2:] == ["input.cancel", "session.close"]
+        assert relay.connections == 2 and relay.controls[1] == []
+        assert model._native._conn.idle_timer is not None
+        assert PCM["two"] in await speak(model)
+        assert relay.connections == 2
+
+
+@pytest.mark.parametrize("stale", ["before", "during", "options", "shutdown"])
+async def test_stale_replacement_never_speaks(monkeypatch, stale: str) -> None:
+    relay = Relay(one_slot=True, hold_first=True)
+    async with model_on(relay) as model:
+        await interrupt(model, relay, heard=True)
+        current = stale != "before"
+        native = model._native
+        original = native._open
+        waiting, resume = asyncio.Event(), asyncio.Event()
+
+        async def delayed(options):
+            waiting.set()
+            await resume.wait()
+            return await original(options)
+
+        monkeypatch.setattr(native, "_open", delayed)
+        model.prepare_replacement(lambda: current)
+        if stale != "before":
+            await asyncio.wait_for(waiting.wait(), 2)
+            if stale == "shutdown":
+                await model.aclose()
+            elif stale == "options":
+                model.update_options(voice="another")
+            else:
+                current = False
+        resume.set()
+        await until(lambda: native._preparing is None and not native._closing)
+        assert native._conn is None and relay.refused == 0
+        assert relay.connections == (1 if stale in ("before", "shutdown") else 2)
+        if relay.connections == 2:
+            assert relay.controls[1] == ["session.close"]
+
+
+@pytest.mark.parametrize("current_at_failure", [False, True])
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_failed_replacement_belongs_only_to_the_preparing_reply(
+    monkeypatch, current_at_failure: bool, waiting: bool
+) -> None:
+    from speko_gateway.client import GatewayError
+
+    relay = Relay(one_slot=True, hold_first=True)
+    async with model_on(relay) as model:
+        await interrupt(model, relay, heard=True)
+        native = model._native
+        original = native._open
+        entered, resume = asyncio.Event(), asyncio.Event()
+        current = True
+
+        async def delayed(options):
+            entered.set()
+            await resume.wait()
+            raise GatewayError("rejected", retryable=False)
+
+        monkeypatch.setattr(native, "_open", delayed)
+        model.prepare_replacement(lambda: current)
+        await asyncio.wait_for(entered.wait(), 2)
+        current = current_at_failure
+        monkeypatch.setattr(native, "_open", original)
+        task = (
+            asyncio.create_task(native.acquire(model._session_options()))
+            if waiting
+            else None
+        )
+        await asyncio.sleep(0)
+        resume.set()
+        await until(lambda: native._preparing is None)
+        if task is None:
+            task = asyncio.create_task(native.acquire(model._session_options()))
+        if current:
+            with pytest.raises(GatewayError, match="rejected"):
+                await task
+            assert relay.connections == 1
+        else:
+            reply = await task
+            reply.release()
+            assert relay.connections == 2
+
+
+@pytest.mark.parametrize("identified", [True, False])
+async def test_preparation_defers_only_an_unpurchased_capacity_refusal(
+    monkeypatch, identified: bool
+) -> None:
+    from speko_gateway.client import GatewayError
+
+    relay = Relay(one_slot=True, hold_first=True)
+    async with model_on(relay) as model:
+        await interrupt(model, relay, heard=True)
+        native = model._native
+        original = native._open
+
+        async def refuse(options):
+            raise GatewayError(
+                "capacity",
+                code="concurrency_exhausted",
+                request_id="purchased" if identified else "",
+            )
+
+        monkeypatch.setattr(native, "_open", refuse)
+        model.prepare_replacement(lambda: True)
+        await until(lambda: native._preparing is None)
+        monkeypatch.setattr(native, "_open", original)
+        if identified:
+            with pytest.raises(GatewayError, match="capacity"):
+                await native.acquire(model._session_options())
+            assert relay.connections == 1
+        else:
+            assert PCM["two"] in await speak(model)
+            assert relay.connections == 2

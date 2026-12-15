@@ -176,6 +176,7 @@ class RelayError(RuntimeError):
         incomplete_stream: bool = False,
         http_status: int | None = None,
         admission_cancelled: bool = False,
+        retry_after_seconds: int | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -184,6 +185,7 @@ class RelayError(RuntimeError):
         self.incomplete_stream = incomplete_stream
         self.http_status = http_status
         self.admission_cancelled = admission_cancelled
+        self.retry_after_seconds = retry_after_seconds
 
 
 JSONValue = str | int | float | bool | None | list["JSONValue"] | dict[str, "JSONValue"]
@@ -597,6 +599,7 @@ class RelayLLMClient:
                 retryable=False,
                 http_status=error.http_status,
                 admission_cancelled=error.admission_cancelled,
+                retry_after_seconds=error.retry_after_seconds,
             ) from None
         except (aiohttp.ClientError, OSError, TimeoutError, asyncio.TimeoutError):
             if not self._native_socket:
@@ -648,8 +651,14 @@ class RelayLLMClient:
                     failure.admission_cancelled = cancelled_open(
                         envelope, idempotency_key
                     )
-                if response.status == 401 and not failure.request_id:
+                if response.status in (401, 429) and not failure.request_id:
                     failure.request_id = _response_request_id(response)
+                if response.status == 429:
+                    # The router sends Retry-After as an integer number of
+                    # seconds. Only the response header carries this hint.
+                    delay = response.headers.get("Retry-After", "").strip()
+                    if re.fullmatch(r"[0-9]{1,10}", delay):
+                        failure.retry_after_seconds = int(delay)
                 raise failure
             _report_llm_leg(response)
             request_id = _response_request_id(response)

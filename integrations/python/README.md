@@ -238,6 +238,11 @@ stream's lease itself.
   usage is reported. The next reply opens a new stream. The relay does not
   say when a provider has finished cancelling, so only uninterrupted replies
   share a stream.
+- After an interruption, `TTS.prepare_replacement(current)` may start the
+  next native open before text arrives. It waits for the previous close,
+  checks the owner's predicate and settings on each side of admission,
+  and sends no text. A reply joins an in-flight open. An unused stream
+  retains the same 15-second idle limit.
 - A stream holds the organization's TTS slot until it has closed, so the
   stream that replaces it opens only after that: after an interruption, an
   idle close, an option change and at the character limit.
@@ -293,6 +298,13 @@ session = AgentSession(
 
 Function tools are supported. Image and audio content is skipped: only text
 is forwarded.
+
+Custom speech pipelines can opt in with `LLM.chat(speech_boundaries=True)`.
+A `SpeechBoundary` chunk carries no text, tool or usage. It marks the end of
+the first assistant message when its content exactly matches the uninterrupted
+text deltas, totals at most 240 characters and ends in `.`, `!` or `?`.
+Known abbreviations get no marker. Apply your normal speech filters and keep
+reading the stream for later items, errors and terminal usage.
 
 | `reasoning_effort` | Meaning |
 | --- | --- |
@@ -502,8 +514,10 @@ What to supply:
   both take; any other is `ValueError` before anything is sent.
 - `RelayError.http_status` carries the HTTP status when the relay rejected
   the HTTP request. In-band stream errors and transport failures leave it unset.
-  On an LLM stream's HTTP 401, the SDK preserves the response's
+  On an LLM stream's HTTP 401 or 429, the SDK preserves the response's
   `Speko-Request-ID` when the error body omits the id.
+  For HTTP 429, `RelayError.retry_after_seconds` carries the router's integer
+  `Retry-After` delay in seconds. The SDK makes no retry.
   Limits. The redirect guard can reject before the SDK captures the status.
   An ordinary LLM rejection with undecodable text can surface a decoding error.
 
