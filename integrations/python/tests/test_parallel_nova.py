@@ -650,6 +650,110 @@ async def test_untimed_ack_covering_later_audio_never_assigns_the_next_word_to_t
     await turns.aclose()
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "one packet",
+        "maximum",
+        "longer",
+        "nonzero",
+        "padding",
+        "source gap",
+        "short history",
+        "unclassified",
+        "unwritten",
+        "stopped at commit",
+        "changed",
+        "words",
+        "ordinary",
+        "no gate",
+        "wrong clock",
+        "replacement",
+        "unmarked",
+        "no sender",
+        "two segments",
+        "after seal",
+    ],
+)
+async def test_quiet_result_overrun_needs_continuous_verified_zeros(case):
+    from types import SimpleNamespace
+
+    from speko_gateway import GatewayError
+    from speko_gateway._livekit_bridge import _speech_events
+    from speko_gateway._livekit_native_stt import NativeSpeechStream
+    from speko_gateway._livekit_nova_turns import NovaTurns
+    from speko_gateway.client import CanonicalEvent, NovaPosition
+
+    extra = {"maximum": 128, "longer": 129}.get(case, 32)
+    offset = 10 if case == "replacement" else 0
+    sent = {"unwritten": 543, "stopped at commit": 512}.get(case, 672)
+    key = (
+        "voice-nova-timed-v1:1" if case == "ordinary" else "voice-nova-timed-q128-v1:1"
+    )
+    start = 512 if case == "after seal" else offset
+    end = 512 + extra + offset
+    segment = {
+        "start_ms": start,
+        "end_ms": end,
+        "text": "changed" if case == "changed" else "one",
+    }
+    data = {
+        "commit_id": key,
+        "text": "one",
+        "segments": [segment],
+        "audio_start_ms": start,
+        "audio_end_ms": end,
+    }
+    if case == "words":
+        data["words"] = []
+    if case == "two segments":
+        data["segments"].append(segment.copy())
+    (event,) = _speech_events(
+        CanonicalEvent(
+            type="transcript.final",
+            data=data,
+            speaker_scope="one",
+            nova_commit=key,
+            nova_position=NovaPosition(sent, 512, offset),
+        )
+    )
+    first = (100 + 512) * 16
+    available = (31 if case == "unclassified" else 160) * 16
+    history = bytearray(2 * (first + available))
+    # Sound on either side is not part of the proof.
+    history[2 * first - 1] = 1
+    if extra * 16 < available:
+        history[2 * first + extra * 32 - (case == "nonzero")] = 1
+    owner = SimpleNamespace(
+        _nova_input=None if case == "no sender" else object(),
+        _history=history[-8:] if case == "short history" else history,
+        _request_start_sample=1600 + (case == "wrong clock"),
+        _quiet_commit_sample=None if case == "unmarked" else first,
+        _processed_samples=first + available,
+        _unpadded_samples=available + 128 * 16 - (case == "padding"),
+        _real_source=lambda count: case != "source gap" or count <= available,
+    )
+    turns = NovaTurns(no_events(), lambda *_: pytest.fail("unexpected correction"))
+    gate = asyncio.get_running_loop().create_future()
+    gate.set_result(True)
+    reply = turns.release(
+        None if case == "no gate" else gate,
+        event,
+        1,
+        silent_extension=lambda ack: NativeSpeechStream._silent_extension(owner, ack),
+    )
+    if case in ("one packet", "maximum"):
+        assert await reply == (True, event, [])
+        assert turns._closed[-1].end_ms == 512
+        assert event.nova_window == (0, end)
+        assert turns._closed[-1].quiet_end is None
+    else:
+        with pytest.raises(GatewayError, match="Uncertain Nova transcript ownership"):
+            await reply
+        assert not turns._closed
+    await turns.aclose()
+
+
 async def test_timed_ack_does_not_remove_uncertainty_from_an_untimed_prefix():
     from dataclasses import replace
 

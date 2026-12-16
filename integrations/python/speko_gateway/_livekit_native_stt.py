@@ -295,6 +295,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._commit_answer: asyncio.Future[None] | None = None
         self._commit_published: asyncio.Future[None] | None = None
         self._commit_end: int | None = None
+        self._quiet_commit_sample: int | None = None
         self._unpadded_samples = 0
         self._resumed_quiet = False
         # An early Nova commit only finalizes audio. The local detector still decides whether
@@ -1028,6 +1029,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                             ended, sealed, tail = await events.release(
                                 release, event, self._conn_options.timeout, self._finals[:-1],
                                 resumed_quiet=self._resumed_quiet,
+                                silent_extension=self._silent_extension,
                             )
                             if not ended:
                                 if published is not None and not published.done():
@@ -1402,6 +1404,37 @@ class NativeSpeechStream(stt.RecognizeStream):
             and end <= self._received_duration
         )
 
+    def _silent_extension(self, event: LiveKitSpeechEvent) -> bool:
+        """A whole Nova segment can extend into verified post-commit zeros.
+
+        A wall-clock delay cannot prove silence. The provider, writer and
+        confirmed VAD endpoint must agree on one real span of audio. Leave
+        the seal and word times unchanged.
+        """
+        pos, window = event.nova_position, event.nova_window
+        first = self._quiet_commit_sample
+        if (
+            first is None or self._nova_input is None or window is None
+            or pos is None or pos.offset_ms or pos.commit_ms is None
+            or event.text != event.canonical_text
+            or not event.commit_id.startswith(("voice-nova-q128-v1:", "voice-nova-timed-q128-v1:"))
+            or not window[0] < pos.commit_ms < window[1] <= pos.sent_ms
+            or first != self._request_start_sample + pos.commit_ms * 16
+        ):
+            return False
+        # The parallel sender is mono 16 kHz. Count only acknowledged VAD
+        # windows, even if the writer is already one window ahead.
+        available = self._processed_samples - first
+        needed = (window[1] - pos.commit_ms) * 16
+        continuous = available + _NOVA_QUIET_MS * 16
+        start = len(self._history) - available * 2
+        return (
+            0 < needed <= min(available, _NOVA_QUIET_MS * 16)
+            and continuous <= self._unpadded_samples
+            and start >= 0 and self._real_source(continuous)
+            and not any(self._history[start:start + needed * 2])
+        )
+
     async def _overlap_nova(self, silence: int) -> None:
         """Start at most one flush per local speech interval, with no extra audio or admission."""
         if self._commit_release is not None:
@@ -1449,6 +1482,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             flushing = loop.time()
         self._commit_answer, self._commit_published = loop.create_future(), loop.create_future()
         self._commit_end = speech_end
+        self._quiet_commit_sample = self._processed_samples if quiet else None
         # Keep the follow-up an ordinary commit. This local source check
         # can only qualify an exact-zero interval verified by the writer.
         self._resumed_quiet = (

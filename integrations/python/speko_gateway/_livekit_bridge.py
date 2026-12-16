@@ -572,7 +572,9 @@ def _nova_window(data: dict[str, Any], position: NovaPosition | None) -> tuple[i
     start, end = segment.get("start_ms"), segment.get("end_ms")
     if (
         type(start) is not int or type(end) is not int
-        or not position.offset_ms <= start < end <= position.offset_ms + position.commit_ms
+        # Record the provider's whole segment on the written PCM clock.
+        # Only the detector can certify any excess beyond the commit.
+        or not position.offset_ms <= start < end <= position.offset_ms + position.sent_ms
         or data.get("audio_start_ms") != start or data.get("audio_end_ms") != end
     ):
         return None

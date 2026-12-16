@@ -92,6 +92,8 @@ class _QuietEnd:
             and event.nova_window is not None
             and event.nova_window[0] == self.end_ms
             and event.nova_window[1] > seal
+            and pos.commit_ms is not None
+            and event.nova_window[1] <= pos.offset_ms + pos.commit_ms
         )
 
 
@@ -284,6 +286,7 @@ class NovaTurns:
         prefix: Sequence[LiveKitSpeechEvent] = (),
         *,
         resumed_quiet: bool = False,
+        silent_extension: Callable[[LiveKitSpeechEvent], bool] | None = None,
     ) -> tuple[bool, LiveKitSpeechEvent, list[LiveKitSpeechEvent]]:
         if not self.positioned(ack):
             ended = gate is None or await asyncio.wait_for(gate, timeout)
@@ -351,7 +354,10 @@ class NovaTurns:
             ack.text
             and ack.nova_alignment_supplied
             and not ack.word_times
-            and position.sent_ms > position.commit_ms
+            and (
+                position.sent_ms > position.commit_ms
+                or (ack.end_time is not None and round(ack.end_time * 1000) > end)
+            )
             and not (
                 ack.start_time is not None
                 and ack.end_time is not None
@@ -359,6 +365,11 @@ class NovaTurns:
                 <= round(ack.start_time * 1000)
                 < round(ack.end_time * 1000)
                 <= end
+            )
+            and not (
+                gate is not None
+                and silent_extension is not None
+                and silent_extension(ack)
             )
         ):
             raise _uncertain()

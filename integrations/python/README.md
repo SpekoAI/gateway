@@ -779,6 +779,11 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   Every overlapping millisecond must be bit-exact zero PCM in the preceding
   128 ms of unpadded input. This check uses the writer's snapshot and never
   advances the endpoint or changes the relay's 96 ms early-answer limit.
+  A single intact result can also end up to 128 ms beyond its quiet commit
+  on the original parallel stream. The detector must confirm the end and
+  the complete excess must be zero PCM on both the written and classified
+  timeline. The quiet suffix and excess must be continuous, unpadded source
+  audio. The seal stays at the commit. This never splits a segment.
   After a pause, the ordinary timed follow-up can supply the same proof
   locally. It needs 128 ms of unpadded quiet at the confirmed endpoint.
   Exactly one retained provisional segment must end at its own commit,
