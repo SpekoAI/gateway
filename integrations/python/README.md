@@ -738,7 +738,13 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   for that first answer before sending. No frame is resent. Close still
   flushes any remaining input. A missing answer or endpoint fails within
   the connection timeout once the other arrives.
-  Input can queue up while that answer is outstanding. Before releasing
+  On the parallel timed path, once the original detector confirms that
+  endpoint, the writer keeps sending classified quiet windows while the
+  final is outstanding. It suspends sending ahead of detection. A possible
+  new onset waits for the previous publication before either capture
+  position advances. A resumed prefix still waits for its own answer
+  before the next commit. Normal input closure drains the pending reply.
+  Input can queue up while an answer is outstanding. Before releasing
   another classified frame, the detector waits up to the connection
   timeout for space in the 64-frame sender. It preserves frame order
   and the separate capture backlog limit. A stopped writer fails the wait.

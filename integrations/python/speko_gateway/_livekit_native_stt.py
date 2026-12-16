@@ -238,6 +238,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._gateway_stream: LiveKitSTTStream | None = None
         self._receiver: asyncio.Task[None] | None = None
         self._nova_input: NovaInput | None = None
+        self._nova_endpoint: asyncio.Task[None] | None = None
         self._terminal: asyncio.Future[None] | None = None
         self._closing: asyncio.Task[None] | None = None
         self._vad_stream: vad.VADStream | None = None
@@ -469,6 +470,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._vad_onset_timer.cancel()
                 self._vad_onset_timer = None
             await utils.aio.cancel_and_wait(*tasks)
+            if self._nova_endpoint is not None:
+                await utils.aio.cancel_and_wait(self._nova_endpoint)
             if self._nova_input is not None:
                 await self._nova_input.aclose()
             if work is not None:
@@ -651,6 +654,17 @@ class NativeSpeechStream(stt.RecognizeStream):
                         "Local speech detector did not acknowledge ordered input",
                         retryable=False,
                     )
+                # Keep delivering classified quiet windows while the provider
+                # answers the sealed turn. A possible onset must see the prior
+                # publication before either the detector or the sender advances.
+                endpoint = self._nova_endpoint
+                if endpoint is not None and (
+                    endpoint.done()
+                    or self._probability_vad is None
+                    or not self._probability_vad.quiet_window(event)
+                ):
+                    await endpoint
+                    self._nova_endpoint = None
                 del self._unprocessed[: len(raw)]
                 real = self._vad_audio.acknowledge(raw)
                 samples = len(real) // (2 * self._channels)
@@ -703,7 +717,9 @@ class NativeSpeechStream(stt.RecognizeStream):
                 if self._nova_input is not None:
                     # Only grant the next window once any commit for this one has
                     # been sent. Capture may already have the next frame in hand.
-                    await self._nova_input.allow(self._conn_options.timeout)
+                    await self._nova_input.allow(
+                        self._conn_options.timeout, prefetch=self._nova_endpoint is None
+                    )
                     self._nova_input.capture(self._unprocessed, padded=bool(self._vad_audio.padding_pending))
                 self._reconsider_turn()
                 self._arm_vad_tail()
@@ -716,6 +732,9 @@ class NativeSpeechStream(stt.RecognizeStream):
             raise GatewayError(
                 "Local speech detector ended before input", retryable=False
             )
+        if self._nova_endpoint is not None:
+            await self._nova_endpoint
+            self._nova_endpoint = None
         if self._gateway_stream is not None:
             # A short final inference window may remain when input closes.
             # No later utterance can arrive beyond this explicit input fence.
@@ -851,10 +870,37 @@ class NativeSpeechStream(stt.RecognizeStream):
                     retryable=False,
                 )
             previous_end, self._last_speech_end = self._last_speech_end, speech_end
-            await self._finish_turn(speech_end)
-            if self._dropped_all:
-                # Nothing of this request joined the turn: the turn still ends where its own words did.
-                self._last_speech_end = previous_end
+
+            async def finish() -> None:
+                await self._finish_turn(speech_end)
+                if self._dropped_all:
+                    # None of this request joined the previous turn.
+                    self._last_speech_end = previous_end
+
+            if (
+                self._nova_input is not None
+                and self._commit_release is not None
+                and not self._commit_release.done()
+                and self._commit_end == speech_end
+                and self._commit_answer is not None
+                and not self._commit_answer.done()
+            ):
+                # The quiet flush is already on the wire and this VAD end
+                # confirms its boundary. No new admission, commit or reader.
+                self._commit_release.set_result(True)
+                self._nova_endpoint = asyncio.create_task(finish(), name="speko.nova.endpoint")
+                self._nova_endpoint.add_done_callback(self._endpoint_done)
+            else:
+                await finish()
+
+    def _endpoint_done(self, task: asyncio.Task[None]) -> None:
+        # A timeout must surface even if no further input arrives.
+        if not task.cancelled() and task.exception() is None:
+            return
+        if not self._tearing_down and not self._fatal.done():
+            self._fatal.set_exception(
+                GatewayError("Native speech endpoint failed", retryable=False)
+            )
 
     async def _send_audio(self, raw: bytes) -> None:
         assert self._channels is not None

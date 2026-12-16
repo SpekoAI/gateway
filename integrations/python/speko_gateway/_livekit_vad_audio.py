@@ -94,6 +94,15 @@ class ProbabilityVAD:
     def onset_pending(self) -> bool:
         return not self.speaking and self.speech_samples > 0
 
+    def quiet_window(self, event: vad.VADEvent) -> bool:
+        """A window that cannot start or extend speech at the current threshold."""
+        activation, *_ = self._options()
+        return (
+            not self.speaking
+            and not self.onset_pending
+            and 0 <= event.probability < activation
+        )
+
     def _options(self) -> tuple[float, float, int, int, int]:
         options = self.stream._opts
         activation = options.activation_threshold

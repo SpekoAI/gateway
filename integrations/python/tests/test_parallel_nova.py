@@ -1162,3 +1162,161 @@ async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_over
             ("voice-nova-timed-q128-v1:3", 800),
         ]
         assert published == ["one two", "new"] and not words
+
+
+@pytest.mark.parametrize("case", ["speech", "end", "cancel", "timeout"])
+async def test_post_endpoint_audio_does_not_wait_for_recognition_or_cross_a_new_onset(
+    case,
+):
+    """Keep the same funded transport moving while the prior answer is in flight."""
+    from livekit.agents import APIConnectionError, APIConnectOptions
+
+    gate, arrived = asyncio.Event(), asyncio.Event()
+    wire, sent = bytearray(), bytearray()
+    commits = []
+    silent_end = 83 * 32
+
+    async def handler(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(
+            {
+                "type": "session.ready",
+                "request_id": "test",
+                "commit_ids": True,
+                "route": {
+                    "provider": "deepgram",
+                    "model": "nova-3",
+                    "region": "fixture",
+                },
+            }
+        )
+
+        async def answer(index):
+            if index == 0:
+                await gate.wait()
+            if ws.closed:
+                return
+            text = (
+                "one" if not index else "two" if index == 1 and case == "speech" else ""
+            )
+            start = 0 if not index else silent_end
+            end = start + 96
+            await ws.send_json(
+                {
+                    "type": "transcript.final",
+                    "text": text,
+                    "commit_id": commits[index][0],
+                    "segments": [{"text": text, "start_ms": start, "end_ms": end}]
+                    if text
+                    else [],
+                }
+            )
+
+        delayed = None
+        try:
+            async for message in ws:
+                if message.type == aiohttp.WSMsgType.BINARY:
+                    wire.extend(message.data)
+                    if len(wire) >= silent_end * 32:
+                        arrived.set()
+                    continue
+                command = message.json()
+                if command["type"] == "session.close":
+                    await ws.send_json({"type": "session.closed", "usage": {}})
+                    await ws.close()
+                    break
+                commits.append((command["commit_id"], len(wire) // 32))
+                if len(commits) == 1:
+                    delayed = asyncio.create_task(answer(0))
+                else:
+                    await answer(len(commits) - 1)
+        finally:
+            if delayed is not None:
+                delayed.cancel()
+                await asyncio.gather(delayed, return_exceptions=True)
+        return ws
+
+    class Owner(RelaySpeechClient):
+        async def open(self, *args, **kwargs):
+            session = await super().open(
+                *args, nova_commit_coverage=True, nova_quiet_coverage=True, **kwargs
+            )
+            session.nova_flush_overlap = session.parallel_nova = True
+            return session
+
+    vad = owned_probability_vad(
+        "inference",
+        min_speech_duration=0.02,
+        min_silence_duration=0.25,
+        prefix_padding_duration=0,
+    )
+    async with peer(handler) as origin:
+        owner = Owner(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        model = STT(
+            owner,
+            provider="deepgram",
+            model="nova-3",
+            credential_source="managed",
+            turn_vad=vad,
+            auto_reconnect=False,
+            session_stream=True,
+        )
+        options = APIConnectOptions(
+            timeout=0.6 if case == "timeout" else 3, max_retry=0
+        )
+        stream = model.stream(manual_turns=True, conn_options=options)
+        finals = []
+
+        def submit(voice, count):
+            block = (b"\xff\x0f" if voice else b"\0\0") * 512
+            for _ in range(count):
+                sent.extend(block)
+                stream.push_frame(rtc.AudioFrame(block, 16000, 1, 512))
+
+        async def listen():
+            async for event in stream:
+                if event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                    finals.append(event.alternatives[0].text)
+
+        listener = asyncio.create_task(listen())
+        try:
+            submit(True, 3)
+            submit(False, 80)
+            if case == "speech":
+                submit(True, 3)
+                submit(False, 8)
+            if case == "end":
+                stream.end_input()
+            await asyncio.wait_for(arrived.wait(), 1.5)
+            assert not finals
+            assert commits == [("voice-nova-timed-q128-v1:1", 224)]
+            assert wire == sent[: silent_end * 32]
+            if case == "cancel":
+                await stream.aclose()
+            elif case == "timeout":
+                with pytest.raises(APIConnectionError):
+                    await asyncio.wait_for(listener, 2)
+            else:
+                gate.set()
+                if case == "speech":
+                    stream.end_input()
+                await asyncio.wait_for(listener, 2)
+                assert wire == sent
+                assert finals == (["one", "two"] if case == "speech" else ["one"])
+                if case == "speech":
+                    assert commits[1] == (
+                        "voice-nova-timed-q128-v1:2",
+                        silent_end + 224,
+                    )
+        finally:
+            await stream.aclose()
+            await asyncio.gather(listener, return_exceptions=True)
+            await model.aclose()
+            await owner.aclose()
+    assert all(t.get_name() != "speko.nova.endpoint" for t in asyncio.all_tasks())
