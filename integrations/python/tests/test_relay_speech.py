@@ -1155,12 +1155,20 @@ async def test_reserved_nova_only_returns_a_miss_for_the_bound_first_reply(case)
     assert prefix == "voice-stt-slot-v1" and uuid.UUID(suffix).version == 4
 
 
-async def test_reserved_nova_opens_one_idle_stream_and_closes_without_audio():
+@pytest.mark.parametrize("formatted", [False, True])
+async def test_reserved_nova_opens_one_idle_stream_and_closes_without_audio(formatted):
     controls = []
     session_id = str(uuid.uuid4())
     cfg = nova_config()
+    expected = {}
+    if formatted:
+        cfg.request["stt"] = {"provider_options": {"deepgram": {"smart_format": True}}}
+        expected["options"] = {"provider_options": {"deepgram": {"smart_format": True}}}
 
     async def handle(request):
+        if formatted:
+            # Mutation while the upgrade is in flight cannot change the checked options.
+            cfg.request["stt"]["provider_options"]["deepgram"]["smart_format"] = False
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         assert request.headers["Speko-Client-Session-ID"] == session_id
@@ -1184,9 +1192,36 @@ async def test_reserved_nova_opens_one_idle_stream_and_closes_without_audio():
         finally:
             await client.aclose()
     assert controls == [{
+        **expected,
         "type": "session.configure.slot_only.v1", "audio": cfg.media, "language": "en",
         "routing": {"mode": "explicit", "provider": "deepgram", "model": "nova-3"},
     }, {"type": "session.close"}]
+
+
+@pytest.mark.parametrize("options", [
+    {"provider_options": {"deepgram": {"smart_format": flag}}}
+    for flag in [False, 1, 1.0, "true", None]
+] + [
+    {"provider_options": {"deepgram": {"smart_format": True, "punctuate": True}}},
+    {"provider_options": {"deepgram": {"smart_format": True}, "other": {}}},
+    {"provider_options": {"deepgram": {"smart_format": True}}, "keywords": []},
+    {"provider_options": {"deepgram": {"smartFormat": True}}},
+    {"provider_options": None},
+    {"provider_options": {"deepgram": []}},
+    [],
+])
+async def test_reserved_nova_only_accepts_the_exact_formatting_default(options):
+    cfg = nova_config()
+    cfg.request["stt"] = options
+    client = RelaySpeechClient(
+        api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()),
+        base_url="http://127.0.0.1:1",
+    )
+    try:
+        with pytest.raises(ValueError):
+            await client.open_reserved_nova(cfg)
+    finally:
+        await client.aclose()
 
 
 @pytest.mark.parametrize("case", ["user_key", "session", "rate", "options", "provider", "turns", "byok", "channels"])
