@@ -374,6 +374,12 @@ class LiveKitSTTStream:
     async def flush(self) -> None:
         await self._session.commit_audio()
 
+    def use_timed_nova(self) -> None:
+        """Only the local stream running NovaTurns can safely take delayed words."""
+        enable = getattr(self._session, "use_timed_nova", None)
+        if enable is not None and self.parallel_nova:
+            enable()
+
     def check_nova_owner(self) -> None:
         check = getattr(self._session, "check_nova_owner", None)
         if check is not None:

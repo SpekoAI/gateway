@@ -1033,6 +1033,7 @@ async def test_nova_commit_coverage_id_is_local_to_plain_opt_in(echo, opt_in, qu
             )
             assert session.nova_quiet_coverage is (quiet and echo)
             await session.commit_audio()
+            session.use_timed_nova()  # An existing sequence cannot opt in.
             await session.commit_quiet_audio()
             await session.commit_audio()
             await session.finish()
@@ -1045,6 +1046,64 @@ async def test_nova_commit_coverage_id_is_local_to_plain_opt_in(echo, opt_in, qu
     assert controls == [{"type": "input.commit", **key} for key in ids]
     assert [f for f in finals if not f.get("interim")] == [{"text": "last", **key} for key in ids]
     assert [f["text"] for f in finals if f.get("interim")] == (["first"] * 3 if opt_in and echo else [])
+
+
+@pytest.mark.parametrize("violation", ["partial", "repeated", "pending", "wrong_rate"])
+async def test_timed_nova_requires_an_exact_acknowledged_clock(violation):
+    cfg = config()
+    cfg.request.update(provider="deepgram", model="nova-3")
+    if violation == "wrong_rate":
+        cfg.media["sample_rate_hz"] = 8000
+    controls = []
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json({
+            "type": "session.ready", "request_id": "request-fixture", "commit_ids": True,
+            "route": {"provider": "deepgram", "model": "nova-3", "region": "fixture-region"},
+        })
+        async for msg in ws:
+            if msg.type == web.WSMsgType.BINARY:
+                continue
+            control = msg.json()
+            if control["type"] == "session.close":
+                break
+            controls.append(control["commit_id"])
+            await ws.send_json({"type": "transcript.final", "text": "", "commit_id": controls[-1]})
+        await ws.send_json({"type": "session.closed", "usage": {}})
+        await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        try:
+            session = await client.open(
+                cfg, auto_reconnect=False, nova_commit_coverage=True, nova_quiet_coverage=True
+            )
+            session.use_timed_nova()
+            events = session.events()
+            await session.send_audio(bytes(640))
+            await session.commit_audio()
+            if violation != "pending":
+                await anext(events)
+            if violation != "repeated":
+                await session.send_audio(bytes(2 if violation == "partial" else 640))
+            await session.commit_quiet_audio()
+            if violation == "pending":
+                await anext(events)
+            await anext(events)
+            session.use_timed_nova()
+            await session.send_audio(bytes(638 if violation == "partial" else 640))
+            await session.commit_audio()
+            await session.finish()
+            async for _ in events:
+                pass
+        finally:
+            await client.aclose()
+    first = "voice-nova-v1:1" if violation == "wrong_rate" else "voice-nova-timed-v1:1"
+    assert controls == [first, "voice-nova-q128-v1:2", "voice-nova-v1:3"]
 
 
 @pytest.mark.parametrize(("coverage", "quiet"), [(False, True), (True, 1), (True, "true")])

@@ -174,7 +174,14 @@ class NovaTurns:
             and position.commit_ms is not None
             and 0 < position.commit_ms <= position.sent_ms
             and bool(ack.speaker_scope)
-            and ack.commit_id.startswith(("voice-nova-q128-v1:", "voice-nova-v1:"))
+            and ack.commit_id.startswith(
+                (
+                    "voice-nova-q128-v1:",
+                    "voice-nova-v1:",
+                    "voice-nova-timed-q128-v1:",
+                    "voice-nova-timed-v1:",
+                )
+            )
             and ack.nova_commit == ack.commit_id
             and not ack.nova_prefix
             and not ack.speaker_id

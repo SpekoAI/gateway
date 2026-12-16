@@ -914,6 +914,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             and self._probability_vad.window_samples == 512
             and getattr(self._gateway_stream, "parallel_nova", False) is True
         ):
+            self._gateway_stream.use_timed_nova()
             self._nova_input = NovaInput(self._send_audio, self._fatal, 2 * self._probability_vad.window_samples)
 
     async def _receive(self, stream: LiveKitSTTStream) -> None:

@@ -803,6 +803,8 @@ class RelaySpeechSession:
         self._nova_quiet_coverage = nova_quiet_coverage is True
         self._commits: dict[str, float] = {}
         self._nova_positions = nova_positions and self.nova_quiet_coverage
+        self._timed_nova = False
+        self._sealed_bytes = 0
         self._written_bytes = 0
         self._nova_boundaries: dict[str, int] = {}
         self._text_limit, self._text_characters = text_limit, 0
@@ -817,7 +819,30 @@ class RelaySpeechSession:
         """Whether an early flush can mark a quiet input tail on this session."""
         return self._nova_quiet_coverage and self.nova_commit_coverage
 
-    async def _send(self, value: dict[str, Any] | bytes) -> None:
+    def use_timed_nova(self) -> None:
+        """Opt into aligned late finals before the first commit on a positioned reader."""
+        if self._nova_positions and not self._commit_seq:
+            self._timed_nova = True
+
+    def _stamp_commit(self, value: dict[str, Any], prefix: str) -> None:
+        # Called under the PCM writer lock. Only new, whole milliseconds on
+        # an unbroken sequence of acknowledged intervals can take late words.
+        self._commit_sent_at = time.monotonic()
+        if not self._commit_ids:
+            return
+        self._commit_seq += 1
+        if self._timed_nova:
+            if self._commits or self._written_bytes <= self._sealed_bytes or self._written_bytes % 32:
+                self._timed_nova = False
+            else:
+                self._sealed_bytes = self._written_bytes
+                prefix = prefix.replace("voice-nova-", "voice-nova-timed-", 1)
+        value["commit_id"] = key = f"{prefix}{self._commit_seq}"
+        self._commits[key] = self._commit_sent_at
+        if self._nova_positions and self._written_bytes % 32 == 0:
+            self._nova_boundaries[key] = self._written_bytes // 32
+
+    async def _send(self, value: dict[str, Any] | bytes, *, commit_prefix: str | None = None) -> None:
         async with self._lock:
             if self._closed or self._finishing:
                 if isinstance(value, dict) and value["type"] == "session.close":
@@ -828,10 +853,8 @@ class RelaySpeechSession:
                 if self._nova_positions:
                     self._written_bytes += len(value)
             else:
-                # Same lock as the PCM write. A fractional millisecond cannot
-                # identify which side owns a word on the integer wire.
-                if self._nova_positions and value["type"] == "input.commit" and self._written_bytes % 32 == 0:
-                    self._nova_boundaries[value["commit_id"]] = self._written_bytes // 32
+                if commit_prefix is not None:
+                    self._stamp_commit(value, commit_prefix)
                 characters = (
                     len(value["text"]) if value["type"] == "input.append" else 0
                 )
@@ -868,13 +891,7 @@ class RelaySpeechSession:
     async def _commit_audio(self, prefix: str) -> None:
         if self._kind != "stt":
             raise ValueError("Audio commit requires STT")
-        self._commit_sent_at = time.monotonic()
-        commit = {"type": "input.commit"}
-        if self._commit_ids:
-            self._commit_seq += 1
-            commit["commit_id"] = f"{prefix}{self._commit_seq}"
-            self._commits[commit["commit_id"]] = self._commit_sent_at
-        await self._send(commit)
+        await self._send({"type": "input.commit"}, commit_prefix=prefix)
 
     async def update_turn_silence(self, min_ms: int, max_ms: int) -> bool:
         """Change the silences after which the provider ends the caller's turn,

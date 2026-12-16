@@ -577,6 +577,14 @@ Commit answers (STT):
   without applying the coverage checks.
   A supporting relay can answer early when a speech endpoint has contiguous
   coverage into the last 96 ms of quiet and no outstanding words.
+- Deploy support for `voice-nova-timed-v1:` and
+  `voice-nova-timed-q128-v1:` before the parallel LiveKit reader. Only
+  its positioned 16 kHz stream opts in from the first commit. The same
+  counter covers both forms. Commit snapshots share the PCM writer lock.
+  Each boundary advances by whole milliseconds after the prior answer.
+  Otherwise the socket falls back to the ordinary prefixes. A delayed
+  aligned final has no acknowledgement ID. The reader assigns its words
+  to the original interval and keeps corrections out of the next turn.
 - The `transcript.final` that answers a commit carries that id in
   `event.data["commit_id"]`. A final the provider sent on its own carries
   none, and an id the session did not send is removed.

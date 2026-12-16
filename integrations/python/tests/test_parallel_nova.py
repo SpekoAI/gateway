@@ -249,7 +249,13 @@ async def test_nova_turn_uses_timed_words_without_extending_endpoint(
             await model.aclose()
             await client.aclose()
     assert len(attempts) == 1
-    assert responses[0] == ("voice-nova-q128-v1:1", 3584)
+    assert responses[0] == ("voice-nova-timed-q128-v1:1", 3584)
+    for i, (commit, end) in enumerate(responses[1:], 2):
+        if end == responses[i - 2][1]:
+            # Closing a resumed turn can flush twice at the same PCM position.
+            assert kind == "resume" and i == 3 and commit == "voice-nova-v1:3"
+        else:
+            assert commit in (f"voice-nova-timed-v1:{i}", f"voice-nova-timed-q128-v1:{i}")
     metrics = [
         record for record in caplog.records if record.msg == "native stt Nova input"
     ]
