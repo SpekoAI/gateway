@@ -34,6 +34,22 @@ def cancelled_open(body: dict, key: str | None) -> bool:
     )
 
 
+def reserved_nova_miss(body: dict, key: str) -> bool:
+    """Only a fresh, pre-redemption refusal proves that the slot was not spent."""
+    error = body.get("error")
+    return (
+        body.keys() == {"type", "error"}
+        and body["type"] == "error"
+        and isinstance(error, dict)
+        and error.keys() <= {"code", "retryable", "message", "hint", "stt_slot_miss_sha256"}
+        and isinstance(error.get("message", ""), str)
+        and isinstance(error.get("hint", ""), str)
+        and error.get("code") == "concurrency_exhausted"
+        and error.get("retryable") is False
+        and error.get("stt_slot_miss_sha256") == hashlib.sha256(key.encode("ascii")).hexdigest()
+    )
+
+
 def validate_session_id(session_id: str) -> None:
     # Match speko.agents.v1's opaque identity grammar without normalization.
     # The cell still authenticates its binding to the model credential.

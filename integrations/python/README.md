@@ -476,6 +476,17 @@ tts = TTS(speech, provider=tts_provider, model=tts_model, voice="",
 stt.bind_session(session)         # before AgentSession.start()
 ```
 
+An agent that owns a dedicated relay transport can call
+`await speech.open_reserved_nova(config)` to use an existing managed Nova-3
+reservation. This requires mono 16 kHz signed PCM, local turn detection and
+no STT options. The call never requests new capacity or reconnects. Only an
+explicit first refusal bound to this open's key returns `None`. In that
+case the owner can wait for speech and use ordinary admission. Treat any
+exception as potentially dispatched, including a refusal from an older relay.
+Do not retry it as a new request. Check the live claim, lease and funded
+duration before sending any audio. Close a returned session with `aclose()`
+even if the caller stays silent.
+
 For the native sidecar, pass `socket_path` and `local_auth_token` instead of
 `base_url`. `RelayLLMClient` takes the same parameters:
 
