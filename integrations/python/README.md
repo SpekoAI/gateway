@@ -776,9 +776,11 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   consecutive confirmed quiet commits on the same socket may have adjacent
   single-segment results that meet just before the first seal. Both segments
   must match their complete text. The new one must extend past the seal.
-  Every overlapping millisecond must be bit-exact zero PCM in the preceding
-  128 ms of unpadded input. This check uses the writer's snapshot and never
-  advances the endpoint or changes the relay's 96 ms early-answer limit.
+  The overlap needs bit-exact zero PCM in the preceding 128 ms of unpadded
+  input. A timed quiet commit can also prove an overlap of up to 250 ms
+  on the original stream if the detector independently checks the same
+  zeros in continuous, unpadded capture as the writer saw on the wire.
+  This never advances the endpoint or changes the relay's 96 ms early-answer limit.
   A single intact result can also end up to 128 ms beyond its quiet commit
   on the original parallel stream. The detector must confirm the end and
   the complete excess must be zero PCM on both the written and classified

@@ -50,8 +50,8 @@ from ._relay_socket import (
 )
 from ._user_agent import USER_AGENT
 from .client import (
+    _NOVA_ENDPOINT_MS,
     _NOVA_QUIET_MS,
-    _NOVA_RESUMED_MS,
     CanonicalEvent,
     GatewayError,
     NovaPosition,
@@ -866,10 +866,10 @@ class RelaySpeechSession:
                 # can establish that they came from unpadded input.
                 limit = 0
                 if not self._commits:
-                    if prefix.endswith("q128-v1:"):
+                    if prefix in ("voice-nova-timed-q128-v1:", "voice-nova-timed-v1:"):
+                        limit = _NOVA_ENDPOINT_MS
+                    elif prefix == "voice-nova-q128-v1:":
                         limit = _NOVA_QUIET_MS
-                    elif prefix == "voice-nova-timed-v1:":
-                        limit = _NOVA_RESUMED_MS
                 self._nova_boundaries[key] = (
                     self._written_bytes // 32,
                     min(limit, self._zero_tail_bytes // 32),
@@ -888,7 +888,7 @@ class RelaySpeechSession:
                 if self._nova_positions:
                     self._written_bytes += len(value)
                     # Count bytes across packet boundaries without retaining PCM.
-                    limit = _NOVA_RESUMED_MS * 32
+                    limit = _NOVA_ENDPOINT_MS * 32
                     tail = value[-limit:]
                     used = len(tail.rstrip(b"\0"))
                     self._zero_tail_bytes = (

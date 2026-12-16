@@ -23,7 +23,7 @@ from ._livekit_native_transcript import NativeFinalBatch, NativeTranscript
 from ._livekit_nova_input import NovaInput
 from ._livekit_nova_turns import NovaTurns
 from ._livekit_vad_audio import ProbabilityVAD, VADAudio
-from .client import _NOVA_QUIET_MS, _NOVA_RESUMED_MS, GatewayError
+from .client import _NOVA_ENDPOINT_MS, _NOVA_QUIET_MS, GatewayError
 
 _log = logging.getLogger(__name__)
 
@@ -1029,7 +1029,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                             ended, sealed, tail = await events.release(
                                 release, event, self._conn_options.timeout, self._finals[:-1],
                                 resumed_quiet_ms=self._resumed_quiet_ms,
-                                silent_extension=self._silent_extension,
+                                verified_padding=self._verified_padding,
                             )
                             if not ended:
                                 if published is not None and not published.done():
@@ -1404,8 +1404,8 @@ class NativeSpeechStream(stt.RecognizeStream):
             and end <= self._received_duration
         )
 
-    def _silent_extension(self, event: LiveKitSpeechEvent) -> bool:
-        """A whole Nova segment can extend into verified post-commit zeros.
+    def _verified_padding(self, event: LiveKitSpeechEvent) -> bool:
+        """Check a whole Nova segment against captured zeros either side of a seal.
 
         A wall-clock delay cannot prove silence. The provider, writer and
         confirmed VAD endpoint must agree on one real span of audio. Leave
@@ -1418,18 +1418,29 @@ class NativeSpeechStream(stt.RecognizeStream):
             or pos is None or pos.offset_ms or pos.commit_ms is None
             or event.text != event.canonical_text
             or not event.commit_id.startswith(("voice-nova-q128-v1:", "voice-nova-timed-q128-v1:"))
-            or not window[0] < pos.commit_ms < window[1] <= pos.sent_ms
+            or not window[0] < pos.commit_ms <= pos.sent_ms
+            or window[1] > pos.sent_ms
             or first != self._request_start_sample + pos.commit_ms * 16
         ):
             return False
         # The parallel sender is mono 16 kHz. Count only acknowledged VAD
         # windows, even if the writer is already one window ahead.
         available = self._processed_samples - first
-        needed = (window[1] - pos.commit_ms) * 16
-        continuous = available + _NOVA_QUIET_MS * 16
-        start = len(self._history) - available * 2
+        delta_ms = window[1] - pos.commit_ms
+        if delta_ms < 0:
+            # A shorter answer can stop before the marked 128 ms. Check
+            # the *same* zeros as the timed writer, including that excess.
+            if not event.commit_id.startswith("voice-nova-timed-q128-v1:"):
+                return False
+            if not _NOVA_QUIET_MS < -delta_ms <= pos.zero_tail_ms <= _NOVA_ENDPOINT_MS:
+                return False
+        elif not 0 < delta_ms <= _NOVA_QUIET_MS or delta_ms * 16 > available:
+            return False
+        needed = abs(delta_ms) * 16
+        continuous = available + max(_NOVA_QUIET_MS, -delta_ms) * 16
+        start = len(self._history) - (available + max(0, -delta_ms) * 16) * 2
         return (
-            0 < needed <= min(available, _NOVA_QUIET_MS * 16)
+            available >= 0
             and continuous <= self._unpadded_samples
             and start >= 0 and self._real_source(continuous)
             and not any(self._history[start:start + needed * 2])
@@ -1488,7 +1499,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._resumed_quiet_ms = 0
         if resumed and self._nova_input is not None and speech_end is not None:
             available = min(self._unpadded_samples, self._processed_samples - speech_end)
-            quiet_ms = min(_NOVA_RESUMED_MS, available // 16)
+            quiet_ms = min(_NOVA_ENDPOINT_MS, available // 16)
             if quiet_ms >= _NOVA_QUIET_MS and self._real_source(quiet_ms * 16):
                 self._resumed_quiet_ms = quiet_ms
         if self._commit_release is not None:

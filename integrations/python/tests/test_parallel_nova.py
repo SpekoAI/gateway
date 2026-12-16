@@ -740,7 +740,7 @@ async def test_quiet_result_overrun_needs_continuous_verified_zeros(case):
         None if case == "no gate" else gate,
         event,
         1,
-        silent_extension=lambda ack: NativeSpeechStream._silent_extension(owner, ack),
+        verified_padding=lambda ack: NativeSpeechStream._verified_padding(owner, ack),
     )
     if case in ("one packet", "maximum"):
         assert await reply == (True, event, [])
@@ -751,6 +751,92 @@ async def test_quiet_result_overrun_needs_continuous_verified_zeros(case):
         with pytest.raises(GatewayError, match="Uncertain Nova transcript ownership"):
             await reply
         assert not turns._closed
+    await turns.aclose()
+
+
+@pytest.mark.parametrize(
+    "gap,fault",
+    [
+        (129, None),
+        (160, None),
+        (250, None),
+        (251, "long"),
+        (224, "nonzero"),
+        (160, "no writer proof"),
+        (160, "no gate"),
+        (160, "source gap"),
+        (160, "padded"),
+        (160, "old profile"),
+        (160, "other clock"),
+        (160, "not adjacent"),
+    ],
+)
+async def test_early_result_needs_writer_and_detector_zeros_before_the_seal(gap, fault):
+    from types import SimpleNamespace
+
+    from speko_gateway import GatewayError
+    from speko_gateway._livekit_bridge import LiveKitSpeechEvent
+    from speko_gateway._livekit_native_stt import NativeSpeechStream
+    from speko_gateway._livekit_nova_turns import NovaTurns
+    from speko_gateway.client import NovaPosition
+
+    def final(seq, start, stop, zero):
+        profile = (
+            "voice-nova-q128-v1"
+            if fault == "old profile"
+            else "voice-nova-timed-q128-v1"
+        )
+        key = f"{profile}:{seq}"
+        return LiveKitSpeechEvent(
+            type="transcript.final",
+            text=str(seq),
+            canonical_text=str(seq),
+            start_time=start / 1000,
+            end_time=stop / 1000,
+            nova_position=NovaPosition(seq * 512 + 160, seq * 512, zero_tail_ms=zero),
+            commit_id=key,
+            nova_commit=key,
+            nova_window=(start, stop),
+            nova_alignment_supplied=True,
+            speaker_scope="one",
+        )
+
+    end = 512 - gap
+    ack = final(1, 0, end, gap - (fault == "no writer proof"))
+    follow = final(2, end + (fault == "not adjacent"), 1024, 0)
+
+    async def source():
+        yield follow
+
+    history = bytearray((100 + 512 + 160) * 32)
+    history[(100 + end) * 32 - 1 + (fault == "nonzero")] = 1
+    history[(100 + 512) * 32] = 1
+    owner = SimpleNamespace(
+        _nova_input=object(),
+        _history=history,
+        _request_start_sample=1600 + (fault == "other clock"),
+        _quiet_commit_sample=(100 + 512) * 16,
+        _processed_samples=len(history) // 2,
+        _unpadded_samples=(160 + gap) * 16 - (fault == "padded"),
+        _real_source=lambda count: fault != "source gap" or count <= (160 + 128) * 16,
+    )
+    turns = NovaTurns(source(), lambda *_: pytest.fail("unexpected correction"))
+    gate = asyncio.get_running_loop().create_future()
+    gate.set_result(True)
+    assert await turns.release(
+        None if fault == "no gate" else gate,
+        ack,
+        1,
+        verified_padding=lambda event: NativeSpeechStream._verified_padding(
+            owner, event
+        ),
+    ) == (True, ack, [])
+    assert turns._closed[-1].end_ms == 512
+    if fault is None:
+        assert await anext(turns) is follow
+    else:
+        with pytest.raises(GatewayError, match="Uncertain Nova transcript ownership"):
+            await anext(turns)
     await turns.aclose()
 
 
@@ -913,7 +999,11 @@ async def test_nova_contiguous_segments_may_only_overlap_in_proven_zero_pcm(
             # The answer is read after nonzero audio has advanced the clock.
             await session.send_audio(b"\x03" * 12288)
             first = await anext(turns)
-            assert first.nova_position.zero_tail_ms == min(128, gap - (deficit < 0))
+            # The writer observes a longer span on a timed socket. Without
+            # the detector's own proof a 129 ms overlap still fails.
+            assert first.nova_position.zero_tail_ms == min(
+                250 if timed else 128, gap - (deficit < 0)
+            )
             assert await release(turns, first) == (True, first, [])
             await session.send_audio(bytes(4096))
             await session.commit_quiet_audio()
