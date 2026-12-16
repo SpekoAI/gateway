@@ -27,6 +27,7 @@ _log = logging.getLogger(__name__)
 
 # How long `drop_final` may take to answer a final, from when the final arrived; past it the final is kept.
 DROP_FINAL_TIMEOUT_S = 0.5
+_NOVA_QUIET_MS = 128
 
 
 def _final_closes(event: LiveKitSpeechEvent) -> bool:
@@ -622,6 +623,7 @@ class NativeSpeechStream(stt.RecognizeStream):
 
     async def _consume_vad(self) -> None:
         assert self._vad_stream is not None
+        unpadded_samples = 0
         async for event in self._vad_stream:
             if event.samples_index < self._last_vad_index:
                 raise GatewayError(
@@ -641,6 +643,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                 del self._unprocessed[: len(raw)]
                 real = self._vad_audio.acknowledge(raw)
                 samples = len(real) // (2 * self._channels)
+                # Never mark silence inferred from a window containing detector padding.
+                unpadded_samples = unpadded_samples + samples if len(real) == len(raw) else 0
                 self._queued_samples -= samples
                 self._available_samples -= samples
                 self._history.extend(real)
@@ -665,7 +669,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                     else:
                         await self._vad_end(boundary)
                 elif samples and self._vad_speaking and self._probability_vad is not None:
-                    await self._overlap_nova(self._probability_vad.silence_samples)
+                    await self._overlap_nova(self._probability_vad.silence_samples, unpadded_samples)
                 self._reconsider_turn()
                 self._arm_vad_tail()
             elif self._probability_vad is None:
@@ -1253,15 +1257,31 @@ class NativeSpeechStream(stt.RecognizeStream):
             await self._emit_turn(None, continues=True, timed=False)
         self._reconsider_turn()
 
-    async def _overlap_nova(self, silence: int) -> None:
+    def _nova_source_quiet(self) -> bool:
+        # Legacy LiveKit can inject flush PCM outside the detector padding
+        # ledger. Require the whole suffix to fit one real source run. Newer
+        # pipelines and manual streams can supply only the input PCM.
+        if self._input_timeline is None:
+            return True
+        end = Fraction(self._processed_samples, self._sample_rate)
+        run = bisect_left(self._input_positions, end) - 1
+        return (
+            run >= 0
+            and not self._input_synthetic[run]
+            and self._input_positions[run] <= end - Fraction(_NOVA_QUIET_MS, 1000)
+            and end <= self._received_duration
+        )
+
+    async def _overlap_nova(self, silence: int, unpadded_samples: int) -> None:
         """Start at most one flush per local speech interval, with no extra audio or admission."""
         if self._commit_release is not None:
             if not silence and not self._commit_release.done():
                 self._commit_release.set_result(False)
             return
         stream = self._gateway_stream
+        required = self._sample_rate * _NOVA_QUIET_MS
         if (
-            silence * 1000 < self._sample_rate * 128
+            silence * 1000 < required
             or not self._session_stream
             or self._stt_turns
             or self._channels != 1
@@ -1274,16 +1294,20 @@ class NativeSpeechStream(stt.RecognizeStream):
         loop = asyncio.get_running_loop()
         self._commit_release = loop.create_future()
         self._overlap_started = loop.time()
-        await self._begin_commit(stream, self._processed_samples - silence)
+        quiet = unpadded_samples * 1000 >= required and self._nova_source_quiet()
+        await self._begin_commit(stream, self._processed_samples - silence, quiet=quiet)
 
-    async def _begin_commit(self, stream: LiveKitSTTStream, speech_end: int | None) -> None:
+    async def _begin_commit(
+        self, stream: LiveKitSTTStream, speech_end: int | None, *, quiet: bool = False
+    ) -> None:
         if getattr(stream, "commit_ids", False) is not True:
             raise GatewayError("Native session STT needs the relay's commit ids", retryable=False)
         loop = asyncio.get_running_loop()
         self._commit_answer, self._commit_published = loop.create_future(), loop.create_future()
         self._commit_end = speech_end
         if self._commit_release is not None:
-            await asyncio.wait_for(stream.flush(), self._conn_options.timeout)
+            flush = getattr(stream, "flush_quiet", stream.flush) if quiet else stream.flush
+            await asyncio.wait_for(flush(), self._conn_options.timeout)
         else:
             await stream.flush()
 
