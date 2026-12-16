@@ -29,6 +29,12 @@ flowchart LR
   a fresh UUIDv4 prefixed with `voice-tts-v1:` as the idempotency key to
   the relay. The prefix advertises support for a timing frame. It carries
   no caller data and grants no authority.
+- For a reserved Nova-3 stream the Python client sends the agent's routing,
+  language and audio settings in `session.configure.slot_only.v1`. If
+  requested, it also sends `provider_options.deepgram.smart_format` as
+  boolean `true`. It refuses other recognition options before connecting.
+  The relay still requires a funded reservation. The setup sends no audio
+  and grants no authority to open another stream.
 
 ## Speech adapter metadata
 

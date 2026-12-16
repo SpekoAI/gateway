@@ -121,6 +121,24 @@ async def _close_socket(websocket: aiohttp.ClientWebSocketResponse) -> None:
         pass
 
 
+def reserved_nova_options(options: object) -> dict[str, Any] | None:
+    """Snapshot the supported options, or return None for ordinary admission only."""
+    if options is None or (isinstance(options, dict) and not options):
+        return {}
+    if not isinstance(options, dict) or options.keys() != {"provider_options"}:
+        return None
+    providers = options["provider_options"]
+    if not isinstance(providers, dict) or providers.keys() != {"deepgram"}:
+        return None
+    flags = providers["deepgram"]
+    if not isinstance(flags, dict) or flags.keys() != {"smart_format"}:
+        return None
+    # Equality also accepts the number 1. Only the boolean default is supported.
+    if flags["smart_format"] is not True:
+        return None
+    return {"provider_options": {"deepgram": {"smart_format": True}}}
+
+
 class RelaySpeechClient:
     """One model credential and platform session, with no environment fallback.
 
@@ -342,9 +360,8 @@ class RelaySpeechClient:
         if (
             not self._api_key.startswith("sk_speko_agent_")
             or (config.media or {}).get("sample_rate_hz") != 16000
-            or config.request.get("stt")
         ):
-            raise ValueError("Reserved Nova requires an agent key, 16 kHz audio and no STT options")
+            raise ValueError("Reserved Nova requires an agent key and 16 kHz audio")
         session = await self._open_relay_speech(
             config, idempotency_key=f"voice-stt-slot-v1:{uuid.uuid4()}", auto_reconnect=False,
             on_open_reply=on_open_reply, on_tts_admission=None,
@@ -407,8 +424,13 @@ class RelaySpeechClient:
         }
         if config.kind == "tts":
             configure["voice"] = request.get("voice", "")
-        if request.get(config.kind):
-            configure["options"] = request[config.kind]
+        options = request.get(config.kind)
+        if reserved_nova:
+            options = reserved_nova_options(options)
+            if options is None:
+                raise ValueError("Unsupported reserved Nova STT options")
+        if options:
+            configure["options"] = options
         if nova_quiet_coverage is not False and (
             nova_quiet_coverage is not True or nova_commit_coverage is not True
         ):

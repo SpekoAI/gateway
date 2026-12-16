@@ -478,10 +478,13 @@ stt.bind_session(session)         # before AgentSession.start()
 
 An agent that owns a dedicated relay transport can call
 `await speech.open_reserved_nova(config)` to use an existing managed Nova-3
-reservation. This requires mono 16 kHz signed PCM, local turn detection and
-no STT options. The call never requests new capacity or reconnects. Only an
-explicit first refusal bound to this open's key returns `None`. In that
-case the owner can wait for speech and use ordinary admission. Treat any
+reservation. This requires mono 16 kHz signed PCM and local turn detection.
+Omit STT options or supply only `provider_options.deepgram.smart_format` set
+to the boolean `true`. The client preserves that setting in the configure
+frame. Other options fail before dialing. The call never requests new
+capacity or reconnects. Only an explicit first refusal bound to this open's
+key returns `None`. In that case the owner can wait for speech and use
+ordinary admission with the same options. Treat any
 exception as potentially dispatched, including a refusal from an older relay.
 Do not retry it as a new request. Check the live claim, lease and funded
 duration before sending any audio. Close a returned session with `aclose()`
