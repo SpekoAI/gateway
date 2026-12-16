@@ -42,6 +42,7 @@ from ._relay_continuation import (
 from ._relay_socket import (
     NATIVE_SOCKET_ORIGIN,
     cancelled_open,
+    reserved_nova_miss,
     socket_headers,
     validate_session_id,
 )
@@ -94,16 +95,30 @@ def _error(payload: dict[str, Any], *, status: int | None = None) -> GatewayErro
     return error
 
 
-def _json(message: aiohttp.WSMessage) -> dict[str, Any]:
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("Duplicate reply field")
+    return value
+
+
+def _json(message: aiohttp.WSMessage, *, strict: bool = False) -> dict[str, Any]:
     if message.type is not aiohttp.WSMsgType.TEXT:
         raise GatewayError("Relay speech protocol failed", retryable=False)
     try:
-        value = json.loads(message.data)
+        value = json.loads(message.data, object_pairs_hook=_unique_fields if strict else None)
     except (ValueError, TypeError):
         raise GatewayError("Relay speech protocol failed", retryable=False) from None
     if not isinstance(value, dict) or not isinstance(value.get("type"), str):
         raise GatewayError("Relay speech protocol failed", retryable=False)
     return value
+
+
+async def _close_socket(websocket: aiohttp.ClientWebSocketResponse) -> None:
+    try:
+        await asyncio.wait_for(websocket.close(), SOCKET_CLOSE_SECONDS)
+    except (*_TIMEOUTS, ConnectionError, aiohttp.ClientError, RuntimeError):
+        pass
 
 
 class RelaySpeechClient:
@@ -298,6 +313,59 @@ class RelaySpeechClient:
         TTS open, ``on_tts_admission`` opts into one optional earlier timing
         hint ("slot" or "ordinary"). It never replaces the configure reply.
         """
+        session = await self._open_relay_speech(
+            config, idempotency_key=idempotency_key, auto_reconnect=auto_reconnect,
+            on_open_reply=on_open_reply, on_tts_admission=on_tts_admission,
+            nova_commit_coverage=nova_commit_coverage, nova_quiet_coverage=nova_quiet_coverage,
+            reserved_nova=False,
+        )
+        assert session is not None
+        return session
+
+    async def open_reserved_nova(
+        self,
+        config: SessionConfig,
+        *,
+        nova_quiet_coverage: bool = False,
+        on_open_reply: Callable[[], None] | None = None,
+    ) -> RelaySpeechSession | None:
+        """Use one existing agent reservation. Never request new admission.
+
+        Only a verified pre-redemption miss returns None. An exception may
+        follow provider dispatch and must not trigger a replacement open.
+        The caller owns a returned session, even if no speech follows.
+        """
+        # A worker wrapper may override open() to enforce ownership. Its
+        # owner must explicitly call this on the underlying transport.
+        if type(self) is not RelaySpeechClient:
+            raise ValueError("Reserved Nova requires a dedicated relay transport")
+        if (
+            not self._api_key.startswith("sk_speko_agent_")
+            or (config.media or {}).get("sample_rate_hz") != 16000
+            or config.request.get("stt")
+        ):
+            raise ValueError("Reserved Nova requires an agent key, 16 kHz audio and no STT options")
+        session = await self._open_relay_speech(
+            config, idempotency_key=f"voice-stt-slot-v1:{uuid.uuid4()}", auto_reconnect=False,
+            on_open_reply=on_open_reply, on_tts_admission=None,
+            nova_commit_coverage=True, nova_quiet_coverage=nova_quiet_coverage,
+            reserved_nova=True,
+        )
+        assert not isinstance(session, ContinuingSpeechSession)
+        return session
+
+    async def _open_relay_speech(
+        self,
+        config: SessionConfig,
+        *,
+        idempotency_key: str | None,
+        auto_reconnect: bool | None,
+        on_open_reply: Callable[[], None] | None,
+        on_tts_admission: Callable[[str], None] | None,
+        nova_commit_coverage: bool,
+        nova_quiet_coverage: bool,
+        reserved_nova: bool,
+    ) -> RelaySpeechSession | ContinuingSpeechSession | None:
         if on_tts_admission is not None:
             if config.kind != "tts" or idempotency_key is not None:
                 raise ValueError("TTS admission timing requires an unkeyed TTS open")
@@ -332,9 +400,9 @@ class RelaySpeechClient:
                 "Native relay speech requires a concrete provider and model"
             )
         configure: dict[str, Any] = {
-            "type": "session.configure",
+            "type": "session.configure.slot_only.v1" if reserved_nova else "session.configure",
             "routing": {"mode": "explicit", "provider": provider, "model": model},
-            "audio": config.media,
+            "audio": dict(config.media or {}) if reserved_nova else config.media,
             "language": request.get("language", ""),
         }
         if config.kind == "tts":
@@ -401,7 +469,7 @@ class RelaySpeechClient:
             raise ValueError("max_input_characters must be a positive integer")
         websocket: aiohttp.ClientWebSocketResponse | None = None
 
-        async def establish() -> RelaySpeechSession:
+        async def establish() -> RelaySpeechSession | None:
             nonlocal websocket
             websocket = await self._session.ws_connect(
                 f"{self._origin}/v1/{config.kind}/stream",
@@ -426,8 +494,11 @@ class RelaySpeechClient:
                     reply = await websocket.receive()
             if on_open_reply is not None:
                 on_open_reply()
-            ready = _json(reply)
+            ready = _json(reply, strict=reserved_nova)
             if ready["type"] == "error":
+                if reserved_nova and idempotency_key and reserved_nova_miss(ready, idempotency_key):
+                    await _close_socket(websocket)
+                    return None
                 failure = _error(ready)
                 if config.kind == "stt":
                     failure.admission_cancelled = cancelled_open(ready, idempotency_key)
@@ -440,6 +511,13 @@ class RelaySpeechClient:
                 or not isinstance(route, dict)
                 or route.get("provider") != provider
                 or route.get("model") != model
+                or reserved_nova and (
+                    ready.get("commit_ids") is not True
+                    or not isinstance(ready.get("lease_expires_at"), str)
+                    or not ready["lease_expires_at"]
+                    or type(ready.get("funded_duration_ms")) is not int
+                    or ready["funded_duration_ms"] <= 0
+                )
             ):
                 raise GatewayError("Relay speech admission failed", retryable=False)
             return RelaySpeechSession(
@@ -478,7 +556,10 @@ class RelaySpeechClient:
             return await asyncio.wait_for(establish(), self._setup_timeout)
         except BaseException as error:
             if websocket is not None:
-                await websocket.close()
+                if reserved_nova:
+                    await _close_socket(websocket)
+                else:
+                    await websocket.close()
             if isinstance(error, aiohttp.WSServerHandshakeError):
                 raise GatewayError(
                     "Relay speech handshake failed",
@@ -845,14 +926,8 @@ class RelaySpeechSession:
         self._ended.set()
         # One socket close, which a cancelled closer does not cut short.
         if self._shut_task is None:
-            self._shut_task = asyncio.ensure_future(self._close_socket())
+            self._shut_task = asyncio.ensure_future(_close_socket(self._websocket))
         await asyncio.shield(self._shut_task)
-
-    async def _close_socket(self) -> None:
-        try:
-            await asyncio.wait_for(self._websocket.close(), SOCKET_CLOSE_SECONDS)
-        except (*_TIMEOUTS, ConnectionError, aiohttp.ClientError, RuntimeError):
-            pass
 
     async def _settle(self, clean: bool) -> None:
         started = time.monotonic()

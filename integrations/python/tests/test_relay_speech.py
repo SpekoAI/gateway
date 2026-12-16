@@ -1082,3 +1082,218 @@ async def test_nova_commit_coverage_rejects_incompatible_open_before_io(unsuppor
             )
     finally:
         await client.aclose()
+
+
+def nova_config():
+    cfg = config()
+    cfg.request.update(provider="deepgram", model="nova-3")
+    return cfg
+
+
+@pytest.mark.parametrize("case", [
+    "matched", "ordinary", "wrong_key", "no_proof", "retryable", "wrong_code",
+    "identified", "outer_id", "nested", "duplicate", "disconnect", "handshake", "old_relay",
+])
+async def test_reserved_nova_only_returns_a_miss_for_the_bound_first_reply(case):
+    import hashlib
+
+    seen = []
+
+    async def handle(request):
+        key = request.headers["Idempotency-Key"]
+        seen.append(key)
+        error = {
+            "code": "concurrency_exhausted",
+            "message": "no slot",
+            "hint": "wait for speech",
+            "retryable": case == "retryable",
+            "stt_slot_miss_sha256": hashlib.sha256(key.encode()).hexdigest(),
+        }
+        body = {"type": "error", "error": error}
+        if case == "handshake":
+            return web.json_response(body, status=429)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        wire = await ws.receive_json()
+        assert wire["type"] == ("session.configure" if case == "ordinary" else "session.configure.slot_only.v1")
+        if case == "wrong_key":
+            error["stt_slot_miss_sha256"] = "0" * 64
+        elif case == "no_proof":
+            del error["stt_slot_miss_sha256"]
+        elif case in ("wrong_code", "old_relay"):
+            error["code"] = "invalid_request" if case == "old_relay" else "request_timeout"
+        elif case == "identified":
+            error["request_id"] = "allocated"
+        elif case == "nested":
+            error["message"] = {"request_id": "allocated"}
+        elif case == "outer_id":
+            body["request_id"] = ""
+        if case == "duplicate":
+            await ws.send_str(json.dumps(body).replace('"retryable": false', '"retryable": true, "retryable": false'))
+        elif case != "disconnect":
+            await ws.send_json(body)
+        await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        try:
+            if case == "matched":
+                assert await client.open_reserved_nova(nova_config()) is None
+            else:
+                with pytest.raises(GatewayError) as caught:
+                    if case == "ordinary":
+                        await client.open(nova_config(), idempotency_key=f"voice-stt-slot-v1:{uuid.uuid4()}", auto_reconnect=False)
+                    else:
+                        await client.open_reserved_nova(nova_config())
+                assert not caught.value.retryable
+                assert not caught.value.admission_cancelled
+        finally:
+            await client.aclose()
+    assert len(seen) == 1
+    prefix, suffix = seen[0].split(":")
+    assert prefix == "voice-stt-slot-v1" and uuid.UUID(suffix).version == 4
+
+
+async def test_reserved_nova_opens_one_idle_stream_and_closes_without_audio():
+    controls = []
+    session_id = str(uuid.uuid4())
+    cfg = nova_config()
+
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        assert request.headers["Speko-Client-Session-ID"] == session_id
+        controls.append(await ws.receive_json())
+        await ws.send_json({
+            "type": "session.ready", "request_id": "reserved", "commit_ids": True,
+            "lease_expires_at": "2099-01-01T00:00:00Z", "funded_duration_ms": 30000,
+            "route": {"provider": "deepgram", "model": "nova-3", "region": "fixture-region"},
+        })
+        controls.append(await ws.receive_json())
+        await ws.send_json({"type": "session.closed", "usage": {}})
+        await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=session_id, base_url=origin)
+        try:
+            session = await client.open_reserved_nova(cfg, nova_quiet_coverage=True)
+            assert session is not None and session.nova_quiet_coverage
+            await session.aclose()
+        finally:
+            await client.aclose()
+    assert controls == [{
+        "type": "session.configure.slot_only.v1", "audio": cfg.media, "language": "en",
+        "routing": {"mode": "explicit", "provider": "deepgram", "model": "nova-3"},
+    }, {"type": "session.close"}]
+
+
+@pytest.mark.parametrize("case", ["user_key", "session", "rate", "options", "provider", "turns", "byok", "channels"])
+async def test_reserved_nova_rejects_unsupported_requests_before_dial(case):
+    cfg = nova_config()
+    if case == "session":
+        cfg.request["client_session_id"] = "different"
+    if case == "rate":
+        cfg.media["sample_rate_hz"] = 8000
+    if case == "channels":
+        cfg.media["channels"] = 2
+    if case == "options":
+        cfg.request["stt"] = {"keywords": ["example"]}
+    if case == "provider":
+        cfg.request["provider"] = "different"
+    if case == "turns":
+        cfg.request["turn_events"] = True
+    if case == "byok":
+        cfg.execution["credential_source"] = "byok"
+    client = RelaySpeechClient(
+        api_key="sk_speko_fixture" if case == "user_key" else "sk_speko_agent_fixture",
+        session_id=str(uuid.uuid4()), base_url="http://127.0.0.1:1",
+    )
+    try:
+        with pytest.raises(ValueError):
+            await client.open_reserved_nova(cfg)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("missing", ["commit_ids", "funded_duration_ms", "lease_expires_at"])
+async def test_reserved_nova_requires_turn_and_funding_metadata(missing):
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        reply = {
+            "type": "session.ready", "request_id": "reserved", "commit_ids": True,
+            "lease_expires_at": "2099-01-01T00:00:00Z", "funded_duration_ms": 30000,
+            "route": {"provider": "deepgram", "model": "nova-3"},
+        }
+        del reply[missing]
+        await ws.send_json(reply)
+        await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        try:
+            with pytest.raises(GatewayError) as caught:
+                await client.open_reserved_nova(nova_config())
+            assert not caught.value.retryable
+        finally:
+            await client.aclose()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_reserved_nova_bounds_the_close_handshake(monkeypatch, cancel):
+    import hashlib
+
+    from speko_gateway import relay_speech
+
+    monkeypatch.setattr(relay_speech, "SOCKET_CLOSE_SECONDS", 0.04)
+    started, release = asyncio.Event(), asyncio.Event()
+    opens = []
+
+    async def handle(request):
+        ws = web.WebSocketResponse(autoclose=False)
+        await ws.prepare(request)
+        opens.append(await ws.receive_json())
+        if not cancel:
+            digest = hashlib.sha256(request.headers["Idempotency-Key"].encode()).hexdigest()
+            await ws.send_json({"type": "error", "error": {
+                "code": "concurrency_exhausted", "retryable": False, "stt_slot_miss_sha256": digest,
+            }})
+        started.set()
+        await release.wait()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+        task = asyncio.create_task(client.open_reserved_nova(nova_config()))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            if cancel:
+                task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.5)
+            assert task in done
+            if cancel:
+                assert task.cancelled()
+            else:
+                assert task.result() is None
+            assert len(opens) == 1
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await client.aclose()
+
+
+async def test_reserved_nova_does_not_bypass_a_worker_open_override():
+    class OwnedClient(RelaySpeechClient):
+        async def open(self, *args, **kwargs):
+            raise AssertionError("ordinary worker open must not run")
+
+    client = OwnedClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url="http://127.0.0.1:1")
+    try:
+        with pytest.raises(ValueError):
+            await client.open_reserved_nova(nova_config())
+    finally:
+        await client.aclose()
