@@ -23,6 +23,7 @@ import aiohttp.http_exceptions
 
 from ._relay_socket import (
     NATIVE_SOCKET_ORIGIN,
+    RelayTCPConnector,
     cancelled_open,
     prepare_https,
     reject_redirects,
@@ -237,6 +238,7 @@ class RelayEvaluationClient:
         self._base_url = base_url.rstrip("/")
         self._platform_session_id = session_id
         self._session = aiohttp.ClientSession(
+            connector=RelayTCPConnector(),
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "User-Agent": USER_AGENT,
@@ -393,7 +395,7 @@ class RelayLLMClient:
         self._session = aiohttp.ClientSession(
             connector=aiohttp.UnixConnector(path=socket_path)
             if socket_path is not None
-            else None,
+            else RelayTCPConnector(),
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "User-Agent": USER_AGENT,

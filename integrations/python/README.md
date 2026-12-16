@@ -553,6 +553,10 @@ What to supply:
   It sends no HTTP, WebSocket upgrade, credentials or content. It grants no permission to run a
   model. Preparation times out after two seconds. A miss returns `False`
   and leaves the normal request path available. The owner can cancel it.
+  If the first request arrives 3.5 seconds or more after preparation
+  started, the pool discards the unused socket before writing. Warming
+  it again cannot extend the relay's five-second first-header window.
+  A connection that has served a request uses ordinary HTTP keepalive.
 - `RelayLLMClient.stream_response(request)` sends a fresh UUID as its
   `Idempotency-Key`. Pass `idempotency_key=` when the key carries meaning to
   the relay's cell, such as a model recovery probe's. The key is 1 to 256
@@ -734,6 +738,10 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   for that first answer before sending. No frame is resent. Close still
   flushes any remaining input. A missing answer or endpoint fails within
   the connection timeout once the other arrives.
+  Input can queue up while that answer is outstanding. Before releasing
+  another classified frame, the detector waits up to the connection
+  timeout for space in the 64-frame sender. It preserves frame order
+  and the separate capture backlog limit. A stopped writer fails the wait.
 - On sessions with `nova_quiet_coverage=True`, the owner can forward
   `commit_quiet_audio()` to mark that early flush. LiveKit requires 128 ms
   of consecutive quiet from unpadded inference windows. Where LiveKit

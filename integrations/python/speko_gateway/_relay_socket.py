@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import re
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 import aiohttp
 from yarl import URL
@@ -14,11 +15,43 @@ NATIVE_SOCKET_ORIGIN = "http://speko-gateway"
 NATIVE_LOCAL_AUTHORIZATION = "Speko-Local-Authorization"
 _PLATFORM_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 
+# The relay's first header deadline is 5 s from accept. A prepared socket
+# has yet to send HTTP, so aiohttp's normal idle keepalive is too long.
+_FIRST_HEADER_BUDGET = 3.5
+
+
+class RelayTCPConnector(aiohttp.TCPConnector):
+    """Expire unclaimed TLS sockets before handing them to a real request."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self._unclaimed = WeakKeyDictionary()
+
+    async def connect(self, req, traces, timeout, *, preparing=False):
+        loop = asyncio.get_running_loop()
+        while True:
+            started = loop.time()
+            connection = await super().connect(req, traces, timeout)
+            # No await between borrowing a connection and closing or returning
+            # it. No HTTP has been sent, even when discarding an expired one.
+            protocol = connection.protocol
+            deadline = self._unclaimed.get(protocol)
+            if deadline is not None and loop.time() >= deadline:
+                self._unclaimed.pop(protocol)
+                connection.close()
+                continue
+            if preparing:
+                # Repeated preparation cannot move the first-header deadline.
+                self._unclaimed.setdefault(protocol, started + _FIRST_HEADER_BUDGET)
+            elif deadline is not None:
+                self._unclaimed.pop(protocol)
+            return connection
+
 
 async def prepare_https(session: aiohttp.ClientSession, origin: str) -> bool:
     """Leave an idle TLS connection in this client's own pool. Never send HTTP."""
     connector = session.connector
-    if not isinstance(connector, aiohttp.TCPConnector) or session.closed:
+    if not isinstance(connector, RelayTCPConnector) or session.closed:
         return False
 
     async def connect() -> bool:
@@ -35,7 +68,10 @@ async def prepare_https(session: aiohttp.ClientSession, origin: str) -> bool:
         # socket synchronously before cancellation can strand a pool slot.
         request = aiohttp.ClientRequest("POST", url, loop=asyncio.get_running_loop())
         connection = await connector.connect(
-            request, traces=[], timeout=aiohttp.ClientTimeout(sock_connect=2)
+            request,
+            traces=[],
+            timeout=aiohttp.ClientTimeout(sock_connect=2),
+            preparing=True,
         )
         connection.release()
         return True

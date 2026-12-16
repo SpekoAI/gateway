@@ -82,6 +82,7 @@ class NovaInput:
         self._fatal = fatal
         self._window = window
         self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
+        self._space = asyncio.Event()
         self._closed = False
         self._drained = asyncio.Event()
         self._drained.set()
@@ -90,7 +91,17 @@ class NovaInput:
         self._task = asyncio.create_task(self._run(), name="speko.nova.sender")
         self._task.add_done_callback(self._stopped)
 
-    def allow(self) -> None:
+    async def allow(self, timeout: float) -> None:
+        # A late final can release several seconds of already classified
+        # windows in one event-loop turn. Reserve room before letting either
+        # capture or the detector enqueue the next one. No other grant can
+        # be outstanding while the detector waits here.
+        if self._queue.full():
+            self._space.clear()
+            if not self._closed and not self._task.done():
+                await asyncio.wait_for(self._space.wait(), timeout)
+        if self._closed or self._task.done():
+            raise GatewayError("Nova input writer unavailable", retryable=False)
         self._ready = True
 
     def capture(self, pending: bytearray, *, padded: bool) -> None:
@@ -120,6 +131,7 @@ class NovaInput:
     async def _run(self) -> None:
         while True:
             raw = await self._queue.get()
+            self._space.set()
             await self._send(raw)
             self._queue.task_done()
             if self._queue.empty():
@@ -130,6 +142,7 @@ class NovaInput:
         # Fail the commit immediately and discard any provider exception text.
         if not task.cancelled():
             task.exception()
+        self._space.set()
         self._drained.set()
         if not self._closed and not self._fatal.done():
             self._fatal.set_exception(

@@ -703,7 +703,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                 if self._nova_input is not None:
                     # Only grant the next window once any commit for this one has
                     # been sent. Capture may already have the next frame in hand.
-                    self._nova_input.allow()
+                    await self._nova_input.allow(self._conn_options.timeout)
                     self._nova_input.capture(self._unprocessed, padded=bool(self._vad_audio.padding_pending))
                 self._reconsider_turn()
                 self._arm_vad_tail()

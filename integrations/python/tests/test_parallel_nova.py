@@ -344,13 +344,13 @@ async def test_writer_stops_a_waiting_commit_and_preserves_pcm_order(kind):
 
     sender = NovaInput(send, fatal, 4)
     try:
-        sender.allow()
+        await sender.allow(1)
         sender.capture(bytearray(b"abcd"), padded=False)
         await asyncio.wait_for(running.wait(), 1)
         with pytest.raises(GatewayError):
             await sender.drain()
         sender.acknowledge(b"abcd")
-        sender.allow()
+        await sender.allow(1)
         sender.capture(bytearray(b"xy\0\0"), padded=True)
         sender.acknowledge(b"xy")
         drain = asyncio.create_task(sender.drain())
@@ -383,7 +383,7 @@ async def test_writer_does_not_duplicate_or_accept_changed_windows_and_bounds_ba
     fatal = asyncio.get_running_loop().create_future()
     sender = NovaInput(lambda _: asyncio.Event().wait(), fatal, 4)
     try:
-        sender.allow()
+        await sender.allow(1)
         sender.capture(bytearray(b"abcd"), padded=False)
         sender.capture(bytearray(b"abcdef"), padded=False)
         with pytest.raises(GatewayError, match="window changed"):
@@ -396,6 +396,67 @@ async def test_writer_does_not_duplicate_or_accept_changed_windows_and_bounds_ba
     finally:
         await sender.aclose()
     assert not fatal.done()
+
+
+@pytest.mark.parametrize("mode", ["resume", "close", "timeout", "failure"])
+async def test_a_late_final_does_not_overrun_the_bounded_sender(mode):
+    from speko_gateway._livekit_nova_input import NovaInput
+    from speko_gateway.client import GatewayError
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    fatal = asyncio.get_running_loop().create_future()
+    sequence = [i.to_bytes(4, "little") for i in range(268)]
+    sent = []
+
+    async def send(raw):
+        entered.set()
+        await release.wait()
+        if mode == "failure":
+            raise OSError("private")
+        sent.append(raw)
+
+    sender = NovaInput(send, fatal, 4)
+
+    async def one(i):
+        await sender.allow(1)
+        if i % 2:
+            sender.capture(bytearray(sequence[i]), padded=False)
+        sender.acknowledge(sequence[i])
+
+    try:
+        await one(0)
+        await asyncio.wait_for(entered.wait(), 1)
+        for i in range(1, 65):
+            await one(i)
+        if mode == "timeout":
+            with pytest.raises(asyncio.TimeoutError):
+                await sender.allow(0)
+            assert not sender._ready
+            return
+        waiting = asyncio.create_task(sender.allow(1))
+        await asyncio.sleep(0)
+        sender.capture(bytearray(sequence[65]), padded=False)
+        assert not waiting.done() and not sender._ahead
+        assert sender._queue.qsize() == 64
+        if mode == "close":
+            await sender.aclose()
+        else:
+            release.set()
+        if mode != "resume":
+            with pytest.raises(GatewayError, match="writer unavailable"):
+                await waiting
+            if mode == "failure":
+                with pytest.raises(GatewayError, match="delivery failed"):
+                    await fatal
+            return
+        await waiting
+        sender.acknowledge(sequence[65])
+        for i in range(66, len(sequence)):
+            await one(i)
+        await asyncio.wait_for(sender.drain(), 1)
+        assert sent == sequence and not fatal.done()
+    finally:
+        await sender.aclose()
 
 
 def timed_final(text, spans, *, stop=None, offset=0, scope="first"):

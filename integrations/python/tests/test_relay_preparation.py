@@ -9,6 +9,7 @@ import pytest
 from aiohttp import web
 
 from speko_gateway import RelayEvaluationClient, RelayLLMClient, RelaySpeechClient
+from speko_gateway._relay_socket import RelayTCPConnector
 
 
 @pytest.fixture(scope="module")
@@ -77,7 +78,7 @@ async def test_idle_tls_has_no_request_then_one_authenticated_reuse(
         headers = client._session.headers.copy()
         await client._session.close()
         client._session = aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(ssl=ssl_client), headers=headers
+            connector=RelayTCPConnector(ssl=ssl_client), headers=headers
         )
         try:
             assert await client.prepare_connection()
@@ -93,6 +94,45 @@ async def test_idle_tls_has_no_request_then_one_authenticated_reuse(
             await client.aclose()
         await asyncio.wait_for(closed.wait(), 2)
         assert not await client.prepare_connection()
+
+
+async def test_repeated_preparation_does_not_extend_the_first_header_window(
+    tls_pair, monkeypatch
+):
+    from speko_gateway import _relay_socket
+
+    server_tls, client_tls = tls_pair
+    accepted, requests = [], []
+
+    class Peer(web.Server):
+        def connection_made(self, handler, transport):
+            accepted.append(transport)
+            super().connection_made(handler, transport)
+
+    async def reply(request):
+        requests.append((request.transport, request.path))
+        return web.Response(status=204)
+
+    peer = Peer(reply)
+    async with await asyncio.get_running_loop().create_server(
+        peer, "127.0.0.1", 0, ssl=server_tls
+    ) as server:
+        origin = f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        pool = RelayTCPConnector(ssl=client_tls, limit=1)
+        async with aiohttp.ClientSession(connector=pool) as session:
+            monkeypatch.setattr(_relay_socket, "_FIRST_HEADER_BUDGET", 0.2)
+            assert await _relay_socket.prepare_https(session, origin)
+            monkeypatch.setattr(_relay_socket, "_FIRST_HEADER_BUDGET", 20)
+            assert await _relay_socket.prepare_https(session, origin)
+            await asyncio.sleep(0.22)
+            assert len(accepted) == 1 and not requests
+            async with session.post(origin + "/once") as response:
+                assert response.status == 204
+            # After a real response this is a normal keep-alive connection.
+            async with session.post(origin + "/twice") as response:
+                assert response.status == 204
+            assert len(accepted) == 2
+            assert requests == [(accepted[1], "/once"), (accepted[1], "/twice")]
 
 
 async def test_prepared_speech_transport_sends_nothing_until_the_authenticated_upgrade(
@@ -128,7 +168,7 @@ async def test_prepared_speech_transport_sends_nothing_until_the_authenticated_u
         headers = client._session.headers.copy()
         await client._session.close()
         client._session = aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(ssl=client_tls), headers=headers
+            connector=RelayTCPConnector(ssl=client_tls), headers=headers
         )
         try:
             assert await client.prepare_connection()

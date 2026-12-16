@@ -41,6 +41,7 @@ from ._relay_continuation import (
 )
 from ._relay_socket import (
     NATIVE_SOCKET_ORIGIN,
+    RelayTCPConnector,
     cancelled_open,
     prepare_https,
     reserved_nova_miss,
@@ -272,7 +273,7 @@ class RelaySpeechClient:
         self._session = aiohttp.ClientSession(
             connector=aiohttp.UnixConnector(path=socket_path)
             if socket_path is not None
-            else None,
+            else RelayTCPConnector(),
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "User-Agent": USER_AGENT,
