@@ -9,11 +9,54 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
 
 from ._livekit_bridge import LiveKitSpeechEvent
-from .client import GatewayError
+from .client import _NOVA_QUIET_MS, GatewayError
 
 _log = logging.getLogger(__name__)
 _MAX_EVENTS = 32
 _MAX_CHARS = 1 << 16
+_QUIET_IDS = ("voice-nova-q128-v1", "voice-nova-timed-q128-v1")
+
+
+@dataclass(frozen=True)
+class _QuietEnd:
+    """The previous provider window stopped in digital silence before the seal."""
+
+    next_id: str
+    offset_ms: int
+    end_ms: int
+
+    @staticmethod
+    def from_ack(ack: LiveKitSpeechEvent, seal: int) -> _QuietEnd | None:
+        pos = ack.nova_position
+        profile, _, sequence = ack.commit_id.partition(":")
+        if (
+            pos is None
+            or ack.nova_window is None
+            or profile not in _QUIET_IDS
+            or not sequence.isascii()
+            or not sequence.isdecimal()
+            or len(sequence) > 20
+            or sequence.startswith("0")
+            or not 0 < seal - ack.nova_window[1] <= pos.zero_tail_ms <= _NOVA_QUIET_MS
+        ):
+            return None
+        return _QuietEnd(
+            f"{profile}:{int(sequence) + 1}", pos.offset_ms, ack.nova_window[1]
+        )
+
+    def followed_by(self, event: LiveKitSpeechEvent, seal: int) -> bool:
+        pos = event.nova_position
+        return (
+            event.type == "transcript.final"
+            and event.commit_id == self.next_id
+            and NovaTurns.positioned(event)
+            and pos is not None
+            and pos.offset_ms == self.offset_ms
+            and event.text == event.canonical_text
+            and event.nova_window is not None
+            and event.nova_window[0] == self.end_ms
+            and event.nova_window[1] > seal
+        )
 
 
 @dataclass
@@ -22,6 +65,7 @@ class _Turn:
     commit: str
     end_ms: int
     last_word_ms: int | None
+    quiet_end: _QuietEnd | None = None
 
 
 def _uncertain() -> GatewayError:
@@ -89,7 +133,15 @@ class NovaTurns:
             # The owner has moved to a different physical request. The old
             # reader drains before events from the new one can be delivered.
             return event
+        quiet = current.quiet_end
+        if event.type == "transcript.final":
+            current.quiet_end = None
         if not event.word_times:
+            # Some final windows meet one 32 ms packet before the client
+            # seal. The entire overlap must have been bit-exact silence.
+            # Keep the seal for all timed words. Never infer a word split.
+            if quiet is not None and quiet.followed_by(event, current.end_ms):
+                return event
             # No inferred split from an enclosing provider result window.
             # A window that crosses a sealed commit needs complete evidence.
             if (
@@ -307,8 +359,9 @@ class NovaTurns:
             if part.word_times[-1][1] > end or (part.word_times[0][0] < last):
                 raise _uncertain()
             last = part.word_times[-1][1]
+        quiet = None if prefix else _QuietEnd.from_ack(ack, end)
         self._closed.append(
-            _Turn(scope, ack.commit_id, end, last if all_timed else None)
+            _Turn(scope, ack.commit_id, end, last if all_timed else None, quiet)
         )
         tail: list[LiveKitSpeechEvent] = []
         for event in queued:

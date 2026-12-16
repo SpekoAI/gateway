@@ -57,6 +57,8 @@ class LiveKitSpeechEvent:
     nova_alignment_supplied: bool = False
     # Text and timestamps are usable only as a complete ordered alignment.
     word_times: tuple[tuple[int, int, str], ...] = ()
+    # One intact canonical segment in a result with no word alignment.
+    nova_window: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -550,6 +552,33 @@ def _word_times(data: dict[str, Any], position: NovaPosition | None) -> tuple[tu
     return tuple(result)
 
 
+def _nova_window(data: dict[str, Any], position: NovaPosition | None) -> tuple[int, int] | None:
+    if (
+        position is None or position.commit_ms is None
+        or "words" in data or data.get("translation") or data.get("speaker")
+        or data.get("interim") or not isinstance(data.get("text"), str)
+        or not data["text"].strip()
+    ):
+        return None
+    segments = data.get("segments")
+    if not isinstance(segments, list) or len(segments) != 1:
+        return None
+    segment = segments[0]
+    if (
+        not isinstance(segment, dict) or segment.get("speaker")
+        or segment.get("language") or segment.get("text") != data["text"]
+    ):
+        return None
+    start, end = segment.get("start_ms"), segment.get("end_ms")
+    if (
+        type(start) is not int or type(end) is not int
+        or not position.offset_ms <= start < end <= position.offset_ms + position.commit_ms
+        or data.get("audio_start_ms") != start or data.get("audio_end_ms") != end
+    ):
+        return None
+    return start, end
+
+
 def _speech_events(
     event: CanonicalEvent, *, local_speakers: bool = False
 ) -> tuple[LiveKitSpeechEvent, ...]:
@@ -568,6 +597,7 @@ def _speech_events(
         nova_alignment_supplied=position is not None
         and any(field in data for field in ("words", "segments", "audio_start_ms", "audio_end_ms")),
         word_times=_word_times(data, position),
+        nova_window=_nova_window(data, position) if event.type == "transcript.final" else None,
         text=str(data.get("text", "")),
         start_time=_milliseconds(data.get("audio_start_ms")),
         end_time=_milliseconds(data.get("audio_end_ms")),

@@ -23,13 +23,12 @@ from ._livekit_native_transcript import NativeFinalBatch, NativeTranscript
 from ._livekit_nova_input import NovaInput
 from ._livekit_nova_turns import NovaTurns
 from ._livekit_vad_audio import ProbabilityVAD, VADAudio
-from .client import GatewayError
+from .client import _NOVA_QUIET_MS, GatewayError
 
 _log = logging.getLogger(__name__)
 
 # How long `drop_final` may take to answer a final, from when the final arrived; past it the final is kept.
 DROP_FINAL_TIMEOUT_S = 0.5
-_NOVA_QUIET_MS = 128
 
 
 def _final_closes(event: LiveKitSpeechEvent) -> bool:

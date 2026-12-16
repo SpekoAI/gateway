@@ -47,7 +47,13 @@ from ._relay_socket import (
     validate_session_id,
 )
 from ._user_agent import USER_AGENT
-from .client import CanonicalEvent, GatewayError, NovaPosition, SessionConfig
+from .client import (
+    _NOVA_QUIET_MS,
+    CanonicalEvent,
+    GatewayError,
+    NovaPosition,
+    SessionConfig,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -806,7 +812,8 @@ class RelaySpeechSession:
         self._timed_nova = False
         self._sealed_bytes = 0
         self._written_bytes = 0
-        self._nova_boundaries: dict[str, int] = {}
+        self._zero_tail_bytes = 0
+        self._nova_boundaries: dict[str, tuple[int, int]] = {}
         self._text_limit, self._text_characters = text_limit, 0
 
     @property
@@ -838,9 +845,15 @@ class RelaySpeechSession:
                 self._sealed_bytes = self._written_bytes
                 prefix = prefix.replace("voice-nova-", "voice-nova-timed-", 1)
         value["commit_id"] = key = f"{prefix}{self._commit_seq}"
+        if self._nova_positions:
+            if self._written_bytes % 32 == 0:
+                quiet = not self._commits and prefix.endswith("q128-v1:")
+                self._nova_boundaries[key] = (
+                    self._written_bytes // 32,
+                    self._zero_tail_bytes // 32 if quiet else 0,
+                )
+            self._zero_tail_bytes = 0
         self._commits[key] = self._commit_sent_at
-        if self._nova_positions and self._written_bytes % 32 == 0:
-            self._nova_boundaries[key] = self._written_bytes // 32
 
     async def _send(self, value: dict[str, Any] | bytes, *, commit_prefix: str | None = None) -> None:
         async with self._lock:
@@ -852,6 +865,15 @@ class RelaySpeechSession:
                 await self._websocket.send_bytes(value)
                 if self._nova_positions:
                     self._written_bytes += len(value)
+                    # Only a q128 commit can vouch for unpadded input.
+                    # Count bytes across packet boundaries without retaining PCM.
+                    limit = _NOVA_QUIET_MS * 32
+                    tail = value[-limit:]
+                    used = len(tail.rstrip(b"\0"))
+                    self._zero_tail_bytes = (
+                        len(tail) - used if used
+                        else min(limit, self._zero_tail_bytes + len(tail))
+                    )
             else:
                 if commit_prefix is not None:
                     self._stamp_commit(value, commit_prefix)
@@ -1113,6 +1135,7 @@ class RelaySpeechSession:
                         )
                     data = payload["usage"]
                 boundary = None
+                zero_tail = 0
                 if event == "transcript.final" and "commit_id" in data:
                     commit_id = data["commit_id"]
                     sent = (
@@ -1124,7 +1147,7 @@ class RelaySpeechSession:
                         # Only an id this session sent marks a commit's answer.
                         del data["commit_id"]
                     else:
-                        boundary = self._nova_boundaries.pop(commit_id, None)
+                        boundary, zero_tail = self._nova_boundaries.pop(commit_id, (None, 0))
                         _log.info("relay speech final %.0f ms after commit", (time.monotonic() - sent) * 1000)
                 nova_commit = None
                 if event == "transcript.final" and self.nova_commit_coverage:
@@ -1143,7 +1166,7 @@ class RelaySpeechSession:
                 yield CanonicalEvent(
                     type=_EVENT_NAMES.get(event, event), data=data, speaker_scope=self._speaker_scope,
                     nova_commit=nova_commit,
-                    nova_position=NovaPosition(self._written_bytes // 32, boundary)
+                    nova_position=NovaPosition(self._written_bytes // 32, boundary, zero_tail_ms=zero_tail)
                     if self._nova_positions and event in {"transcript.delta", "transcript.final"} else None,
                 )
             if not self._terminal and not self._closed and not self._closing:

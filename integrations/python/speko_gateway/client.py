@@ -67,6 +67,10 @@ class SessionConfig:
         return body
 
 
+# The q128 profile can attest to this much unpadded microphone audio.
+_NOVA_QUIET_MS = 128
+
+
 @dataclass(frozen=True)
 class NovaPosition:
     """Local evidence in milliseconds on this physical 16 kHz PCM connection."""
@@ -74,6 +78,9 @@ class NovaPosition:
     sent_ms: int
     commit_ms: int | None
     offset_ms: int = 0
+    # Whole milliseconds of bit-exact zero PCM immediately before a quiet
+    # commit, counted locally at send time. Never obtained from the relay.
+    zero_tail_ms: int = 0
 
 
 @dataclass(frozen=True)

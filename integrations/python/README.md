@@ -748,7 +748,14 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   additional finals during the existing VAD wait. It never extends the wait.
   A split needs ordered, non-overlapping word times inside the sent audio
   and an exact match to the canonical text. A whole new result can also
-  carry an unambiguous enclosing interval. A word crossing a sealed boundary
+  carry an unambiguous enclosing interval. With no words supplied, two
+  consecutive confirmed quiet commits on the same socket may have adjacent
+  single-segment results that meet just before the first seal. Both segments
+  must match their complete text. The new one must extend past the seal.
+  Every overlapping millisecond must be bit-exact zero PCM in the preceding
+  128 ms of unpadded input. This check uses the writer's snapshot and never
+  advances the endpoint or changes the relay's 96 ms early-answer limit.
+  A word crossing a sealed boundary
   fails the stream. Late words for a published interval go to the owner's
   `correct_nova` callback with the original socket and commit. They cannot
   start another turn. Other providers retain wire order.
