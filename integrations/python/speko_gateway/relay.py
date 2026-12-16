@@ -20,11 +20,11 @@ from typing import Any, Literal, TypedDict
 
 import aiohttp
 import aiohttp.http_exceptions
-from yarl import URL
 
 from ._relay_socket import (
     NATIVE_SOCKET_ORIGIN,
     cancelled_open,
+    prepare_https,
     reject_redirects,
     socket_headers,
 )
@@ -222,33 +222,6 @@ class EvaluationResponse(TypedDict):
     usage: EvaluationUsage
 
 
-async def _prepare_https(session: aiohttp.ClientSession, origin: str) -> bool:
-    """Leave an idle TLS connection in this client's own pool. Never send HTTP."""
-    connector = session.connector
-    if not isinstance(connector, aiohttp.TCPConnector) or session.closed:
-        return False
-
-    async def connect() -> bool:
-        url = URL(origin)
-        if url.scheme != "https" or not url.host or url.user is not None or url.password is not None:
-            return False
-        # The connector needs the real origin and normal TLS verification.
-        # No session headers, token, content or request send. Return the
-        # socket synchronously before cancellation can strand a pool slot.
-        request = aiohttp.ClientRequest("POST", url, loop=asyncio.get_running_loop())
-        connection = await connector.connect(
-            request, traces=[], timeout=aiohttp.ClientTimeout(sock_connect=2)
-        )
-        connection.release()
-        return True
-
-    try:
-        return await asyncio.wait_for(connect(), 2)
-    except (aiohttp.ClientError, OSError, asyncio.TimeoutError, ValueError, RuntimeError):
-        # Optional preparation has no bearing on admission or retry policy.
-        return False
-
-
 class RelayEvaluationClient:
     """Pooled async client for the Router's non-streaming evaluation API."""
 
@@ -288,7 +261,7 @@ class RelayEvaluationClient:
 
     async def prepare_connection(self) -> bool:
         """Warm only the HTTPS connection. No evaluation or authorization is sent."""
-        return await _prepare_https(self._session, self._base_url)
+        return await prepare_https(self._session, self._base_url)
 
     async def evaluate(
         self,
@@ -454,7 +427,7 @@ class RelayLLMClient:
 
     async def prepare_connection(self) -> bool:
         """Warm only the HTTPS connection. No prompt or authorization is sent."""
-        return await _prepare_https(self._session, self._base_url)
+        return await prepare_https(self._session, self._base_url)
 
     def _registered_request(
         self,

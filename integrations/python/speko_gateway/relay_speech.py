@@ -42,6 +42,7 @@ from ._relay_continuation import (
 from ._relay_socket import (
     NATIVE_SOCKET_ORIGIN,
     cancelled_open,
+    prepare_https,
     reserved_nova_miss,
     socket_headers,
     validate_session_id,
@@ -281,6 +282,12 @@ class RelaySpeechClient:
             trace_configs=[trace],
             timeout=aiohttp.ClientTimeout(total=None, connect=setup_timeout),
         )
+
+    async def prepare_connection(self) -> bool:
+        """Open only verified TLS. Never upgrade or configure a provider stream."""
+        if self._closing:
+            return False
+        return await prepare_https(self._session, self._origin)
 
     async def aclose(self) -> None:
         # Set first: a session that open() registers after this (its dial

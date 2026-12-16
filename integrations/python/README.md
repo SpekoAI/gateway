@@ -543,10 +543,10 @@ What to supply:
   `bind_agent(agent)` finds the session when the first stream starts. Code
   that reads the stream itself uses `stream(manual_turns=True)`.
   `recognize()` on a complete buffer needs no binding.
-- `await client.prepare_connection()` on `RelayLLMClient` or
-  `RelayEvaluationClient` can prepare an idle connection to the configured
+- `await client.prepare_connection()` on `RelayLLMClient`,
+  `RelaySpeechClient` or `RelayEvaluationClient` can prepare an idle connection to the configured
   HTTPS relay. It uses the client's own pool and normal certificate checks.
-  It sends no HTTP, credentials or content. It grants no permission to run a
+  It sends no HTTP, WebSocket upgrade, credentials or content. It grants no permission to run a
   model. Preparation times out after two seconds. A miss returns `False`
   and leaves the normal request path available. The owner can cancel it.
 - `RelayLLMClient.stream_response(request)` sends a fresh UUID as its

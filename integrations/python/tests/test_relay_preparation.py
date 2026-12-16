@@ -6,8 +6,9 @@ import subprocess
 
 import aiohttp
 import pytest
+from aiohttp import web
 
-from speko_gateway import RelayEvaluationClient, RelayLLMClient
+from speko_gateway import RelayEvaluationClient, RelayLLMClient, RelaySpeechClient
 
 
 @pytest.fixture(scope="module")
@@ -91,6 +92,56 @@ async def test_idle_tls_has_no_request_then_one_authenticated_reuse(
         finally:
             await client.aclose()
         await asyncio.wait_for(closed.wait(), 2)
+        assert not await client.prepare_connection()
+
+
+async def test_prepared_speech_transport_sends_nothing_until_the_authenticated_upgrade(
+    tls_pair,
+):
+    accepted, requests = [], []
+    connected = asyncio.Event()
+
+    class Peer(web.Server):
+        def connection_made(self, handler, transport):
+            accepted.append(transport)
+            connected.set()
+            super().connection_made(handler, transport)
+
+    async def handshake(request):
+        requests.append(request)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_str("ready")
+        await ws.close()
+        return ws
+
+    server_tls, client_tls = tls_pair
+    peer = Peer(handshake)
+    async with await asyncio.get_running_loop().create_server(
+        peer, "127.0.0.1", 0, ssl=server_tls
+    ) as server:
+        origin = f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        client = RelaySpeechClient(
+            api_key="sk_speko_fixture", session_id="caller", base_url=origin
+        )
+        assert not await client.prepare_connection()
+        headers = client._session.headers.copy()
+        await client._session.close()
+        client._session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(ssl=client_tls), headers=headers
+        )
+        try:
+            assert await client.prepare_connection()
+            await asyncio.wait_for(connected.wait(), 2)
+            assert len(accepted) == 1 and not requests
+            async with client._session.ws_connect(origin + "/v1/stt/stream") as ws:
+                assert await ws.receive_str() == "ready"
+            assert len(accepted) == len(requests) == 1
+            assert requests[0].headers["Authorization"] == "Bearer sk_speko_fixture"
+            assert requests[0].headers["Speko-Client-Session-ID"] == "caller"
+        finally:
+            await client.aclose()
+            await peer.shutdown(1)
         assert not await client.prepare_connection()
 
 

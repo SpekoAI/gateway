@@ -1,16 +1,56 @@
-"""Explicit Unix-socket transport for the native relay sidecar."""
+"""Connection preparation and explicit native relay socket transport."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from pathlib import Path
 
 import aiohttp
+from yarl import URL
 
 NATIVE_SOCKET_ORIGIN = "http://speko-gateway"
 NATIVE_LOCAL_AUTHORIZATION = "Speko-Local-Authorization"
 _PLATFORM_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
+
+
+async def prepare_https(session: aiohttp.ClientSession, origin: str) -> bool:
+    """Leave an idle TLS connection in this client's own pool. Never send HTTP."""
+    connector = session.connector
+    if not isinstance(connector, aiohttp.TCPConnector) or session.closed:
+        return False
+
+    async def connect() -> bool:
+        url = URL(origin)
+        if (
+            url.scheme != "https"
+            or not url.host
+            or url.user is not None
+            or url.password is not None
+        ):
+            return False
+        # The connector needs the real origin and normal TLS verification.
+        # No session headers, token, content or request send. Return the
+        # socket synchronously before cancellation can strand a pool slot.
+        request = aiohttp.ClientRequest("POST", url, loop=asyncio.get_running_loop())
+        connection = await connector.connect(
+            request, traces=[], timeout=aiohttp.ClientTimeout(sock_connect=2)
+        )
+        connection.release()
+        return True
+
+    try:
+        return await asyncio.wait_for(connect(), 2)
+    except (
+        aiohttp.ClientError,
+        OSError,
+        asyncio.TimeoutError,
+        ValueError,
+        RuntimeError,
+    ):
+        # Optional preparation has no bearing on admission or retry policy.
+        return False
 
 
 def cancelled_open(body: dict, key: str | None) -> bool:
