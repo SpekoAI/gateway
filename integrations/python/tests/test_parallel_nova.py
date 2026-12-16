@@ -503,7 +503,9 @@ async def test_segment_cannot_hide_conflicting_word_bounds(stage, fault):
     lower = 224 if stage == "later" and fault != "crossing" else 32
     upper = 448 if stage == "later" or fault == "crossing" else 224
     key = "voice-nova-timed-q128-v1:1"
-    data = frame("twenty three", [(lower + 5, lower + 60), (lower + 60, upper - 5)], lower, upper)
+    data = frame(
+        "twenty three", [(lower + 5, lower + 60), (lower + 60, upper - 5)], lower, upper
+    )
     # Formatting can change the number of tokens. A whole segment can
     # still own the formatted text if all timing evidence fits inside it.
     data.update(text="23", audio_start_ms=lower, audio_end_ms=upper)
@@ -551,7 +553,9 @@ async def test_segment_cannot_hide_conflicting_word_bounds(stage, fault):
         if fault == "formatted":
             await publish()
         else:
-            with pytest.raises(GatewayError, match="Uncertain Nova transcript ownership"):
+            with pytest.raises(
+                GatewayError, match="Uncertain Nova transcript ownership"
+            ):
                 await publish()
     finally:
         await turns.aclose()
@@ -1260,7 +1264,8 @@ async def test_silent_tail_cannot_rescue_ambiguous_finals(bad):
         "ordinary next",
     ],
 )
-async def test_quiet_overlap_after_a_resumed_utterance_needs_all_three_windows(fault):
+@pytest.mark.parametrize("twice", [False, True])
+async def test_quiet_overlap_after_a_resumed_utterance_needs_every_window(fault, twice):
     from dataclasses import replace
 
     from speko_gateway import GatewayError
@@ -1291,9 +1296,10 @@ async def test_quiet_overlap_after_a_resumed_utterance_needs_all_three_windows(f
         )
         return event
 
-    first = segment(2, "one", 2176, 4352, 4352)
+    earlier = segment(1, "earlier", 1216, 2176, 2240)
+    first = segment(2, "one", 2176, 4352, 4352, quiet=not twice)
     if fault == "skipped":
-        first = segment(1, "one", 2176, 4352, 4352)
+        first = segment(1, "one", 2176, 4352, 4352, quiet=not twice)
     elif fault == "other socket":
         first = replace(first, speaker_scope="other")
     elif fault == "unconfirmed":
@@ -1303,11 +1309,11 @@ async def test_quiet_overlap_after_a_resumed_utterance_needs_all_three_windows(f
     elif fault == "changed prefix":
         first = replace(first, text="changed")
     elif fault == "short prefix":
-        first = segment(2, "one", 2176, 4352, 4481)
+        first = segment(2, "one", 2176, 4352, 4481, quiet=not twice)
     elif fault == "past provisional":
-        first = segment(2, "one", 2176, 4352, 4351)
+        first = segment(2, "one", 2176, 4352, 4351, quiet=not twice)
     elif fault == "no resumed speech":
-        first = segment(2, "one", 2176, 4352, 4480)
+        first = segment(2, "one", 2176, 4352, 4480, quiet=not twice)
     end = {
         "short source": 5376,
         "longer than endpoint": 5317,
@@ -1337,8 +1343,9 @@ async def test_quiet_overlap_after_a_resumed_utterance_needs_all_three_windows(f
 
     turns = NovaTurns(source(), lambda *_: pytest.fail("unexpected correction"))
     try:
-        assert not (await release(turns, first, ended=False))[0]
-        prefix = [first]
+        prefix = [earlier, first] if twice else [first]
+        for i, item in enumerate(prefix):
+            assert not (await release(turns, item, prefix=prefix[:i], ended=False))[0]
         if fault == "extra prefix":
             prefix.append(first)
         if fault == "no prefix":
@@ -1375,15 +1382,25 @@ async def test_quiet_overlap_after_a_resumed_utterance_needs_all_three_windows(f
         (192, 384, True),
     ],
 )
+@pytest.mark.parametrize("ready,again", [(False, False), (True, False), (True, True)])
 async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_overlap(
-    split, stop, nonzero
+    split, stop, nonzero, ready, again
 ):
     """Exercise detection, ordered PCM, the actual writer and two publications."""
     from livekit.agents import APIConnectionError
 
     got = bytearray()
     commits = []
-    windows = [(0, split, "one"), (split, stop, "two"), (stop, 800, "new")]
+    stop += 224 if again else 0
+    boundary = 800 if again else 576
+    windows = [(0, split, "one")]
+    if again:
+        windows.extend([(split, 448, "two"), (448, stop, "three")])
+    else:
+        windows.append((split, stop, "two"))
+    windows.append((stop, boundary + 224, "new"))
+    prefix_sent = asyncio.Event()
+    endpoint = asyncio.Event()
 
     async def handler(request):
         ws = web.WebSocketResponse()
@@ -1411,6 +1428,10 @@ async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_over
             i = len(commits)
             commits.append((command["commit_id"], len(got) // 32))
             start, end, text = windows[i] if i < len(windows) else (0, 0, "")
+            if not i and not ready:
+                # Capture must reach the detector's end without waiting
+                # for a late first acknowledgement.
+                await endpoint.wait()
             await ws.send_json(
                 {
                     "type": "transcript.final",
@@ -1421,6 +1442,8 @@ async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_over
                     else [],
                 }
             )
+            if not i:
+                prefix_sent.set()
         await ws.send_json({"type": "session.closed", "usage": {}})
         await ws.close()
         return ws
@@ -1458,10 +1481,20 @@ async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_over
         sent = bytearray()
         published = []
         words = []
+        original_end = stream._vad_end
+        stops = []
+
+        async def note_end(event):
+            stops.append(stream._processed_samples // 16)
+            endpoint.set()
+            await original_end(event)
+
+        stream._vad_end = note_end
         try:
             for voiced, count in [
                 (True, 3),
                 (False, 5),
+                *([(True, 2), (False, 5)] if again else []),
                 (True, 2),
                 (False, 8),
                 (True, 3),
@@ -1469,8 +1502,9 @@ async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_over
             ]:
                 data = (b"\xff\x0f" if voiced else b"\x00\x00") * 512
                 for _ in range(count):
-                    # The changed byte is outside the last 128 ms of the
-                    # ordinary commit but inside the claimed overlap.
+                    # The changed byte is inside the claimed overlap.
+                    # With a late first answer it is also outside the
+                    # last 128 ms of the ordinary commit.
                     raw = (
                         b"\x01" + data[1:]
                         if nonzero and len(sent) == stop * 32
@@ -1478,6 +1512,11 @@ async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_over
                     )
                     sent.extend(raw)
                     stream.push_frame(rtc.AudioFrame(raw, 16000, 1, 512))
+                if ready and len(sent) == 320 * 32:
+                    async with asyncio.timeout(3):
+                        await prefix_sent.wait()
+                        await asyncio.shield(stream._commit_published)
+                    assert not endpoint.is_set()
             stream.end_input()
             async with asyncio.timeout(5):
                 async for event in stream:
@@ -1494,14 +1533,66 @@ async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_over
             await model.aclose()
             await owner.aclose()
         assert got == sent[: len(got)] and (nonzero or got == sent)
-        assert commits[:3] == [
+        assert stops[0] == boundary
+        count = 4 if again else 3
+        assert commits[:count] == [
             ("voice-nova-timed-q128-v1:1", 224),
-            ("voice-nova-timed-v1:2", 576),
-            ("voice-nova-timed-q128-v1:3", 800),
+            ("voice-nova-timed-v1:2", 448 if ready else 576),
+            *([("voice-nova-timed-v1:3", 800)] if again else []),
+            (f"voice-nova-timed-q128-v1:{count}", boundary + 224),
         ]
-        assert (
-            published == (["one two"] if nonzero else ["one two", "new"]) and not words
-        )
+        answer = "one two three" if again else "one two"
+        assert published == ([answer] if nonzero else [answer, "new"]) and not words
+
+
+@pytest.mark.parametrize("words", [False, True])
+async def test_only_a_confirmed_prefix_on_the_same_timed_clock_can_overlap_again(words):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from speko_gateway._livekit_native_stt import NativeSpeechStream
+    from speko_gateway.client import NovaPosition
+
+    label = "voice-nova-timed-q128-v1:1"
+    prefix = replace(
+        timed_final("first", [(32, 192)], stop=256),
+        commit_id=label,
+        nova_commit=label,
+        word_times=((32, 192, "first"),) if words else (),
+        nova_window=None if words else (0, 192),
+    )
+    published = asyncio.get_running_loop().create_future()
+    state = SimpleNamespace(
+        _commit_published=published,
+        _quiet_commit_sample=1600 + 256 * 16,
+        _request_start_sample=1600,
+        _nova_input=object(),
+        _finals=[prefix],
+    )
+    ready = NativeSpeechStream._retained_nova_prefix
+    assert not ready(state)
+    published.set_result(None)
+    assert ready(state)
+    for part in [
+        replace(prefix, text="changed"),
+        replace(prefix, speaker_id="other"),
+        replace(prefix, nova_commit=None),
+        replace(prefix, nova_prefix=True),
+        replace(prefix, nova_word_conflict=True),
+        replace(prefix, nova_position=NovaPosition(1024, 255)),
+        replace(prefix, nova_position=NovaPosition(1024, 256, offset_ms=16)),
+        replace(prefix, word_times=((32, 257, "first"),)),
+        replace(prefix, word_times=(), nova_window=None),
+        replace(prefix, word_times=(), nova_window=(0, 127)),
+        replace(prefix, word_times=(), nova_window=(0, 257)),
+    ]:
+        state._finals = [part]
+        assert not ready(state)
+    state._finals = [prefix, prefix]
+    assert not ready(state)
+    state._finals = [prefix]
+    state._quiet_commit_sample = None
+    assert not ready(state)
 
 
 @pytest.mark.parametrize("case", ["speech", "end", "cancel", "timeout"])

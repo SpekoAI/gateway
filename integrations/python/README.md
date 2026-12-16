@@ -731,11 +731,17 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   (`session.ready` `commit_ids: true`); the Speko Router always does.
 - An owner of an opted-in Nova session can expose `nova_flush_overlap=True`
   on its stream wrapper. On the mono local probability VAD with a 250 ms
-  end threshold and correlated commits, the stream can send one
+  end threshold and correlated commits, the stream can send an
   `input.commit` after 128 ms of captured silence. It holds the answer
   until the normal end. If speech resumes, the answer stays in the same
   filtered turn. The next commit covers the remaining speech and waits
-  for that first answer before sending. No frame is resent. Close still
+  for that first answer before sending. Once the parallel reader has
+  retained a single intact, timed quiet result on the original clock,
+  it can also send the ordinary follow-up after another 128 ms of
+  continuous unpadded quiet. It never waits for the first answer just
+  to take this opportunity. If the caller resumes a second time, both
+  results stay in the same turn and the next commit waits for the
+  normal endpoint. No frame is resent. Close still
   flushes any remaining input. A missing answer or endpoint fails within
   the connection timeout once the other arrives.
   On the parallel timed path, once the original detector confirms that
@@ -794,11 +800,13 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   After a pause, the ordinary timed follow-up can supply the same proof
   locally. It needs at least 128 ms of unpadded quiet at the confirmed
   endpoint. The detector and writer must both prove the entire overlap,
-  up to the full 250 ms endpoint. The retained provisional segment and
-  the follow-up must meet exactly within the provisional 128 ms window.
-  They form a single turn and only the follow-up seals it. All three
-  segments must have consecutive IDs on the same clock. The third must
-  be a confirmed quiet commit.
+  up to the full 250 ms endpoint. Each retained provisional segment
+  must meet its successor exactly within its own 128 ms quiet window.
+  The first provisional commit uses the timed quiet prefix. At most
+  one more uses the ordinary timed prefix. These parts form a single
+  turn. Only the commit confirmed at the endpoint seals it. All segments
+  need consecutive IDs on the same clock. The first segment of the next
+  turn must be a confirmed quiet commit.
   A word crossing a sealed boundary
   fails the stream. Late words for a published interval go to the owner's
   `correct_nova` callback with the original socket and commit. They cannot

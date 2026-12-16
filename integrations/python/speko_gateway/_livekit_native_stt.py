@@ -1446,11 +1446,44 @@ class NativeSpeechStream(stt.RecognizeStream):
             and not any(self._history[start:start + needed * 2])
         )
 
+    def _retained_nova_prefix(self) -> bool:
+        """Only a fully retained, timed quiet result can move its follow-up earlier."""
+        published = self._commit_published
+        if (
+            self._nova_input is None
+            or self._quiet_commit_sample is None
+            or published is None
+            or not published.done()
+            or published.cancelled()
+            or len(self._finals) != 1
+        ):
+            return False
+        first = self._finals[0]
+        pos = first.nova_position
+        if pos is None or pos.offset_ms or pos.commit_ms is None:
+            return False
+        end = pos.commit_ms
+        if first.word_times:
+            covered = first.word_times[-1][1] <= end
+        else:
+            window = first.nova_window
+            covered = window is not None and 0 <= end - window[1] <= _NOVA_QUIET_MS
+        return (
+            covered
+            and NovaTurns.positioned(first)
+            and first.commit_id.startswith("voice-nova-timed-q128-v1:")
+            and first.text == first.canonical_text
+            and not first.nova_word_conflict
+            and bool(first.text.strip())
+            and self._quiet_commit_sample == self._request_start_sample + end * 16
+        )
+
     async def _overlap_nova(self, silence: int) -> None:
-        """Start at most one flush per local speech interval, with no extra audio or admission."""
-        if self._commit_release is not None:
-            if not silence and not self._commit_release.done():
-                self._commit_release.set_result(False)
+        """A quiet commit and at most one provisional follow-up. Neither ends speech."""
+        previous = self._commit_release
+        if previous is not None and not previous.done():
+            if not silence:
+                previous.set_result(False)
             return
         stream = self._gateway_stream
         required = self._sample_rate * _NOVA_QUIET_MS
@@ -1459,17 +1492,40 @@ class NativeSpeechStream(stt.RecognizeStream):
             or not self._session_stream
             or self._stt_turns
             or self._channels != 1
-            or getattr(getattr(self._vad_stream, "_opts", None), "min_silence_duration", None) != 0.25
+            or getattr(
+                getattr(self._vad_stream, "_opts", None), "min_silence_duration", None
+            )
+            != 0.25
             or stream is None
             or getattr(stream, "turn_events", False) is True
             or getattr(stream, "nova_flush_overlap", False) is not True
         ):
             return
+        quiet = self._unpadded_samples * 1000 >= required and self._nova_source_quiet()
+        if previous is not None:
+            # Never stall capture for this optimization. The first response
+            # and the decision to retain it must already be complete. Use
+            # an ordinary follow-up, just as at the final VAD boundary.
+            receiver = self._receiver
+            if (
+                not quiet
+                or previous.cancelled()
+                or previous.result()
+                or receiver is None
+                or receiver.done()
+                or not self._retained_nova_prefix()
+            ):
+                return
+            await self._finish_overlap(receiver)
         loop = asyncio.get_running_loop()
         self._commit_release = loop.create_future()
         self._overlap_started = loop.time()
-        quiet = self._unpadded_samples * 1000 >= required and self._nova_source_quiet()
-        await self._begin_commit(stream, self._processed_samples - silence, quiet=quiet)
+        await self._begin_commit(
+            stream,
+            self._processed_samples - silence,
+            quiet=quiet and previous is None,
+            resumed=previous is not None,
+        )
 
     async def _begin_commit(
         self, stream: LiveKitSTTStream, speech_end: int | None, *, quiet: bool = False,
@@ -1539,8 +1595,27 @@ class NativeSpeechStream(stt.RecognizeStream):
                     future.cancel()
         if receiver in done:
             receiver.result()
-            raise GatewayError("Native speech ended before its input boundary", retryable=False)
+            raise GatewayError(
+                "Native speech ended before its input boundary", retryable=False
+            )
         raise asyncio.TimeoutError
+
+    async def _finish_overlap(self, receiver: asyncio.Task[None]) -> bool:
+        release = self._commit_release
+        assert release is not None and release.done()
+        ready = self._commit_answer is not None and self._commit_answer.done()
+        elapsed = asyncio.get_running_loop().time() - self._overlap_started
+        await self._await_commit(receiver)
+        self._commit_release = None
+        _log.info(
+            "native stt Nova flush",
+            extra={
+                "overlap_ms": round(elapsed * 1000),
+                "answer_ready": ready,
+                "used": release.result(),
+            },
+        )
+        return release.result()
 
     async def _finish_turn(self, speech_end: int | None = None, *, close: bool = False) -> None:
         assert self._gateway_stream is not None and self._receiver is not None
@@ -1551,15 +1626,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             release = self._commit_release
             if not release.done():
                 release.set_result(not close and speech_end == self._commit_end)
-            ready = self._commit_answer is not None and self._commit_answer.done()
-            elapsed = asyncio.get_running_loop().time() - self._overlap_started
-            await self._await_commit(receiver)
-            self._commit_release = None
-            _log.info(
-                "native stt Nova flush",
-                extra={"overlap_ms": round(elapsed * 1000), "answer_ready": ready, "used": release.result()},
-            )
-            if release.result():
+            if await self._finish_overlap(receiver):
                 self._reconsider_turn()
                 return
             resumed = True

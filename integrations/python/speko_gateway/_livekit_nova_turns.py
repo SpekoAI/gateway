@@ -47,44 +47,46 @@ class _QuietEnd:
         ):
             return None
         if prefix:
-            # A resumed turn retains exactly one provisional result. The
-            # ordinary, timed follow-up must continue that whole result at
-            # the same sample. A partial, changed or skipped prefix cannot
-            # vouch for the start of a subsequent turn.
+            # The detector may have retained a quiet result and its one
+            # provisional follow-up. All the original windows must meet.
             if (
                 not _NOVA_QUIET_MS <= resumed_quiet_ms <= _NOVA_ENDPOINT_MS
                 or seal - ack.nova_window[1] > resumed_quiet_ms
                 or pos.zero_tail_ms > _NOVA_ENDPOINT_MS
-                or len(prefix) != 1
+                or len(prefix) > 2
                 or profile != "voice-nova-timed-v1"
-                or int(sequence) < 2
+                or int(sequence) <= len(prefix)
             ):
                 return None
             profile = "voice-nova-timed-q128-v1"
-            first = prefix[0]
-            prior = first.nova_position
-            if (
-                not NovaTurns.positioned(first)
-                or first.type != "transcript.final"
-                or first.commit_id != f"{profile}:{int(sequence) - 1}"
-                or first.speaker_scope != ack.speaker_scope
-                or first.text != first.canonical_text
-                or first.nova_window is None
-                or prior is None
-                or prior.commit_ms is None
-                or prior.offset_ms != pos.offset_ms
-                # The detector kept these two parts in the same turn.
-                # They must meet exactly, even when the provider stopped
-                # within the provisional quiet window. No seal moved.
-                or not (
-                    0
-                    <= prior.offset_ms + prior.commit_ms - first.nova_window[1]
-                    <= _NOVA_QUIET_MS
-                )
-                or prior.offset_ms + prior.commit_ms >= ack.nova_window[1]
-                or first.nova_window[1] != ack.nova_window[0]
-            ):
-                return None
+            following = ack.nova_window
+            for index in reversed(range(len(prefix))):
+                part = prefix[index]
+                prior = part.nova_position
+                family = profile if not index else "voice-nova-timed-v1"
+                number = int(sequence) - len(prefix) + index
+                if (
+                    not NovaTurns.positioned(part)
+                    or part.type != "transcript.final"
+                    or part.commit_id != f"{family}:{number}"
+                    or part.speaker_scope != ack.speaker_scope
+                    or part.text != part.canonical_text
+                    or part.nova_window is None
+                    or prior is None
+                    or prior.commit_ms is None
+                    or prior.offset_ms != pos.offset_ms
+                    # A partial result, a gap or two results covering the
+                    # same audio cannot vouch for a subsequent turn.
+                    or not (
+                        0
+                        <= prior.offset_ms + prior.commit_ms - part.nova_window[1]
+                        <= _NOVA_QUIET_MS
+                    )
+                    or prior.offset_ms + prior.commit_ms >= following[1]
+                    or part.nova_window[1] != following[0]
+                ):
+                    return None
+                following = part.nova_window
         else:
             limit = (
                 _NOVA_ENDPOINT_MS
@@ -431,7 +433,11 @@ class NovaTurns:
                 # An earlier stable prefix has no independent commit at
                 # this seal. A later empty ack cannot move its words back
                 # across the seal or certify its excess as quiet padding.
-                if part is not ack and part.end_time is not None and round(part.end_time * 1000) > end:
+                if (
+                    part is not ack
+                    and part.end_time is not None
+                    and round(part.end_time * 1000) > end
+                ):
                     raise _uncertain()
                 # Preserve an intact canonical result. A later split cannot
                 # establish that it follows an untimed word of that result.
