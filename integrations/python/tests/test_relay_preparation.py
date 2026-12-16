@@ -1,0 +1,140 @@
+"""An owned TLS peer observes connection establishment separately from HTTP."""
+
+import asyncio
+import ssl
+import subprocess
+
+import aiohttp
+import pytest
+
+from speko_gateway import RelayEvaluationClient, RelayLLMClient
+
+
+@pytest.fixture(scope="module")
+def tls_pair(tmp_path_factory):
+    base = tmp_path_factory.mktemp("tls")
+    cert, key = base / "cert.pem", base / "server.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=local-test",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(cert, key)
+    return server, ssl.create_default_context(cafile=str(cert))
+
+
+@pytest.mark.parametrize("client_type", [RelayEvaluationClient, RelayLLMClient])
+async def test_idle_tls_has_no_request_then_one_authenticated_reuse(
+    tls_pair, client_type
+):
+    connections = []
+    data = bytearray()
+    connected = asyncio.Event()
+    closed = asyncio.Event()
+
+    class Peer(asyncio.Protocol):
+        def connection_made(self, transport):
+            connections.append(transport)
+            self.transport = transport
+            connected.set()
+
+        def data_received(self, chunk):
+            data.extend(chunk)
+            if b"\r\n\r\n" in data:
+                self.transport.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+
+        def connection_lost(self, exc):
+            closed.set()
+
+    ssl_server, ssl_client = tls_pair
+    async with await asyncio.get_running_loop().create_server(
+        Peer, "127.0.0.1", 0, ssl=ssl_server
+    ) as server:
+        origin = f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        client = client_type(api_key="sk_speko_test", base_url=origin)
+        # The fixture certificate is not trusted by default.
+        assert not await client.prepare_connection()
+        assert not connections
+        headers = client._session.headers.copy()
+        await client._session.close()
+        client._session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(ssl=ssl_client), headers=headers
+        )
+        try:
+            assert await client.prepare_connection()
+            await asyncio.wait_for(connected.wait(), 2)
+            assert await client.prepare_connection()
+            assert len(connections) == 1 and not data
+            async with client._session.post(origin + "/fixture") as reply:
+                assert reply.status == 204
+            assert len(connections) == 1
+            assert data.startswith(b"POST /fixture HTTP/1.1\r\n")
+            assert data.count(b"Authorization: Bearer sk_speko_test\r\n") == 1
+        finally:
+            await client.aclose()
+        await asyncio.wait_for(closed.wait(), 2)
+        assert not await client.prepare_connection()
+
+
+async def test_warming_a_slow_socket_is_cancellable_and_does_not_attach_credentials(
+    monkeypatch,
+):
+    client = RelayLLMClient(
+        api_key="sk_speko_fixture", base_url="https://relay.invalid"
+    )
+    entered = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def block(request, **options):
+        assert "Authorization" not in request.headers
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(client._session.connector, "connect", block)
+    task = asyncio.create_task(client.prepare_connection())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stopped.is_set()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "origin",
+    ["http://relay.invalid", "https://name:secret@relay.invalid", "not an origin"],
+)
+async def test_unsupported_transport_is_skipped_before_dial(monkeypatch, origin):
+    client = RelayLLMClient(api_key="sk_speko_fixture", base_url=origin)
+
+    async def refuse(*args, **kwargs):
+        pytest.fail("unexpected connection")
+
+    try:
+        monkeypatch.setattr(client._session.connector, "connect", refuse)
+        assert not await client.prepare_connection()
+    finally:
+        await client.aclose()
