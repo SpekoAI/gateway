@@ -260,6 +260,7 @@ class RelaySpeechClient:
         on_open_reply: Callable[[], None] | None = None,
         on_tts_admission: Callable[[str], None] | None = None,
         nova_commit_coverage: bool = False,
+        nova_quiet_coverage: bool = False,
     ) -> RelaySpeechSession | ContinuingSpeechSession:
         """Open a native relay speech session.
 
@@ -288,6 +289,9 @@ class RelaySpeechClient:
         ``nova_commit_coverage=True`` asks a supporting relay to distinguish
         a stable prefix from the answer to an audio commit. It changes only
         the generated commit ID. Older relays still echo the ID.
+        With this option, ``nova_quiet_coverage=True`` also lets
+        ``commit_quiet_audio()`` signal an early flush after at least
+        128 ms of captured VAD silence. Upgrade the relay before opting in.
 
         For plain sessions, ``on_open_reply`` runs when the initial configure
         reply arrives, before validation or socket cleanup. For an unkeyed
@@ -337,6 +341,10 @@ class RelaySpeechClient:
             configure["voice"] = request.get("voice", "")
         if request.get(config.kind):
             configure["options"] = request[config.kind]
+        if nova_quiet_coverage is not False and (
+            nova_quiet_coverage is not True or nova_commit_coverage is not True
+        ):
+            raise ValueError("nova_quiet_coverage requires nova_commit_coverage=True")
         if nova_commit_coverage is not False:
             media = config.media or {}
             if (
@@ -462,6 +470,7 @@ class RelaySpeechClient:
                 text_limit=text_limit,
                 commit_ids=ready.get("commit_ids") is True,
                 nova_commit_coverage=nova_commit_coverage,
+                nova_quiet_coverage=nova_quiet_coverage,
                 close_timeout=self._close_timeout,
             )
 
@@ -656,6 +665,7 @@ class RelaySpeechSession:
         text_limit: int | None = None,
         commit_ids: bool = False,
         nova_commit_coverage: bool = False,
+        nova_quiet_coverage: bool = False,
         close_timeout: float = CLOSE_TIMEOUT_SECONDS,
     ) -> None:
         self._websocket, self._kind, self.metadata = websocket, kind, metadata
@@ -680,6 +690,7 @@ class RelaySpeechSession:
         # final that carries it back is that commit's answer.
         self._commit_ids, self._commit_seq = commit_ids, 0
         self._commit_prefix = "voice-nova-v1:" if nova_commit_coverage else "speko-c"
+        self._nova_quiet_coverage = nova_quiet_coverage is True
         self._commits: dict[str, float] = {}
         self._text_limit, self._text_characters = text_limit, 0
 
@@ -687,6 +698,11 @@ class RelaySpeechSession:
     def nova_commit_coverage(self) -> bool:
         """Whether this physical session opted into Nova's correlated coverage markers."""
         return self._commit_prefix == "voice-nova-v1:" and self._commit_ids
+
+    @property
+    def nova_quiet_coverage(self) -> bool:
+        """Whether an early flush can mark a captured quiet tail on this session."""
+        return self._nova_quiet_coverage and self.nova_commit_coverage
 
     async def _send(self, value: dict[str, Any] | bytes) -> None:
         async with self._lock:
@@ -721,13 +737,23 @@ class RelaySpeechSession:
         await self._send(bytes(data))
 
     async def commit_audio(self) -> None:
+        await self._commit_audio(self._commit_prefix)
+
+    async def commit_quiet_audio(self) -> None:
+        """Flush early after at least 128 ms of captured VAD silence.
+
+        Sessions without the quiet opt-in send an ordinary commit.
+        """
+        await self._commit_audio("voice-nova-q128-v1:" if self.nova_quiet_coverage else self._commit_prefix)
+
+    async def _commit_audio(self, prefix: str) -> None:
         if self._kind != "stt":
             raise ValueError("Audio commit requires STT")
         self._commit_sent_at = time.monotonic()
         commit = {"type": "input.commit"}
         if self._commit_ids:
             self._commit_seq += 1
-            commit["commit_id"] = f"{self._commit_prefix}{self._commit_seq}"
+            commit["commit_id"] = f"{prefix}{self._commit_seq}"
             self._commits[commit["commit_id"]] = self._commit_sent_at
         await self._send(commit)
 

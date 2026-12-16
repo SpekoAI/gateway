@@ -198,7 +198,10 @@ BYOK unchanged) and the public `relayapi` wire contract.
   starts at 1 in each session. A plain Nova-3 mono PCM session explicitly
   opened with `nova_commit_coverage=True` uses `voice-nova-v1:` followed by
   the same counter. It signals that the client handles partial windows.
-  Neither form includes caller data or grants authority.
+  The additional opt-in `nova_quiet_coverage=True` lets an early commit
+  signal at least 128 ms of captured VAD silence with `voice-nova-q128-v1:`
+  and the same counter. No commit ID includes caller content or grants
+  authority.
 
 ## Telemetry and billing
 

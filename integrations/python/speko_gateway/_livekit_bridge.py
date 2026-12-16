@@ -335,6 +335,14 @@ class LiveKitSTTStream:
     async def flush(self) -> None:
         await self._session.commit_audio()
 
+    async def flush_quiet(self) -> None:
+        """Forward an early Nova flush to an owner that supports the quiet marker."""
+        commit = getattr(self._session, "commit_quiet_audio", None)
+        if commit is None:
+            await self.flush()
+        else:
+            await commit()
+
     async def append_agent_text(self, text: str) -> None:
         """Send words the agent is speaking on a session opened with agent_text."""
         await self._session.append_text(text)

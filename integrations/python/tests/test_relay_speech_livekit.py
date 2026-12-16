@@ -5502,7 +5502,10 @@ async def test_stt_turns_commit_a_bound_turn_while_the_local_vad_still_hears_spe
 
 
 @pytest.mark.parametrize(
-    "mode", ["unchanged", "resume", "resume_late", "late", "filtered", "disabled", "cancel", "timeout", "close"]
+    "mode", [
+        "unchanged", "resume", "resume_late", "late", "filtered", "disabled", "cancel", "timeout", "close",
+        "no_quiet_opt_in", "older_owner", "padded", "silero",
+    ]
 )
 async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode, caplog):
     """A 128 ms pause can start finalization. Only the normal 250 ms end publishes a turn."""
@@ -5517,7 +5520,8 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
         checked.append(text)
         return text in {"echo first", "echo first continued second"}
     source = owned_probability_vad(
-        "inference", min_speech_duration=0.02, min_silence_duration=0.25, prefix_padding_duration=0
+        "silero16" if mode == "silero" else "inference",
+        min_speech_duration=0.02, min_silence_duration=0.25, prefix_padding_duration=0,
     )
 
     async def handle(request):
@@ -5536,7 +5540,9 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
             if control["type"] == "input.commit":
                 positions.append(len(received) // 2)
                 index = len(positions)
-                assert control["commit_id"] == f"voice-nova-v1:{index}"
+                quiet = index == 1 and mode not in {"disabled", "no_quiet_opt_in", "older_owner", "padded"}
+                prefix = "voice-nova-q128-v1:" if quiet else "voice-nova-v1:"
+                assert control["commit_id"] == f"{prefix}{index}"
                 text = "first" if index == 1 else "second" if index == 2 and resumed else ""
                 if index == 1 and mode in {"filtered", "resume", "close", "cancel", "timeout"}:
                     await ws.send_json({"type": "transcript.final", "text": "echo", "interim": True})
@@ -5555,8 +5561,12 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
 
     class Owner(RelaySpeechClient):
         async def open(self, *args, **kwargs):
+            if mode != "no_quiet_opt_in":
+                kwargs["nova_quiet_coverage"] = True
             session = await super().open(*args, nova_commit_coverage=True, **kwargs)
             assert session.nova_commit_coverage
+            if mode == "older_owner":
+                session.commit_quiet_audio = None
             session.nova_flush_overlap = mode != "disabled"
             return session
 
@@ -5571,11 +5581,11 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
         stream = model.stream(manual_turns=True, conn_options=options)
         events, sent = [], bytearray()
 
-        def push(voice, windows):
+        def push(voice, windows, samples=512):
             for _ in range(windows):
-                data = (b"\xff\x0f" if voice else b"\0\0") * 512
+                data = (b"\xff\x0f" if voice else b"\0\0") * samples
                 sent.extend(data)
-                stream.push_frame(rtc.AudioFrame(data=data, sample_rate=16000, num_channels=1, samples_per_channel=512))
+                stream.push_frame(rtc.AudioFrame(data=data, sample_rate=16000, num_channels=1, samples_per_channel=samples))
 
         async def collect():
             async for event in stream:
@@ -5586,7 +5596,21 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
         collector = asyncio.create_task(collect())
         try:
             push(True, 3)
-            push(False, 4)
+            if mode == "padded":
+                # The detector sees 128 ms after idle padding but only 112 ms were captured.
+                push(False, 3)
+                push(False, 1, 256)
+
+                async def padded():
+                    while stream._processed_samples < len(sent) // 2:
+                        await asyncio.sleep(0)
+
+                await asyncio.wait_for(padded(), 2)
+                assert stream._vad_audio.last_padded > 0 and stream._commit_release is None
+                # The remaining real silence completes an inference window containing padding.
+                push(False, 1, 256)
+            else:
+                push(False, 4)
             if mode != "disabled":
                 await asyncio.wait_for(answered.wait(), 2)
                 if not held:

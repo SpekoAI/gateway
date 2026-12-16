@@ -994,8 +994,8 @@ async def test_tts_admission_is_one_optional_hint_before_the_configure_reply(pat
 
 
 @pytest.mark.parametrize("echo", [True, False])
-@pytest.mark.parametrize("opt_in", [True, False])
-async def test_nova_commit_coverage_id_is_local_to_plain_opt_in(echo, opt_in):
+@pytest.mark.parametrize(("opt_in", "quiet"), [(False, False), (True, False), (True, True)])
+async def test_nova_commit_coverage_id_is_local_to_plain_opt_in(echo, opt_in, quiet):
     controls = []
     cfg = config()
     cfg.request.update(provider="deepgram", model="nova-3")
@@ -1013,7 +1013,7 @@ async def test_nova_commit_coverage_id_is_local_to_plain_opt_in(echo, opt_in):
             "type": "session.ready", "request_id": "request-fixture", "commit_ids": echo,
             "route": {"provider": "deepgram", "model": "nova-3", "region": "fixture-region"},
         })
-        for _ in range(2):
+        for _ in range(3):
             control = await ws.receive_json()
             controls.append(control)
             if opt_in and echo:
@@ -1028,18 +1028,37 @@ async def test_nova_commit_coverage_id_is_local_to_plain_opt_in(echo, opt_in):
     async with server(handle) as origin:
         client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
         try:
-            session = await client.open(cfg, auto_reconnect=False, nova_commit_coverage=opt_in)
+            session = await client.open(
+                cfg, auto_reconnect=False, nova_commit_coverage=opt_in, nova_quiet_coverage=quiet
+            )
+            assert session.nova_quiet_coverage is (quiet and echo)
             await session.commit_audio()
+            await session.commit_quiet_audio()
             await session.commit_audio()
             await session.finish()
             finals = [e.data async for e in session.events() if e.type == "transcript.final"]
         finally:
             await client.aclose()
     prefix = "voice-nova-v1:" if opt_in else "speko-c"
-    ids = [{"commit_id": f"{prefix}{i}"} if echo else {} for i in (1, 2)]
+    prefixes = (prefix, "voice-nova-q128-v1:" if quiet else prefix, prefix)
+    ids = [{"commit_id": f"{p}{i}"} if echo else {} for i, p in enumerate(prefixes, 1)]
     assert controls == [{"type": "input.commit", **key} for key in ids]
     assert [f for f in finals if not f.get("interim")] == [{"text": "last", **key} for key in ids]
-    assert [f["text"] for f in finals if f.get("interim")] == (["first", "first"] if opt_in and echo else [])
+    assert [f["text"] for f in finals if f.get("interim")] == (["first"] * 3 if opt_in and echo else [])
+
+
+@pytest.mark.parametrize(("coverage", "quiet"), [(False, True), (True, 1), (True, "true")])
+async def test_nova_quiet_coverage_requires_explicit_opt_in_before_io(coverage, quiet):
+    cfg = config()
+    cfg.request.update(provider="deepgram", model="nova-3")
+    client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url="http://127.0.0.1:1")
+    try:
+        with pytest.raises(ValueError, match="nova_quiet_coverage"):
+            await client.open(
+                cfg, auto_reconnect=False, nova_commit_coverage=coverage, nova_quiet_coverage=quiet
+            )
+    finally:
+        await client.aclose()
 
 
 @pytest.mark.parametrize("unsupported", ["turn_events", "continuation", "default", "tts", "other", "stereo", "codec"])
