@@ -3,9 +3,64 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable
 
 from .client import GatewayError
+
+
+class NovaTiming:
+    """Attribute the first three commits on the worker's monotonic clock.
+
+    A sample position denotes the end of a frame or part of one. Never
+    extrapolate missing frame arrivals from the nominal sample rate.
+    """
+
+    def __init__(self) -> None:
+        self._frames: deque[tuple[int, int, float]] = deque(maxlen=128)
+        self._commits = 0
+
+    def capture(self, start: int, end: int, now: float) -> None:
+        if self._commits < 3:
+            if self._frames and self._frames[-1][1] != start:
+                self._frames.clear()
+            self._frames.append((start, end, now))
+
+    def _arrival(self, end: int) -> float | None:
+        return next((t for a, b, t in reversed(self._frames) if a < end <= b), None)
+
+    def mark(
+        self,
+        *,
+        speech_end: int | None,
+        processed: int,
+        available: int,
+        rate: int,
+        real: bool,
+        now: float,
+    ) -> dict[str, int | None] | None:
+        if self._commits >= 3:
+            return None
+        self._commits += 1
+        if speech_end is None or not 0 <= speech_end <= processed or not real:
+            first = last = tail = None
+        else:
+            first = self._arrival(speech_end)
+            last = self._arrival(processed)
+            tail = round((processed - speech_end) * 1000 / rate)
+        if self._commits == 3:
+            self._frames.clear()
+        return {
+            "commit_number": self._commits,
+            "tail_audio_ms": tail,
+            "delivery_ms": round((last - first) * 1000)
+            if first is not None and last is not None
+            else None,
+            "detector_wait_ms": round((now - last) * 1000)
+            if last is not None
+            else None,
+            "backlog_ms": round(available * 1000 / rate),
+        }
 
 
 class NovaInput:
@@ -22,6 +77,7 @@ class NovaInput:
         fatal: asyncio.Future[None],
         window: int,
     ) -> None:
+        self.timing = NovaTiming()
         self._send = send
         self._fatal = fatal
         self._window = window

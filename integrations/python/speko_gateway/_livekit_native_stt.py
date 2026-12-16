@@ -380,6 +380,9 @@ class NativeSpeechStream(stt.RecognizeStream):
 
     def _audio_available(self, frame: rtc.AudioFrame) -> None:
         self._available_samples += frame.samples_per_channel
+        if self._nova_input is not None:
+            end = self._processed_samples + self._available_samples
+            self._nova_input.timing.capture(end - frame.samples_per_channel, end, asyncio.get_running_loop().time())
 
     def _audio(self, frames: list[rtc.AudioFrame]) -> bytes:
         if any(
@@ -1380,9 +1383,20 @@ class NativeSpeechStream(stt.RecognizeStream):
     ) -> None:
         if getattr(stream, "commit_ids", False) is not True:
             raise GatewayError("Native session STT needs the relay's commit ids", retryable=False)
-        if self._nova_input is not None:
-            await asyncio.wait_for(self._nova_input.drain(), self._conn_options.timeout)
         loop = asyncio.get_running_loop()
+        timing = None
+        if self._nova_input is not None:
+            started = loop.time()
+            timing = self._nova_input.timing.mark(
+                speech_end=speech_end,
+                processed=self._processed_samples,
+                available=self._available_samples,
+                rate=self._sample_rate,
+                real=speech_end is not None and self._real_source(self._processed_samples - speech_end + 1),
+                now=started,
+            )
+            await asyncio.wait_for(self._nova_input.drain(), self._conn_options.timeout)
+            flushing = loop.time()
         self._commit_answer, self._commit_published = loop.create_future(), loop.create_future()
         self._commit_end = speech_end
         if self._commit_release is not None:
@@ -1390,6 +1404,17 @@ class NativeSpeechStream(stt.RecognizeStream):
             await asyncio.wait_for(flush(), self._conn_options.timeout)
         else:
             await stream.flush()
+        if timing is not None:
+            _log.info(
+                "native stt Nova input",
+                extra={
+                    **timing,
+                    "drain_ms": round((flushing - started) * 1000),
+                    "flush_ms": round((loop.time() - flushing) * 1000),
+                    "overlap": self._commit_release is not None,
+                    "marked_quiet": quiet,
+                },
+            )
 
     async def _await_commit(self, receiver: asyncio.Task[None]) -> None:
         """Wait for the receiver to retain the prefix or publish the completed turn."""

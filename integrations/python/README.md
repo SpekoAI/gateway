@@ -746,6 +746,14 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   local detection. It checks the detector saw the same PCM and drains before
   every commit. Queue overflow, a write failure or loss of ownership ends the
   attempt. Detector padding never goes to recognition.
+- For the first three parallel Nova commits, `native stt Nova input`
+  records how much audio follows the detector's speech boundary, the wall
+  time between those frame arrivals at the SDK, the detector's wait after
+  the last frame, queued audio, writer drain and commit write time.
+  Audio durations can overlap elapsed times. Unknown, synthetic or evicted
+  arrivals give no delivery measurement. This does not measure microphone
+  capture, upstream transport, provider processing or the acoustic end
+  of speech. No PCM, words, request or participant IDs enter this record.
 
 The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
 

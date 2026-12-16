@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import uuid
 
 import aiohttp
@@ -43,7 +44,10 @@ def frame(text, spans, start, end, **attrs):
         "late",
     ],
 )
-async def test_nova_turn_uses_timed_words_without_extending_endpoint(kind, monkeypatch):
+async def test_nova_turn_uses_timed_words_without_extending_endpoint(
+    kind, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger="speko_gateway._livekit_native_stt")
     saw_ack = asyncio.Event()
     arrived = asyncio.Event()
     observed = asyncio.Event()
@@ -246,6 +250,15 @@ async def test_nova_turn_uses_timed_words_without_extending_endpoint(kind, monke
             await client.aclose()
     assert len(attempts) == 1
     assert responses[0] == ("voice-nova-q128-v1:1", 3584)
+    metrics = [
+        record for record in caplog.records if record.msg == "native stt Nova input"
+    ]
+    assert metrics and len(metrics) <= 3
+    first = metrics[0]
+    assert first.commit_number == 1 and first.marked_quiet and first.overlap
+    assert first.tail_audio_ms == 128 and first.drain_ms >= 0 and first.flush_ms >= 0
+    # All these frames arrived before the funded socket was accepted.
+    assert first.delivery_ms is None and first.detector_wait_ms is None
     assert len(responses) == (
         3
         if kind in ("resume", "mixed", "fresh", "late")
@@ -583,3 +596,57 @@ async def test_timed_ack_does_not_remove_uncertainty_from_an_untimed_prefix():
     with pytest.raises(GatewayError):
         await anext(turns)
     await turns.aclose()
+
+
+def test_commit_timing_distinguishes_audio_from_wall_time_and_stops_at_three():
+    from speko_gateway._livekit_nova_input import NovaTiming
+
+    timing = NovaTiming()
+    for index, at in enumerate([0.000, 0.041, 0.085, 0.143, 0.182]):
+        timing.capture(512 * index, 512 * (index + 1), at)
+
+    def sample(real=True):
+        return timing.mark(
+            speech_end=512,
+            processed=2560,
+            available=640,
+            rate=16000,
+            real=real,
+            now=0.195,
+        )
+
+    assert sample() == {
+        "commit_number": 1,
+        "tail_audio_ms": 128,
+        "delivery_ms": 182,
+        "detector_wait_ms": 13,
+        "backlog_ms": 40,
+    }
+    synthetic = sample(False)
+    assert (
+        synthetic["tail_audio_ms"]
+        is synthetic["delivery_ms"]
+        is synthetic["detector_wait_ms"]
+        is None
+    )
+    timing.capture(3200, 3520, 0.196)
+    gap = sample()
+    assert gap["delivery_ms"] is gap["detector_wait_ms"] is None
+    assert gap["tail_audio_ms"] == 128
+    assert sample() is None
+
+
+def test_commit_timing_uses_the_packet_containing_each_boundary_and_evicts_old_arrivals():
+    from speko_gateway._livekit_nova_input import NovaTiming
+
+    timing = NovaTiming()
+    for index in range(129):
+        timing.capture(320 * index, 320 * (index + 1), index * 0.021)
+    # Position 320 was in the last evicted packet. The detector side is still known.
+    for end, expected in [(320, None), (321, 21)]:
+        metrics = timing.mark(
+            speech_end=end, processed=641, available=0, rate=16000, real=True, now=2.710
+        )
+        assert (
+            metrics["delivery_ms"] == expected and metrics["detector_wait_ms"] == 2668
+        )
