@@ -772,7 +772,12 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   additional finals during the existing VAD wait. It never extends the wait.
   A split needs ordered, non-overlapping word times inside the sent audio
   and an exact match to the canonical text. A whole new result can also
-  carry an unambiguous enclosing interval. With no words supplied, two
+  carry an unambiguous enclosing interval. When formatting changes the
+  words, one exact segment must contain all their ordered timestamps.
+  Missing or contradictory word bounds cannot authorize a whole segment.
+  A retained unaligned prefix cannot extend beyond the seal even when
+  a later acknowledgement has no words.
+  With no words supplied, two
   consecutive confirmed quiet commits on the same socket may have adjacent
   single-segment results that meet just before the first seal. Both segments
   must match their complete text. The new one must extend past the seal.

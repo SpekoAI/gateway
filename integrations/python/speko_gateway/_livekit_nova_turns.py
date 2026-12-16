@@ -195,6 +195,10 @@ class NovaTurns:
         quiet = current.quiet_end
         if event.type == "transcript.final":
             current.quiet_end = None
+        if event.nova_word_conflict:
+            if event.type == "transcript.delta":
+                return None
+            raise _uncertain()
         if not event.word_times:
             # Some final windows meet one 32 ms packet before the client
             # seal. The entire overlap must have been bit-exact silence.
@@ -421,7 +425,14 @@ class NovaTurns:
         for part in (*prefix, ack):
             if not part.text or part.speaker_scope != scope:
                 continue
+            if part.nova_word_conflict:
+                raise _uncertain()
             if not part.word_times:
+                # An earlier stable prefix has no independent commit at
+                # this seal. A later empty ack cannot move its words back
+                # across the seal or certify its excess as quiet padding.
+                if part is not ack and part.end_time is not None and round(part.end_time * 1000) > end:
+                    raise _uncertain()
                 # Preserve an intact canonical result. A later split cannot
                 # establish that it follows an untimed word of that result.
                 all_timed = False

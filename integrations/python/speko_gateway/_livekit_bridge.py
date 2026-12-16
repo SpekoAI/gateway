@@ -59,6 +59,8 @@ class LiveKitSpeechEvent:
     word_times: tuple[tuple[int, int, str], ...] = ()
     # One intact canonical segment in a result with no word alignment.
     nova_window: tuple[int, int] | None = None
+    # Never fall back to a coarse window that conflicts with finer evidence.
+    nova_word_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -527,36 +529,47 @@ def _stream_error(event: CanonicalEvent) -> GatewayError:
     )
 
 
-def _word_times(data: dict[str, Any], position: NovaPosition | None) -> tuple[tuple[int, int, str], ...]:
-    if position is None or data.get("translation") or data.get("speaker"):
+def _word_times(data: dict[str, Any], position: NovaPosition | None) -> tuple[tuple[int, int, str], ...] | None:
+    """Empty permits a whole result. None vetoes attribution to any turn."""
+    if position is None or "words" not in data or data["words"] == []:
         return ()
     words = data.get("words")
-    if not isinstance(words, list) or not words or len(words) > 512:
-        return ()
+    if not isinstance(words, list) or len(words) > 512 or data.get("translation") or data.get("speaker"):
+        return None
     result = []
     lower = position.offset_ms
     for word in words:
         if not isinstance(word, dict) or word.get("speaker"):
-            return ()
+            return None
         start, end, text = word.get("start_ms"), word.get("end_ms"), word.get("text")
         if (
             type(start) is not int or type(end) is not int
             or not lower <= start < end <= position.offset_ms + position.sent_ms
             or not isinstance(text, str) or not text or text != text.strip()
         ):
-            return ()
+            return None
         result.append((start, end, text))
         lower = end
     if " ".join(word[2] for word in result) != data.get("text"):
-        return ()
+        # Formatting can turn several spoken words into one number. Permit
+        # the intact canonical segment only if it contains every word. Never
+        # split its text or use it as independent proof of quiet padding.
+        span = _whole_nova_window(data, position)
+        if span and span[0] <= result[0][0] and result[-1][1] <= span[1]:
+            return ()
+        return None
     return tuple(result)
 
 
 def _nova_window(data: dict[str, Any], position: NovaPosition | None) -> tuple[int, int] | None:
+    if position is None or position.commit_ms is None or "words" in data or data.get("interim"):
+        return None
+    return _whole_nova_window(data, position)
+
+
+def _whole_nova_window(data: dict[str, Any], position: NovaPosition) -> tuple[int, int] | None:
     if (
-        position is None or position.commit_ms is None
-        or "words" in data or data.get("translation") or data.get("speaker")
-        or data.get("interim") or not isinstance(data.get("text"), str)
+        data.get("translation") or data.get("speaker") or not isinstance(data.get("text"), str)
         or not data["text"].strip()
     ):
         return None
@@ -593,12 +606,14 @@ def _speech_events(
         return ()
     data = event.data
     position = getattr(event, "nova_position", None)
+    aligned = _word_times(data, position)
     mapped = LiveKitSpeechEvent(
         type=event.type,
         nova_position=position,
         nova_alignment_supplied=position is not None
         and any(field in data for field in ("words", "segments", "audio_start_ms", "audio_end_ms")),
-        word_times=_word_times(data, position),
+        word_times=aligned or (),
+        nova_word_conflict=aligned is None,
         nova_window=_nova_window(data, position) if event.type == "transcript.final" else None,
         text=str(data.get("text", "")),
         start_time=_milliseconds(data.get("audio_start_ms")),

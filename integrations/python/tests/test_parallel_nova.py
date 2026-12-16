@@ -490,6 +490,95 @@ async def release(turns, event, *, prefix=(), ended=True):
     return await turns.release(gate, event, 1, prefix)
 
 
+@pytest.mark.parametrize("stage", ["ack", "pending", "later"])
+@pytest.mark.parametrize(
+    "fault", ["old", "future", "unordered", "missing", "formatted", "crossing"]
+)
+async def test_segment_cannot_hide_conflicting_word_bounds(stage, fault):
+    from speko_gateway import GatewayError
+    from speko_gateway._livekit_bridge import _speech_events
+    from speko_gateway._livekit_nova_turns import NovaTurns
+    from speko_gateway.client import CanonicalEvent, NovaPosition
+
+    lower = 224 if stage == "later" and fault != "crossing" else 32
+    upper = 448 if stage == "later" or fault == "crossing" else 224
+    key = "voice-nova-timed-q128-v1:1"
+    data = frame("twenty three", [(lower + 5, lower + 60), (lower + 60, upper - 5)], lower, upper)
+    # Formatting can change the number of tokens. A whole segment can
+    # still own the formatted text if all timing evidence fits inside it.
+    data.update(text="23", audio_start_ms=lower, audio_end_ms=upper)
+    data["segments"][0]["text"] = "23"
+    if fault == "old":
+        data["words"][0]["start_ms"] = 12
+    elif fault == "future":
+        data["words"][1]["end_ms"] = upper + 80
+    elif fault == "unordered":
+        data["words"].reverse()
+    elif fault == "missing":
+        del data["words"][1]["end_ms"]
+    if stage == "ack":
+        data["commit_id"] = key
+    elif stage == "pending":
+        data["interim"] = True
+    (event,) = _speech_events(
+        CanonicalEvent(
+            type=data.pop("type"),
+            data=data,
+            speaker_scope="first",
+            nova_position=NovaPosition(512, 224 if stage == "ack" else None),
+            nova_commit=key if stage in ("ack", "pending") else None,
+        )
+    )
+    assert not event.word_times
+
+    async def source():
+        if stage == "later":
+            yield event
+
+    turns = NovaTurns(source(), lambda *_: pytest.fail("unexpected correction"))
+
+    async def publish():
+        if stage == "later":
+            await release(turns, timed_final("prior", [(15, 170)], stop=224))
+            assert (await anext(turns)).text == "23"
+        elif stage == "pending":
+            await release(turns, timed_final("", [], stop=224), prefix=[event])
+        else:
+            _, answer, _ = await release(turns, event)
+            assert answer.text == "23"
+
+    try:
+        if fault == "formatted":
+            await publish()
+        else:
+            with pytest.raises(GatewayError, match="Uncertain Nova transcript ownership"):
+                await publish()
+    finally:
+        await turns.aclose()
+
+
+async def test_conflicting_interim_does_not_drop_a_later_confirmed_result():
+    from dataclasses import replace
+
+    from speko_gateway._livekit_nova_turns import NovaTurns
+
+    async def source():
+        yield replace(
+            timed_final("unusable", [(310, 390)]),
+            type="transcript.delta",
+            start_time=0.310,
+            end_time=0.390,
+            word_times=(),
+            nova_word_conflict=True,
+        )
+        yield timed_final("fresh", [(320, 425)])
+
+    turns = NovaTurns(source(), lambda *_: pytest.fail("unexpected correction"))
+    await release(turns, timed_final("prior", [(20, 190)], stop=224))
+    assert (await anext(turns)).text == "fresh"
+    await turns.aclose()
+
+
 @pytest.mark.parametrize("resumed", [False, True])
 async def test_ack_words_belong_to_their_audio_and_only_a_sealed_turn_splits(resumed):
     from speko_gateway._livekit_nova_turns import NovaTurns
