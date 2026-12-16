@@ -608,6 +608,13 @@ class RelayLLMClient:
                 "Native relay LLM transport failed", retryable=False
             ) from None
 
+    def _on_single_reply_lane(self) -> None:
+        """A paired grant serializes generation, evaluation and synthesis.
+
+        Called in this response's reading task before any event. This hint
+        may delay a consumer. It never permits work or bypasses admission.
+        """
+
     async def _stream_response(
         self, request: dict[str, Any], *, idempotency_key: str | None = None
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
@@ -662,6 +669,12 @@ class RelayLLMClient:
                 raise failure
             _report_llm_leg(response)
             request_id = _response_request_id(response)
+            if (
+                self._platform_session_id
+                and request_id
+                and response.headers.get("Speko-Reply-Concurrency") == "1"
+            ):
+                self._on_single_reply_lane()
             terminal = False
             async with _stream_failures(request_id):
                 async for event, payload in _sse_events(response):

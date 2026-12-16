@@ -222,6 +222,11 @@ relay stream at the first reply's text and sends each later reply as more
 utterances on it (`input.commit` per utterance). The relay renews the
 stream's lease itself.
 
+- On successful session LLM streams with a request ID and
+  `Speko-Reply-Concurrency: 1`, `RelayLLMClient` calls
+  `_on_single_reply_lane()` before the first event. A worker can use
+  this response-local hint to finish generation before requesting a verdict
+  and finish reviews before starting speech. The SDK never grants a place.
 - On a relay session with `release_after_reply: true`, synthesis shares
   a place with generation and evaluation. The SDK closes the stream when
   the reply releases it, after all its utterances. A barge-in still cancels

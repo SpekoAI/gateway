@@ -1093,3 +1093,46 @@ async def test_only_cancelled_http_open_reports_the_matching_key(native, case):
         finally:
             await client.aclose()
     assert seen == [key]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session_id,request_id,limit,expected",
+    [
+        ("session", "request", "1", True),
+        ("session", "request", "", False),
+        ("session", "request", "01", False),
+        ("session", "", "1", False),
+        ("", "request", "1", False),
+    ],
+)
+async def test_serial_reply_hint_precedes_first_event_and_never_sticks(
+    session_id, request_id, limit, expected
+):
+    observations = []
+
+    class Worker(RelayLLMClient):
+        def _on_single_reply_lane(self):
+            observations.append("one")
+
+    async def responses(request):
+        headers = {"Speko-Request-ID": request_id}
+        if (await request.json())["input"]:
+            headers["Speko-Reply-Concurrency"] = limit
+        return web.Response(
+            content_type="text/event-stream",
+            headers=headers,
+            body=b'event: response.completed\ndata: {"status":"completed"}\n\n',
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/llm/responses", responses)
+    async with server(app) as address:
+        client = Worker(api_key="router-fixture-only", base_url=address, session_id=session_id)
+        try:
+            for items in (["synthetic"], []):
+                async for event, _ in client.stream_response({"input": items}):
+                    observations.append(event)
+        finally:
+            await client.aclose()
+    assert observations == (["one"] if expected else []) + ["response.completed"] * 2
