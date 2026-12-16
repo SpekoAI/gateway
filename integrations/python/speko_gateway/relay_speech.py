@@ -291,7 +291,7 @@ class RelaySpeechClient:
         the generated commit ID. Older relays still echo the ID.
         With this option, ``nova_quiet_coverage=True`` also lets
         ``commit_quiet_audio()`` signal an early flush after at least
-        128 ms of captured VAD silence. Upgrade the relay before opting in.
+        128 ms of VAD silence in the STT input. Upgrade the relay before opting in.
 
         For plain sessions, ``on_open_reply`` runs when the initial configure
         reply arrives, before validation or socket cleanup. For an unkeyed
@@ -701,7 +701,7 @@ class RelaySpeechSession:
 
     @property
     def nova_quiet_coverage(self) -> bool:
-        """Whether an early flush can mark a captured quiet tail on this session."""
+        """Whether an early flush can mark a quiet input tail on this session."""
         return self._nova_quiet_coverage and self.nova_commit_coverage
 
     async def _send(self, value: dict[str, Any] | bytes) -> None:
@@ -740,7 +740,7 @@ class RelaySpeechSession:
         await self._commit_audio(self._commit_prefix)
 
     async def commit_quiet_audio(self) -> None:
-        """Flush early after at least 128 ms of captured VAD silence.
+        """Flush early after at least 128 ms of VAD silence in the STT input.
 
         Sessions without the quiet opt-in send an ordinary commit.
         """

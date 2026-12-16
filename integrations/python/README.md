@@ -546,7 +546,7 @@ Commit answers (STT):
 - Deploy relay support for `voice-nova-q128-v1:` before enabling
   `nova_quiet_coverage=True` on the worker. The option defaults to false
   and requires `nova_commit_coverage=True`. Use `commit_quiet_audio()` only
-  for an early flush after at least 128 ms of captured VAD silence.
+  for an early flush after at least 128 ms of VAD silence in the STT input.
   It sends the quiet prefix with the same per-session counter. Ordinary
   `commit_audio()` keeps `voice-nova-v1:`. An older relay can echo the new ID
   without applying the coverage checks.
@@ -693,9 +693,14 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   the connection timeout once the other arrives.
 - On sessions with `nova_quiet_coverage=True`, the owner can forward
   `commit_quiet_audio()` to mark that early flush. LiveKit requires 128 ms
-  of consecutive quiet from unpadded inference windows. A wrapper without
-  that method, a padded tail, a resumed turn's follow-up and the closing
-  flush all use the ordinary commit. The marker adds no audio or request.
+  of consecutive quiet from unpadded inference windows. Where LiveKit
+  identifies synthetic flush audio or a break in the source timeline,
+  the entire quiet suffix must fit one continuous non-synthetic interval.
+  On pipelines that provide only PCM, the SDK cannot distinguish silence
+  substituted upstream from silence captured at the microphone. A wrapper
+  without that method, a padded or known synthetic tail, a resumed turn's
+  follow-up and the closing flush all use the ordinary commit. The marker
+  adds no audio or request.
 - `speaker_id` keeps one scope for the whole request, so the same vendor
   label is the same person across turns.
 - Needs `auto_reconnect=False`: a dropped request is not replayed, and the

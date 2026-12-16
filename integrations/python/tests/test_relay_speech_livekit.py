@@ -30,6 +30,11 @@ from livekit.agents.voice import audio_recognition as recognition
 from livekit.agents.voice import io
 
 from speko_gateway import GatewayError, RelaySpeechClient
+from speko_gateway._livekit_native_input import (
+    _SOURCE_POSITION,
+    NativeInputTimeline,
+    _SourcePosition,
+)
 from speko_gateway.livekit import STT, TTS, DrainingVAD
 from speko_gateway.relay_speech import RelaySpeechSession
 
@@ -5504,7 +5509,8 @@ async def test_stt_turns_commit_a_bound_turn_while_the_local_vad_still_hears_spe
 @pytest.mark.parametrize(
     "mode", [
         "unchanged", "resume", "resume_late", "late", "filtered", "disabled", "cancel", "timeout", "close",
-        "no_quiet_opt_in", "older_owner", "padded", "silero",
+        "no_quiet_opt_in", "older_owner", "padded", "silero", "source",
+        "synthetic_tail", "synthetic_middle", "source_gap",
     ]
 )
 async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode, caplog):
@@ -5520,7 +5526,7 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
         checked.append(text)
         return text in {"echo first", "echo first continued second"}
     source = owned_probability_vad(
-        "silero16" if mode == "silero" else "inference",
+        "silero16" if mode in {"silero", "synthetic_tail"} else "inference",
         min_speech_duration=0.02, min_silence_duration=0.25, prefix_padding_duration=0,
     )
 
@@ -5540,7 +5546,10 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
             if control["type"] == "input.commit":
                 positions.append(len(received) // 2)
                 index = len(positions)
-                quiet = index == 1 and mode not in {"disabled", "no_quiet_opt_in", "older_owner", "padded"}
+                quiet = index == 1 and mode not in {
+                    "disabled", "no_quiet_opt_in", "older_owner", "padded",
+                    "synthetic_tail", "synthetic_middle", "source_gap",
+                }
                 prefix = "voice-nova-q128-v1:" if quiet else "voice-nova-v1:"
                 assert control["commit_id"] == f"{prefix}{index}"
                 text = "first" if index == 1 else "second" if index == 2 and resumed else ""
@@ -5580,12 +5589,26 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
         options = APIConnectOptions(max_retry=0, timeout=0.5) if mode == "timeout" else DEFAULT_API_CONNECT_OPTIONS
         stream = model.stream(manual_turns=True, conn_options=options)
         events, sent = [], bytearray()
+        if mode == "source":
+            stream._input_timeline = NativeInputTimeline()
+        elif mode in {"synthetic_tail", "synthetic_middle", "source_gap"}:
+            stream._input_timeline = NativeInputTimeline(
+                legacy=True, source_scope=object(), session=lambda: SimpleNamespace(_started_at=1)
+            )
 
-        def push(voice, windows, samples=512):
+        def push(voice, windows, samples=512, *, synthetic=False):
             for _ in range(windows):
                 data = (b"\xff\x0f" if voice else b"\0\0") * samples
                 sent.extend(data)
-                stream.push_frame(rtc.AudioFrame(data=data, sample_rate=16000, num_channels=1, samples_per_channel=samples))
+                value = rtc.AudioFrame(data=data, sample_rate=16000, num_channels=1, samples_per_channel=samples)
+                timeline = stream._input_timeline
+                if timeline is not None:
+                    if timeline.legacy:
+                        value.userdata[_SOURCE_POSITION] = _SourcePosition(
+                            timeline.source_scope, 1 + timeline.position, synthetic=synthetic
+                        )
+                    value = timeline.observe(value)
+                stream.push_frame(value)
 
         async def collect():
             async for event in stream:
@@ -5609,6 +5632,15 @@ async def test_nova_overlap_holds_the_commit_until_the_normal_acoustic_end(mode,
                 assert stream._vad_audio.last_padded > 0 and stream._commit_release is None
                 # The remaining real silence completes an inference window containing padding.
                 push(False, 1, 256)
+            elif mode in {"synthetic_tail", "synthetic_middle"}:
+                # This PCM reaches the provider, but the SDK injected part of the silence.
+                push(False, 1)
+                push(False, 1, synthetic=True)
+                push(False, 2, synthetic=mode == "synthetic_tail")
+            elif mode == "source_gap":
+                push(False, 2)
+                stream._input_timeline.position += 1
+                push(False, 2)
             else:
                 push(False, 4)
             if mode != "disabled":

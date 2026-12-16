@@ -199,9 +199,11 @@ BYOK unchanged) and the public `relayapi` wire contract.
   opened with `nova_commit_coverage=True` uses `voice-nova-v1:` followed by
   the same counter. It signals that the client handles partial windows.
   The additional opt-in `nova_quiet_coverage=True` lets an early commit
-  signal at least 128 ms of captured VAD silence with `voice-nova-q128-v1:`
-  and the same counter. No commit ID includes caller content or grants
-  authority.
+  signal at least 128 ms of VAD silence in the STT input with
+  `voice-nova-q128-v1:` and the same counter. The LiveKit integration
+  excludes detector padding and identified synthetic input. It cannot
+  detect silence inserted upstream without a source marker. No commit
+  ID includes caller content or grants authority.
 
 ## Telemetry and billing
 
