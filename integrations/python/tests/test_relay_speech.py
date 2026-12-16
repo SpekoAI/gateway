@@ -42,11 +42,12 @@ def config(kind="stt"):
     )
 
 
-async def ready(ws):
+async def ready(ws, **extra):
     await ws.send_json(
         {
             "type": "session.ready",
             "request_id": "request-fixture",
+            **extra,
             "route": {
                 "provider": "fixture",
                 "model": "fixture-model",
@@ -54,6 +55,38 @@ async def ready(ws):
             },
         }
     )
+
+
+@pytest.mark.parametrize(
+    ("kind", "hint"),
+    [("tts", True), ("stt", True), ("tts", "true"), ("tts", 1), ("tts", False)],
+)
+async def test_only_an_explicit_synthesis_ready_hint_can_schedule_recognition(
+    kind, hint
+):
+    async def handle(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        assert (await ws.receive_json())["type"] == "session.configure"
+        await ready(ws, prepare_recognition=hint)
+        await ws.send_json({"type": "session.closed", "usage": {"duration_ms": 20}})
+        await ws.close()
+        return ws
+
+    async with server(handle) as origin:
+        client = RelaySpeechClient(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        try:
+            stream = await client.open(config(kind))
+            assert ("prepare_recognition" in stream.metadata) is (
+                kind == "tts" and hint is True
+            )
+            await stream.aclose()
+        finally:
+            await client.aclose()
 
 
 @pytest.mark.parametrize("kind", ["stt", "tts"])

@@ -227,6 +227,10 @@ stream's lease itself.
   `_on_single_reply_lane()` before the first event. A worker can use
   this response-local hint to finish generation before requesting a verdict
   and finish reviews before starting speech. The SDK never grants a place.
+- On a TTS WebSocket, only the boolean `prepare_recognition: true` in
+  `session.ready` reaches session metadata. A worker with a scripted greeting
+  can use it to schedule a separate reserved Nova lookup once it commits
+  greeting text. It grants no STT operation. Other streams ignore it.
 - On a relay session with `release_after_reply: true`, synthesis shares
   a place with generation and evaluation. The SDK closes the stream when
   the reply releases it, after all its utterances. A barge-in still cancels

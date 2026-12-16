@@ -568,6 +568,11 @@ class RelaySpeechClient:
                         if config.kind == "tts" and ready.get("release_after_reply") is True
                         else {}
                     ),
+                    **(
+                        {"prepare_recognition": True}
+                        if config.kind == "tts" and ready.get("prepare_recognition") is True
+                        else {}
+                    ),
                     "turn_events": turn_events and ready.get("turn_events") is True,
                     "turn_silence_updates": config.kind == "stt"
                     and ready.get("turn_silence_updates") is True,
