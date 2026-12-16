@@ -785,10 +785,13 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   timeline. The quiet suffix and excess must be continuous, unpadded source
   audio. The seal stays at the commit. This never splits a segment.
   After a pause, the ordinary timed follow-up can supply the same proof
-  locally. It needs 128 ms of unpadded quiet at the confirmed endpoint.
-  Exactly one retained provisional segment must end at its own commit,
-  where the follow-up begins. All three segments must have consecutive
-  IDs on the same clock. The third must be a confirmed quiet commit.
+  locally. It needs at least 128 ms of unpadded quiet at the confirmed
+  endpoint. The detector and writer must both prove the entire overlap,
+  up to the full 250 ms endpoint. The retained provisional segment and
+  the follow-up must meet exactly within the provisional 128 ms window.
+  They form a single turn and only the follow-up seals it. All three
+  segments must have consecutive IDs on the same clock. The third must
+  be a confirmed quiet commit.
   A word crossing a sealed boundary
   fails the stream. Late words for a published interval go to the owner's
   `correct_nova` callback with the original socket and commit. They cannot

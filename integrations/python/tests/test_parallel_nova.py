@@ -1070,6 +1070,12 @@ async def test_silent_tail_cannot_rescue_ambiguous_finals(bad):
         "words",
         "gap",
         "short prefix",
+        "past provisional",
+        "no resumed speech",
+        "short source",
+        "long source",
+        "longer than endpoint",
+        "short zero proof",
         "extra prefix",
         "no prefix",
         "ordinary next",
@@ -1118,17 +1124,34 @@ async def test_quiet_overlap_after_a_resumed_utterance_needs_all_three_windows(f
     elif fault == "changed prefix":
         first = replace(first, text="changed")
     elif fault == "short prefix":
-        first = segment(2, "one", 2176, 4352, 4384)
+        first = segment(2, "one", 2176, 4352, 4481)
+    elif fault == "past provisional":
+        first = segment(2, "one", 2176, 4352, 4351)
+    elif fault == "no resumed speech":
+        first = segment(2, "one", 2176, 4352, 4480)
+    end = {
+        "short source": 5376,
+        "longer than endpoint": 5317,
+        "short zero proof": 5376,
+        "no resumed speech": 4480,
+    }.get(fault, 5440)
+    seal = 4608 if fault == "no resumed speech" else 5568
+    zeros = {
+        "not enough zeros": 127,
+        "short zero proof": 191,
+        "short source": 192,
+        "longer than endpoint": 251,
+    }.get(fault, 128)
     ack = segment(
         3,
         "two",
         4353 if fault == "gap" else 4352,
-        5440,
-        5568,
+        end,
+        seal,
         quiet=False,
-        zeros=127 if fault == "not enough zeros" else 128,
+        zeros=zeros,
     )
-    new = segment(4, "new", 5440, 8160, 8160, quiet=fault != "ordinary next")
+    new = segment(4, "new", end, 8160, 8160, quiet=fault != "ordinary next")
 
     async def source():
         yield new
@@ -1142,7 +1165,15 @@ async def test_quiet_overlap_after_a_resumed_utterance_needs_all_three_windows(f
         if fault == "no prefix":
             prefix.clear()
         assert await turns.release(
-            None, ack, 1, prefix, resumed_quiet=fault != "missing source"
+            None,
+            ack,
+            1,
+            prefix,
+            resumed_quiet_ms={
+                "missing source": 0,
+                "short source": 191,
+                "long source": 251,
+            }.get(fault, 250),
         ) == (True, ack, [])
         if fault is None:
             assert await anext(turns) is new
@@ -1155,11 +1186,25 @@ async def test_quiet_overlap_after_a_resumed_utterance_needs_all_three_windows(f
         await turns.aclose()
 
 
-async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_overlap():
+@pytest.mark.parametrize(
+    "split,stop,nonzero",
+    [
+        (224, 448, False),
+        (192, 384, False),
+        (128, 326, False),
+        (96, 326, False),
+        (192, 384, True),
+    ],
+)
+async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_overlap(
+    split, stop, nonzero
+):
     """Exercise detection, ordered PCM, the actual writer and two publications."""
+    from livekit.agents import APIConnectionError
+
     got = bytearray()
     commits = []
-    windows = [(0, 224, "one"), (224, 448, "two"), (448, 800, "new")]
+    windows = [(0, split, "one"), (split, stop, "two"), (stop, 800, "new")]
 
     async def handler(request):
         ws = web.WebSocketResponse()
@@ -1245,8 +1290,15 @@ async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_over
             ]:
                 data = (b"\xff\x0f" if voiced else b"\x00\x00") * 512
                 for _ in range(count):
-                    sent.extend(data)
-                    stream.push_frame(rtc.AudioFrame(data, 16000, 1, 512))
+                    # The changed byte is outside the last 128 ms of the
+                    # ordinary commit but inside the claimed overlap.
+                    raw = (
+                        b"\x01" + data[1:]
+                        if nonzero and len(sent) == stop * 32
+                        else data
+                    )
+                    sent.extend(raw)
+                    stream.push_frame(rtc.AudioFrame(raw, 16000, 1, 512))
             stream.end_input()
             async with asyncio.timeout(5):
                 async for event in stream:
@@ -1255,17 +1307,22 @@ async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_over
                     elif event.type == stt.SpeechEventType.END_OF_SPEECH:
                         published.append(" ".join(words))
                         words.clear()
+        except APIConnectionError:
+            if not nonzero:
+                raise
         finally:
             await stream.aclose()
             await model.aclose()
             await owner.aclose()
-        assert got == sent
+        assert got == sent[: len(got)] and (nonzero or got == sent)
         assert commits[:3] == [
             ("voice-nova-timed-q128-v1:1", 224),
             ("voice-nova-timed-v1:2", 576),
             ("voice-nova-timed-q128-v1:3", 800),
         ]
-        assert published == ["one two", "new"] and not words
+        assert (
+            published == (["one two"] if nonzero else ["one two", "new"]) and not words
+        )
 
 
 @pytest.mark.parametrize("case", ["speech", "end", "cancel", "timeout"])

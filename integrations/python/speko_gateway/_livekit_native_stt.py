@@ -23,7 +23,7 @@ from ._livekit_native_transcript import NativeFinalBatch, NativeTranscript
 from ._livekit_nova_input import NovaInput
 from ._livekit_nova_turns import NovaTurns
 from ._livekit_vad_audio import ProbabilityVAD, VADAudio
-from .client import _NOVA_QUIET_MS, GatewayError
+from .client import _NOVA_QUIET_MS, _NOVA_RESUMED_MS, GatewayError
 
 _log = logging.getLogger(__name__)
 
@@ -297,7 +297,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._commit_end: int | None = None
         self._quiet_commit_sample: int | None = None
         self._unpadded_samples = 0
-        self._resumed_quiet = False
+        self._resumed_quiet_ms = 0
         # An early Nova commit only finalizes audio. The local detector still decides whether
         # its answer ends this turn or belongs to the prefix of a continuing utterance.
         self._commit_release: asyncio.Future[bool] | None = None
@@ -1028,7 +1028,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                         if release is not None or events.positioned(event):
                             ended, sealed, tail = await events.release(
                                 release, event, self._conn_options.timeout, self._finals[:-1],
-                                resumed_quiet=self._resumed_quiet,
+                                resumed_quiet_ms=self._resumed_quiet_ms,
                                 silent_extension=self._silent_extension,
                             )
                             if not ended:
@@ -1485,12 +1485,12 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._quiet_commit_sample = self._processed_samples if quiet else None
         # Keep the follow-up an ordinary commit. This local source check
         # can only qualify an exact-zero interval verified by the writer.
-        self._resumed_quiet = (
-            resumed and self._nova_input is not None and speech_end is not None
-            and min(self._unpadded_samples, self._processed_samples - speech_end) * 1000
-            >= self._sample_rate * _NOVA_QUIET_MS
-            and self._nova_source_quiet()
-        )
+        self._resumed_quiet_ms = 0
+        if resumed and self._nova_input is not None and speech_end is not None:
+            available = min(self._unpadded_samples, self._processed_samples - speech_end)
+            quiet_ms = min(_NOVA_RESUMED_MS, available // 16)
+            if quiet_ms >= _NOVA_QUIET_MS and self._real_source(quiet_ms * 16):
+                self._resumed_quiet_ms = quiet_ms
         if self._commit_release is not None:
             flush = getattr(stream, "flush_quiet", stream.flush) if quiet else stream.flush
             await asyncio.wait_for(flush(), self._conn_options.timeout)

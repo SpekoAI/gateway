@@ -69,6 +69,9 @@ class SessionConfig:
 
 # The q128 profile can attest to this much unpadded microphone audio.
 _NOVA_QUIET_MS = 128
+# A resumed utterance waits for the full detector endpoint. This second
+# bound is for local proof of digital silence only, never a wire marker.
+_NOVA_RESUMED_MS = 250
 
 
 @dataclass(frozen=True)

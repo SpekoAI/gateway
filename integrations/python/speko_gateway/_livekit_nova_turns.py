@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
 
 from ._livekit_bridge import LiveKitSpeechEvent
-from .client import _NOVA_QUIET_MS, GatewayError
+from .client import _NOVA_QUIET_MS, _NOVA_RESUMED_MS, GatewayError
 
 _log = logging.getLogger(__name__)
 _MAX_EVENTS = 32
@@ -30,7 +30,7 @@ class _QuietEnd:
         ack: LiveKitSpeechEvent,
         seal: int,
         prefix: Sequence[LiveKitSpeechEvent],
-        resumed_quiet: bool,
+        resumed_quiet_ms: int,
     ) -> _QuietEnd | None:
         pos = ack.nova_position
         profile, _, sequence = ack.commit_id.partition(":")
@@ -42,7 +42,7 @@ class _QuietEnd:
             or not sequence.isdecimal()
             or len(sequence) > 20
             or sequence.startswith("0")
-            or not 0 < seal - ack.nova_window[1] <= pos.zero_tail_ms <= _NOVA_QUIET_MS
+            or not 0 < seal - ack.nova_window[1] <= pos.zero_tail_ms
         ):
             return None
         if prefix:
@@ -51,7 +51,9 @@ class _QuietEnd:
             # the same sample. A partial, changed or skipped prefix cannot
             # vouch for the start of a subsequent turn.
             if (
-                not resumed_quiet
+                not _NOVA_QUIET_MS <= resumed_quiet_ms <= _NOVA_RESUMED_MS
+                or seal - ack.nova_window[1] > resumed_quiet_ms
+                or pos.zero_tail_ms > _NOVA_RESUMED_MS
                 or len(prefix) != 1
                 or profile != "voice-nova-timed-v1"
                 or int(sequence) < 2
@@ -70,11 +72,19 @@ class _QuietEnd:
                 or prior is None
                 or prior.commit_ms is None
                 or prior.offset_ms != pos.offset_ms
-                or first.nova_window[1] != prior.offset_ms + prior.commit_ms
+                # The detector kept these two parts in the same turn.
+                # They must meet exactly, even when the provider stopped
+                # within the provisional quiet window. No seal moved.
+                or not (
+                    0
+                    <= prior.offset_ms + prior.commit_ms - first.nova_window[1]
+                    <= _NOVA_QUIET_MS
+                )
+                or prior.offset_ms + prior.commit_ms >= ack.nova_window[1]
                 or first.nova_window[1] != ack.nova_window[0]
             ):
                 return None
-        elif profile not in _QUIET_IDS:
+        elif profile not in _QUIET_IDS or pos.zero_tail_ms > _NOVA_QUIET_MS:
             return None
         return _QuietEnd(
             f"{profile}:{int(sequence) + 1}", pos.offset_ms, ack.nova_window[1]
@@ -285,7 +295,7 @@ class NovaTurns:
         timeout: float,
         prefix: Sequence[LiveKitSpeechEvent] = (),
         *,
-        resumed_quiet: bool = False,
+        resumed_quiet_ms: int = 0,
         silent_extension: Callable[[LiveKitSpeechEvent], bool] | None = None,
     ) -> tuple[bool, LiveKitSpeechEvent, list[LiveKitSpeechEvent]]:
         if not self.positioned(ack):
@@ -408,7 +418,7 @@ class NovaTurns:
             if part.word_times[-1][1] > end or (part.word_times[0][0] < last):
                 raise _uncertain()
             last = part.word_times[-1][1]
-        quiet = _QuietEnd.from_ack(ack, end, prefix, resumed_quiet)
+        quiet = _QuietEnd.from_ack(ack, end, prefix, resumed_quiet_ms)
         self._closed.append(
             _Turn(scope, ack.commit_id, end, last if all_timed else None, quiet)
         )
