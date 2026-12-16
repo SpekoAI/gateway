@@ -68,6 +68,15 @@ class SessionConfig:
 
 
 @dataclass(frozen=True)
+class NovaPosition:
+    """Local evidence in milliseconds on this physical 16 kHz PCM connection."""
+
+    sent_ms: int
+    commit_ms: int | None
+    offset_ms: int = 0
+
+
+@dataclass(frozen=True)
 class CanonicalEvent:
     """A text event or binary audio frame from the canonical WebSocket."""
 
@@ -83,6 +92,7 @@ class CanonicalEvent:
     # The physical relay stream alone can associate a stable Nova prefix with its outstanding
     # commit. A session owner may move sockets or strip a synthetic commit ID during rollover.
     nova_commit: str | None = field(default=None, repr=False, compare=False)
+    nova_position: NovaPosition | None = field(default=None, repr=False, compare=False)
 
 
 class GatewayClient:

@@ -103,7 +103,7 @@ class ProbabilityVAD:
             raise GatewayError("Invalid local speech detector options", retryable=False)
         return activation, deactivation, *(math.ceil(value * self.sample_rate) for value in values[2:])
 
-    def observe(self, event: vad.VADEvent, *, samples: int, end: int, history: bytes, channels: int) -> vad.VADEvent | None:
+    def observe(self, event: vad.VADEvent, *, samples: int, end: int, history: bytes | bytearray, channels: int) -> vad.VADEvent | None:
         activation, deactivation, minimum_speech, minimum_silence, padding = self._options()
         probability = event.probability
         if not math.isfinite(probability) or not 0 <= probability <= 1:
@@ -132,7 +132,7 @@ class ProbabilityVAD:
             stride = 2 * channels
             if count * stride > len(history):
                 raise GatewayError("Local speech prefix exceeded retained input", retryable=False)
-            frames = [rtc.AudioFrame(data=history[-count * stride:], sample_rate=self.sample_rate, num_channels=channels, samples_per_channel=count)]
+            frames = [rtc.AudioFrame(data=bytes(history[-count * stride:]), sample_rate=self.sample_rate, num_channels=channels, samples_per_channel=count)]
         return vad.VADEvent(
             type=kind, samples_index=event.samples_index,
             timestamp=end / self.sample_rate,

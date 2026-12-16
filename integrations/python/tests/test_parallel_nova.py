@@ -1,0 +1,585 @@
+"""Only loopback WebSocket with synthetic events. No provider, authority or call credentials."""
+
+import asyncio
+import json
+import uuid
+
+import aiohttp
+import pytest
+from aiohttp import web
+from livekit import rtc
+from livekit.agents import stt
+from test_relay_speech_livekit import owned_probability_vad, peer
+
+from speko_gateway import RelaySpeechClient
+from speko_gateway.livekit import STT
+
+
+def frame(text, spans, start, end, **attrs):
+    return dict(
+        type="transcript.final",
+        text=text,
+        words=[
+            {"text": t, "start_ms": a, "end_ms": b}
+            for (a, b), t in zip(spans, text.split(), strict=True)
+        ],
+        segments=[{"text": text, "start_ms": start, "end_ms": end}],
+        **attrs,
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "earlier",
+        "mixed",
+        "fresh",
+        "echo",
+        "resume",
+        "cancel",
+        "close",
+        "no_second",
+        "intervening",
+        "late",
+    ],
+)
+async def test_nova_turn_uses_timed_words_without_extending_endpoint(kind, monkeypatch):
+    saw_ack = asyncio.Event()
+    arrived = asyncio.Event()
+    observed = asyncio.Event()
+    from speko_gateway._livekit_bridge import LiveKitSTTStream
+
+    original = LiveKitSTTStream.events
+
+    async def traced(stream, **options):
+        async for event in original(stream, **options):
+            if event.type == "transcript.final" and not event.commit_id:
+                observed.set()
+            yield event
+
+    monkeypatch.setattr(LiveKitSTTStream, "events", traced)
+    responses = []
+    received = bytearray()
+    attempts = []
+
+    corrections = []
+
+    async def handler(request):
+        attempts.append(True)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(
+            {
+                "type": "session.ready",
+                "request_id": "test",
+                "commit_ids": True,
+                "route": {"provider": "deepgram", "model": "nova-3", "region": "owned"},
+            }
+        )
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.BINARY:
+                received.extend(msg.data)
+                if (
+                    len(received) == (12 if kind == "late" else 8) * 1024
+                    and kind != "no_second"
+                ):
+                    if kind == "fresh":
+                        tail = frame("fresh", [(224, 245)], 160, 256)
+                    elif kind == "mixed":
+                        tail = frame("old fresh", [(162, 205), (224, 245)], 160, 256)
+                    else:
+                        tail = frame("old", [(162, 205)], 160, 256)
+                    if kind == "intervening":
+                        await ws.send_json(
+                            {"type": "transcript.delta", "text": "preview"}
+                        )
+                    await ws.send_json(tail)
+                    arrived.set()
+                continue
+            m = json.loads(msg.data)
+            if m["type"] == "input.commit":
+                responses.append((m["commit_id"], len(received) // 2))
+                if len(responses) == 1:
+                    await ws.send_json(
+                        frame("prefix", [(0, 150)], 0, 160, commit_id=m["commit_id"])
+                    )
+                    saw_ack.set()
+                else:
+                    extra = (
+                        (
+                            "continued"
+                            if kind == "resume"
+                            else "new"
+                            if kind in ("fresh", "mixed", "late")
+                            else ""
+                        )
+                        if len(responses) == 2
+                        else ""
+                    )
+                    if extra:
+                        await ws.send_json(
+                            frame(
+                                extra, [(385, 424)], 384, 448, commit_id=m["commit_id"]
+                            )
+                        )
+                    else:
+                        await ws.send_json(
+                            {
+                                "type": "transcript.final",
+                                "text": "",
+                                "commit_id": m["commit_id"],
+                            }
+                        )
+            elif m["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "usage": {}})
+                await ws.close()
+        return ws
+
+    checked = []
+
+    async def guard(text, *, final):
+        assert final
+        checked.append(text)
+        return kind == "echo"
+
+    source = owned_probability_vad(
+        "inference",
+        min_speech_duration=0.02,
+        min_silence_duration=0.25,
+        prefix_padding_duration=0,
+    )
+    async with peer(handler) as origin:
+
+        class Owner(RelaySpeechClient):
+            async def open(self, *args, **kwargs):
+                session = await super().open(
+                    *args, nova_commit_coverage=True, nova_quiet_coverage=True, **kwargs
+                )
+                session.nova_flush_overlap = True
+                session.parallel_nova = True
+                session.correct_nova = lambda commit, event: corrections.append(
+                    (commit, event)
+                )
+                return session
+
+        client = Owner(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        model = STT(
+            client,
+            provider="deepgram",
+            model="nova-3",
+            credential_source="managed",
+            turn_vad=source,
+            auto_reconnect=False,
+            session_stream=True,
+            drop_final=guard,
+        )
+        stream = model.stream(manual_turns=True)
+        sent = bytearray()
+
+        def push(voice, count):
+            for _ in range(count):
+                data = (b"\xff\x0f" if voice else b"\0\0") * 512
+                sent.extend(data)
+                stream.push_frame(
+                    rtc.AudioFrame(
+                        data=data,
+                        sample_rate=16000,
+                        num_channels=1,
+                        samples_per_channel=512,
+                    )
+                )
+
+        turns, buffer = [], []
+        completed = asyncio.Event()
+
+        async def collect():
+            async for e in stream:
+                if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                    v = e.alternatives[0]
+                    buffer.append(
+                        (v.text, round(v.start_time * 1000), round(v.end_time * 1000))
+                    )
+                if e.type == stt.SpeechEventType.END_OF_SPEECH:
+                    turns.append(buffer.copy())
+                    buffer.clear()
+                    completed.set()
+
+        collector = asyncio.create_task(collect())
+        try:
+            async with asyncio.timeout(4):
+                push(True, 3)
+                push(False, 4)
+                await saw_ack.wait()
+                await asyncio.shield(stream._commit_answer)
+                push(False, 1)
+                if kind not in ("no_second", "late"):
+                    await arrived.wait()
+                    await observed.wait()
+                assert not completed.is_set() and not buffer and not checked
+                if kind == "cancel":
+                    await stream.aclose()
+                    assert not completed.is_set() and not buffer and not checked
+                else:
+                    if kind == "resume":
+                        push(True, 2)
+                        push(False, 8)
+                    elif kind != "close":
+                        push(False, 3)
+                    if kind != "close":
+                        await completed.wait()
+                    if kind in ("fresh", "mixed", "late"):
+                        completed.clear()
+                        push(True, 3)
+                        push(False, 8)
+                        await completed.wait()
+                    stream.end_input()
+                    await collector
+        finally:
+            await stream.aclose()
+            await asyncio.gather(collector, return_exceptions=True)
+            await model.aclose()
+            await client.aclose()
+    assert len(attempts) == 1
+    assert responses[0] == ("voice-nova-q128-v1:1", 3584)
+    assert len(responses) == (
+        3
+        if kind in ("resume", "mixed", "fresh", "late")
+        else 1
+        if kind == "cancel"
+        else 2
+    )
+    if kind != "cancel":
+        assert sent == received
+    assert all(
+        t.get_name() not in ("speko.nova.final", "speko.nova.sender")
+        for t in asyncio.all_tasks()
+    )
+    if kind == "cancel":
+        return
+    contents = [[p[0] for p in row] for row in turns]
+    if kind == "late":
+        assert contents == [["prefix"], ["new"]] and checked == ["prefix", "new"]
+        assert len(corrections) == 1
+        commit, part = corrections[0]
+        assert commit == responses[0][0] and part.text == "old" and part.speaker_scope
+        assert (part.start_time, part.end_time) == (0.162, 0.205)
+        return
+    assert not corrections
+    if kind == "resume":
+        assert contents == [["prefix", "old", "continued"]] and checked == [
+            "prefix old continued"
+        ]
+    elif kind == "close":
+        assert contents == [["prefix", "old"]] and checked == ["prefix old"]
+    elif kind == "echo":
+        assert contents == [[]] and checked == ["prefix old"]
+    elif kind in ("earlier", "intervening"):
+        assert (
+            contents == [["prefix", "old"]]
+            and checked == ["prefix old"]
+            and turns[0][1][1:] == (162, 205)
+        )
+    elif kind == "fresh":
+        assert (
+            contents == [["prefix"], ["fresh", "new"]]
+            and checked == ["prefix", "fresh", "new"]
+            and turns[1][0][1:] == (224, 245)
+        )
+    elif kind == "mixed":
+        assert (
+            contents == [["prefix", "old"], ["fresh", "new"]]
+            and checked == ["prefix old", "fresh", "new"]
+            and turns[0][1][1:] == (162, 205)
+            and turns[1][0][1:] == (224, 245)
+        )
+    else:
+        assert contents == [["prefix"]] and checked == ["prefix"]
+
+
+@pytest.mark.parametrize("kind", ["network", "cancel", "close", "ok"])
+async def test_writer_stops_a_waiting_commit_and_preserves_pcm_order(kind):
+    from speko_gateway._livekit_nova_input import NovaInput
+    from speko_gateway.client import GatewayError
+
+    running = asyncio.Event()
+    unblock = asyncio.Event()
+    fatal = asyncio.get_running_loop().create_future()
+    writes = []
+
+    async def send(raw):
+        writes.append(raw)
+        running.set()
+        await unblock.wait()
+        if kind == "network":
+            raise OSError("sensitive")
+        if kind == "cancel":
+            raise asyncio.CancelledError
+
+    sender = NovaInput(send, fatal, 4)
+    try:
+        sender.allow()
+        sender.capture(bytearray(b"abcd"), padded=False)
+        await asyncio.wait_for(running.wait(), 1)
+        with pytest.raises(GatewayError):
+            await sender.drain()
+        sender.acknowledge(b"abcd")
+        sender.allow()
+        sender.capture(bytearray(b"xy\0\0"), padded=True)
+        sender.acknowledge(b"xy")
+        drain = asyncio.create_task(sender.drain())
+        await asyncio.sleep(0)
+        assert writes == [b"abcd"] and not drain.done()
+        if kind == "close":
+            await sender.aclose()
+        else:
+            unblock.set()
+        if kind == "ok":
+            await asyncio.wait_for(drain, 1)
+            assert writes == [b"abcd", b"xy"]
+        else:
+            with pytest.raises(GatewayError):
+                await asyncio.wait_for(drain, 1)
+            assert writes == [b"abcd"]
+        if kind in ("network", "cancel"):
+            with pytest.raises(GatewayError, match="^Nova input delivery failed$"):
+                await fatal
+        else:
+            assert not fatal.done()
+    finally:
+        await sender.aclose()
+
+
+async def test_writer_does_not_duplicate_or_accept_changed_windows_and_bounds_backpressure():
+    from speko_gateway._livekit_nova_input import NovaInput
+    from speko_gateway.client import GatewayError
+
+    fatal = asyncio.get_running_loop().create_future()
+    sender = NovaInput(lambda _: asyncio.Event().wait(), fatal, 4)
+    try:
+        sender.allow()
+        sender.capture(bytearray(b"abcd"), padded=False)
+        sender.capture(bytearray(b"abcdef"), padded=False)
+        with pytest.raises(GatewayError, match="window changed"):
+            sender.acknowledge(b"abce")
+        sender.acknowledge(b"abcd")
+        for _ in range(63):
+            sender.acknowledge(b"abcd")
+        with pytest.raises(GatewayError, match="writer unavailable"):
+            sender.acknowledge(b"abcd")
+    finally:
+        await sender.aclose()
+    assert not fatal.done()
+
+
+def timed_final(text, spans, *, stop=None, offset=0, scope="first"):
+    from speko_gateway._livekit_bridge import _speech_events
+    from speko_gateway.client import CanonicalEvent, NovaPosition
+
+    data = frame(text, spans, offset, offset + 1024)
+    label = f"voice-nova-q128-v1:{stop}" if stop is not None else None
+    if label:
+        data["commit_id"] = label
+    (event,) = _speech_events(
+        CanonicalEvent(
+            type=data.pop("type"),
+            data=data,
+            speaker_scope=scope,
+            nova_position=NovaPosition(1024, stop, offset),
+            nova_commit=label,
+        )
+    )
+    return event
+
+
+async def no_events():
+    for event in ():
+        yield event
+
+
+async def release(turns, event, *, prefix=(), ended=True):
+    gate = asyncio.get_running_loop().create_future()
+    gate.set_result(ended)
+    return await turns.release(gate, event, 1, prefix)
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_ack_words_belong_to_their_audio_and_only_a_sealed_turn_splits(resumed):
+    from speko_gateway._livekit_nova_turns import NovaTurns
+
+    turns = NovaTurns(no_events(), lambda *_: pytest.fail("unexpected correction"))
+    ack = timed_final("one two", [(24, 210), (224, 280)], stop=224)
+    ended, answer, tail = await release(turns, ack, ended=not resumed)
+    assert not tail and ended != resumed
+    assert answer.commit_id == ack.commit_id
+    if resumed:
+        assert answer is ack
+    else:
+        assert answer.text == "one" and answer.end_time == 0.210
+        nxt = await anext(turns)
+        assert (
+            nxt.text == "two"
+            and nxt.start_time == 0.224
+            and not nxt.commit_id
+            and not nxt.nova_commit
+        )
+    assert await anext(turns, None) is None
+    await turns.aclose()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "straddle",
+        "invalid",
+        "overlap",
+        "wordless",
+        "future",
+        "duplicate",
+        "speaker",
+        "missing",
+    ],
+)
+async def test_a_mixed_or_ambiguous_final_never_becomes_the_next_caller_turn(bad):
+    from dataclasses import replace
+
+    from speko_gateway._livekit_nova_turns import NovaTurns
+    from speko_gateway.client import GatewayError
+
+    event = timed_final("end new", [(170, 205), (250, 301)])
+    if bad == "straddle":
+        event = timed_final("straddles", [(220, 250)])
+    elif bad == "overlap":
+        event = timed_final("end new", [(170, 205), (200, 301)])
+    elif bad == "invalid":
+        event = timed_final("end new", [(170, 205), (False, 301)])
+    elif bad == "duplicate":
+        event = timed_final("again new", [(120, 205), (250, 301)])
+    elif bad == "wordless":
+        event = replace(event, word_times=())
+    elif bad == "future":
+        event = timed_final("end new", [(170, 205), (250, 1055)])
+    elif bad == "speaker":
+        event = replace(event, speaker_id="speaker")
+    else:
+        event = replace(event, canonical_text="end new elsewhere")
+
+    async def source():
+        yield event
+
+    turns = NovaTurns(source(), lambda *_: pytest.fail("unexpected correction"))
+    await release(turns, timed_final("one", [(10, 130)], stop=224))
+    with pytest.raises(GatewayError, match="Uncertain Nova transcript ownership"):
+        await anext(turns)
+    await turns.aclose()
+
+
+async def test_separate_socket_clocks_and_correction_owners_across_multiple_commits():
+    from speko_gateway._livekit_nova_turns import NovaTurns
+
+    corrections = []
+
+    async def source():
+        yield timed_final("a b c", [(100, 132), (325, 360), (501, 550)])
+        yield timed_final("new", [(505, 590)], scope="second", offset=500)
+        yield timed_final(
+            "tail next", [(650, 677), (740, 810)], scope="second", offset=500
+        )
+
+    turns = NovaTurns(
+        source(), lambda key, ev: corrections.append((key, ev.speaker_scope, ev.text))
+    )
+    first = timed_final("first", [(30, 90)], stop=224)
+    second = timed_final("second", [(228, 297)], stop=448)
+    await release(turns, first)
+    await release(turns, second)
+    assert (await anext(turns)).text == "c"
+    assert corrections == [
+        (first.commit_id, "first", "a"),
+        (second.commit_id, "first", "b"),
+    ]
+    head = await anext(turns)
+    assert head.text == "new"
+    changed = timed_final("after", [(604, 640)], stop=224, scope="second", offset=500)
+    await release(turns, changed, prefix=[head])
+    assert (await anext(turns)).text == "next"
+    assert corrections[-1] == (first.commit_id, "second", "tail")
+    await turns.aclose()
+
+
+async def test_a_stable_prefix_before_an_empty_ack_still_bounds_later_words():
+    from speko_gateway._livekit_nova_turns import NovaTurns
+    from speko_gateway.client import GatewayError
+
+    async def source():
+        yield timed_final("old", [(130, 190)])
+
+    turns = NovaTurns(source(), lambda *_: pytest.fail("overlapping correction"))
+    await release(
+        turns, timed_final("", [], stop=224), prefix=[timed_final("one", [(10, 140)])]
+    )
+    with pytest.raises(GatewayError):
+        await anext(turns)
+    await turns.aclose()
+
+
+async def test_resumed_turn_ends_with_a_regular_commit_and_still_owns_late_words():
+    from dataclasses import replace
+
+    from speko_gateway._livekit_nova_turns import NovaTurns
+
+    corrections = []
+
+    async def source():
+        yield timed_final("tail new", [(400, 425), (500, 550)])
+
+    turns = NovaTurns(source(), lambda key, ev: corrections.append((key, ev.text)))
+    first = timed_final("head", [(10, 130)], stop=224)
+    assert not (await release(turns, first, ended=False))[0]
+    boundary = "voice-nova-v1:2"
+    normal = replace(
+        timed_final("body", [(265, 355)], stop=448),
+        commit_id=boundary,
+        nova_commit=boundary,
+    )
+    assert await turns.release(None, normal, 1, [first]) == (True, normal, [])
+    assert (await anext(turns)).text == "new"
+    assert corrections == [(boundary, "tail")]
+    await turns.aclose()
+
+
+async def test_untimed_ack_covering_later_audio_never_assigns_the_next_word_to_the_old_turn():
+    from dataclasses import replace
+
+    from speko_gateway._livekit_nova_turns import NovaTurns
+    from speko_gateway.client import GatewayError
+
+    turns = NovaTurns(no_events(), lambda *_: pytest.fail("unexpected correction"))
+    ack = replace(
+        timed_final("one two", [(10, 130), (310, 380)], stop=224), word_times=()
+    )
+    with pytest.raises(GatewayError):
+        await release(turns, ack)
+    await turns.aclose()
+
+
+async def test_timed_ack_does_not_remove_uncertainty_from_an_untimed_prefix():
+    from dataclasses import replace
+
+    from speko_gateway._livekit_nova_turns import NovaTurns
+    from speko_gateway.client import GatewayError
+
+    async def source():
+        yield timed_final("tail", [(409, 427)])
+
+    turns = NovaTurns(source(), lambda *_: pytest.fail("unexpected correction"))
+    ack = timed_final("body", [(250, 355)], stop=448)
+    head = replace(timed_final("head", [(10, 130)]), word_times=())
+    await release(turns, ack, prefix=[head])
+    with pytest.raises(GatewayError):
+        await anext(turns)
+    await turns.aclose()

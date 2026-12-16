@@ -20,6 +20,8 @@ from ._livekit_bridge import LiveKitSpeechEvent, LiveKitSTTBridge, LiveKitSTTStr
 from ._livekit_native_input import NativeInputTimeline
 from ._livekit_native_speaker import NativeSpeechData
 from ._livekit_native_transcript import NativeFinalBatch, NativeTranscript
+from ._livekit_nova_input import NovaInput
+from ._livekit_nova_turns import NovaTurns
 from ._livekit_vad_audio import ProbabilityVAD, VADAudio
 from .client import GatewayError
 
@@ -236,6 +238,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._channels: int | None = None
         self._gateway_stream: LiveKitSTTStream | None = None
         self._receiver: asyncio.Task[None] | None = None
+        self._nova_input: NovaInput | None = None
         self._terminal: asyncio.Future[None] | None = None
         self._closing: asyncio.Task[None] | None = None
         self._vad_stream: vad.VADStream | None = None
@@ -462,6 +465,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._vad_onset_timer.cancel()
                 self._vad_onset_timer = None
             await utils.aio.cancel_and_wait(*tasks)
+            if self._nova_input is not None:
+                await self._nova_input.aclose()
             if work is not None:
                 await asyncio.gather(work, return_exceptions=True)
             if self._closing is not None:
@@ -553,6 +558,8 @@ class NativeSpeechStream(stt.RecognizeStream):
             delay = 2 * interval
             self._vad_idle_deadline = asyncio.get_running_loop().time() + delay
         assert self._vad_stream is not None
+        if self._nova_input is not None:
+            self._nova_input.capture(self._unprocessed, padded=bool(self._vad_audio.padding_pending))
         self._vad_stream.push_frame(frame)
 
     def _cancel_vad_tail(self) -> None:
@@ -653,16 +660,35 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._processed_samples += samples
                 boundary = None
                 if self._probability_vad is not None:
-                    boundary = self._probability_vad.observe(event, samples=samples, end=self._processed_samples, history=bytes(self._history), channels=self._channels)
+                    boundary = self._probability_vad.observe(event, samples=samples, end=self._processed_samples, history=self._history, channels=self._channels)
                     self._vad_speaking = self._probability_vad.speaking
                     self._vad_onset_pending = self._probability_vad.onset_pending
                 else:
                     self._vad_speaking = event.speaking
                     self._vad_onset_pending = not event.speaking and self._possible_onset(event)
                 self._bound_vad_onset(progress=samples > 0)
-                if self._gateway_stream is not None and real:
+                if self._nova_input is not None:
+                    self._nova_input.acknowledge(real)
+                    self._assigned_until = self._processed_samples
+                elif self._gateway_stream is not None and real:
                     await self._send_audio(real)
                     self._assigned_until = self._processed_samples
+                elif (
+                    self._gateway_stream is None
+                    and self._session_stream and not self._stt_turns
+                    and self._probability_vad is not None
+                    and not self._vad_speaking and not self._vad_onset_pending
+                    and boundary is None and real and real == raw
+                    and self._channels == 1 and self._sample_rate == 16_000
+                    and not self._input_finished
+                    and self._real_source(samples)
+                    and self._bridge.prepared_nova()
+                ):
+                    # Only a completed reservation can start a stream in silence.
+                    # Do not replay the pre-greeting history or start a second request.
+                    await self._open(real, prepared_start=self._processed_samples - samples)
+                    if self._gateway_stream is not None:
+                        self._assigned_until = self._processed_samples
                 if boundary is not None:
                     if boundary.type is vad.VADEventType.START_OF_SPEECH:
                         await self._vad_start(boundary)
@@ -670,6 +696,11 @@ class NativeSpeechStream(stt.RecognizeStream):
                         await self._vad_end(boundary)
                 elif samples and self._vad_speaking and self._probability_vad is not None:
                     await self._overlap_nova(self._probability_vad.silence_samples, unpadded_samples)
+                if self._nova_input is not None:
+                    # Only grant the next window once any commit for this one has
+                    # been sent. Capture may already have the next frame in hand.
+                    self._nova_input.allow()
+                    self._nova_input.capture(self._unprocessed, padded=bool(self._vad_audio.padding_pending))
                 self._reconsider_turn()
                 self._arm_vad_tail()
             elif self._probability_vad is None:
@@ -686,7 +717,9 @@ class NativeSpeechStream(stt.RecognizeStream):
             # No later utterance can arrive beyond this explicit input fence.
             if self._unprocessed:
                 real = self._vad_audio.acknowledge(bytes(self._unprocessed))
-                if real:
+                if self._nova_input is not None:
+                    self._nova_input.acknowledge(real)
+                elif real:
                     await self._send_audio(real)
                 samples = len(real) // (2 * self._channels)
                 self._processed_samples += samples
@@ -694,6 +727,10 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._available_samples -= samples
                 self._assigned_until = self._processed_samples
                 self._unprocessed.clear()
+            elif self._nova_input is not None:
+                self._nova_input.acknowledge(b"")
+            if self._nova_input is not None:
+                await asyncio.wait_for(self._nova_input.drain(), self._conn_options.timeout)
             await self._finish_turn(close=True)
         self._vad_finished = self._probability_vad is not None and not self._vad_audio.real_pending
         self._reconsider_turn()
@@ -826,12 +863,18 @@ class NativeSpeechStream(stt.RecognizeStream):
             else:
                 await self._gateway_stream.push_frame(self._frame(chunk))
 
-    async def _open(self, raw: bytes) -> None:
+    async def _open(self, raw: bytes, *, prepared_start: int | None = None) -> None:
         self._check_admission()
         if self._closing is not None:
             # One request at a time holds the session's STT slot: the
             # previous stream closes before the next one opens.
             await self._closing
+        prepared = None
+        if prepared_start is not None:
+            prepared = await self._bridge.take_prepared_nova(self._frame(raw))
+            if prepared is None:
+                return
+            self._request_start_sample = prepared_start
         # Provider labels belong to this physical request. A provider request
         # ID may be reused; generate an independent full-width namespace.
         self._speaker_scope = uuid.uuid4().hex
@@ -845,7 +888,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         # Cancellation after configure may already have spent admission even
         # when ready has not returned a stream object to this caller.
         self._admission_started = True
-        self._gateway_stream = await self._bridge.start(self._frame(raw))
+        self._gateway_stream = prepared if prepared is not None else await self._bridge.start(self._frame(raw))
         self._report_open(self._gateway_stream)
         await self._apply_turn_silence()
         if self._stt_turns and getattr(self._gateway_stream, "turn_events", False) is True:
@@ -861,10 +904,23 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._receive(self._gateway_stream), name="speko.native.stt.events"
         )
         await self._gateway_stream.push_frame(self._frame(raw))
+        if (
+            self._probability_vad is not None
+            and self._session_stream and not self._stt_turns
+            and self._channels == 1 and self._sample_rate == 16_000
+            and self._probability_vad.window_samples == 512
+            and getattr(self._gateway_stream, "parallel_nova", False) is True
+        ):
+            self._nova_input = NovaInput(self._send_audio, self._fatal, 2 * self._probability_vad.window_samples)
 
     async def _receive(self, stream: LiveKitSTTStream) -> None:
+        def correction(commit: str, event: LiveKitSpeechEvent) -> None:
+            self._check_admission()
+            stream.correct_nova(commit, event)
+
+        events = NovaTurns(stream.events(terminal=True).__aiter__(), correction)
         try:
-            async for event in stream.events(terminal=True):
+            async for event in events:
                 if event.type == "transcript.final":
                     self._final_chars += len(event.text)
                     if self._final_chars > 1 << 20:
@@ -887,6 +943,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                         # them at publication. Ordinary finals are judged as they arrive.
                         provisional = (
                             self._commit_release is not None and commit
+                            or events.positioned(event)
                             or getattr(self._open_parts[0], "nova_commit", None) and not commit
                         )
                         if _final_closes(event) and not getattr(event, "nova_prefix", False) and not provisional:
@@ -909,18 +966,34 @@ class NativeSpeechStream(stt.RecognizeStream):
                         and _final_closes(event)
                         and stream is self._gateway_stream
                     ):
-                        # The whole final that answers the outstanding commit has arrived: publish its turn before
-                        # reading the next frame, so a later final belongs to the next turn. Receipt is what the
-                        # connection timeout bounds; publication then waits on the app's drop_final deadline only.
+                        # Receipt answers the commit. Nova audio time, including a regular
+                        # commit after a resumed utterance, determines which words to publish.
                         published = self._commit_published
                         answer.set_result(None)
                         # Keep wire order. A resumed caller retains the filtered prefix for
                         # the next commit, without publishing a separate LiveKit turn.
                         release = self._commit_release
-                        if release is not None and not await asyncio.wait_for(release, self._conn_options.timeout):
-                            if published is not None and not published.done():
-                                published.set_result(None)
-                            continue
+                        if release is not None or events.positioned(event):
+                            ended, sealed, tail = await events.release(
+                                release, event, self._conn_options.timeout, self._finals[:-1]
+                            )
+                            if not ended:
+                                if published is not None and not published.done():
+                                    published.set_result(None)
+                                continue
+                            self._check_admission()
+                            stream.check_nova_owner()
+                            if sealed is not event:
+                                self._finals[-1] = sealed
+                                if self._drop_final is not None:
+                                    self._open_parts[-1] = sealed
+                            if tail:
+                                self._final_chars += sum(len(part.text) for part in tail)
+                                if self._final_chars > 1 << 20:
+                                    raise GatewayError("Native speech transcript exceeded its bound", retryable=False)
+                                self._finals.extend(tail)
+                                if self._drop_final is not None:
+                                    self._open_parts.extend(tail)
                         self._publish_enter()
                         try:
                             await self._emit_turn(self._commit_end, continues=True)
@@ -973,6 +1046,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                     GatewayError("Native speech execution failed", retryable=False)
                 )
             raise
+        finally:
+            await events.aclose()
 
     def _emit(self, event: LiveKitSpeechEvent, kind: stt.SpeechEventType, batch: NativeFinalBatch | None = None, index: int = 0, capture_end: int | None = None) -> None:
         offset = Fraction(self._request_start_sample, self._sample_rate)
@@ -1258,6 +1333,9 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._reconsider_turn()
 
     def _nova_source_quiet(self) -> bool:
+        return self._real_source(self._sample_rate * _NOVA_QUIET_MS // 1000)
+
+    def _real_source(self, samples: int) -> bool:
         # Legacy LiveKit can inject flush PCM outside the detector padding
         # ledger. Require the whole suffix to fit one real source run. Newer
         # pipelines and manual streams can supply only the input PCM.
@@ -1268,7 +1346,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         return (
             run >= 0
             and not self._input_synthetic[run]
-            and self._input_positions[run] <= end - Fraction(_NOVA_QUIET_MS, 1000)
+            and self._input_positions[run] <= end - Fraction(samples, self._sample_rate)
             and end <= self._received_duration
         )
 
@@ -1302,6 +1380,8 @@ class NativeSpeechStream(stt.RecognizeStream):
     ) -> None:
         if getattr(stream, "commit_ids", False) is not True:
             raise GatewayError("Native session STT needs the relay's commit ids", retryable=False)
+        if self._nova_input is not None:
+            await asyncio.wait_for(self._nova_input.drain(), self._conn_options.timeout)
         loop = asyncio.get_running_loop()
         self._commit_answer, self._commit_published = loop.create_future(), loop.create_future()
         self._commit_end = speech_end
@@ -1399,6 +1479,8 @@ class NativeSpeechStream(stt.RecognizeStream):
             if not continues:
                 self._admission_started = False
             self._finals = await self._kept_finals()
+            if self._nova_input is not None and self._gateway_stream is not None:
+                self._gateway_stream.check_nova_owner()
         if self._session_stream and (self._provider_turns() or any(event.text.strip() for event in self._finals)):
             # A commit's empty answer only correlates the turn (with the provider's turns it is never one); left last, it would hide the words before it from
             # the canonical reconciliation that reads the batch's last member.

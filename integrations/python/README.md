@@ -222,7 +222,13 @@ relay stream at the first reply's text and sends each later reply as more
 utterances on it (`input.commit` per utterance). The relay renews the
 stream's lease itself.
 
-- The stream is reused while the options are unchanged. A change through
+- On a relay session with `release_after_reply: true`, synthesis shares
+  a place with generation and evaluation. The SDK closes the stream when
+  the reply releases it, after all its utterances. A barge-in still cancels
+  the current utterance. A replacement waits for actual speech text.
+  The next open joins the terminal drain. The router enforces the shared
+  limit even for clients that ignore the hint.
+- Other streams are reused while the options are unchanged. A change through
   `update_options` closes it and the next reply opens a new one.
 - A stream that the relay or the provider ended, or that failed while idle,
   is dropped and the next reply opens a new one. A reply that meets a failure
@@ -722,8 +728,24 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
 - The stream's close sends a last `input.commit` and `session.close`; when
   nothing was heard since the last turn, no turn is formed.
 - The connection is billed for every second it is open, not only speech.
-- Limit: a final the provider sends for a turn's audio after the commit's
-  answer joins the next turn.
+- With quiet coverage on mono 16 kHz PCM16, the SDK counts successful audio
+  writes under the commit lock. The owner preserves this physical clock
+  across socket changes. A confirmed local endpoint seals that interval,
+  including a regular commit after resumed speech. One reader can collect
+  additional finals during the existing VAD wait. It never extends the wait.
+  A split needs ordered, non-overlapping word times inside the sent audio
+  and an exact match to the canonical text. A whole new result can also
+  carry an unambiguous enclosing interval. A word crossing a sealed boundary
+  fails the stream. Late words for a published interval go to the owner's
+  `correct_nova` callback with the original socket and commit. They cannot
+  start another turn. Other providers retain wire order.
+- An owner can offer a funded, ready stream through `prepared_nova` and
+  `take_prepared_nova`. After a real quiet window the SDK may claim it
+  before speech. A miss leaves the onset path in charge. On streams with
+  `parallel_nova`, one bounded sender can write one full window ahead of
+  local detection. It checks the detector saw the same PCM and drains before
+  every commit. Queue overflow, a write failure or loss of ownership ends the
+  attempt. Detector padding never goes to recognition.
 
 The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
 

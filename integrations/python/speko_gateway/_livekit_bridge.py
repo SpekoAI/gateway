@@ -15,6 +15,7 @@ from ._voice import CredentialSource, execution_from_env
 from .client import (
     CanonicalEvent,
     GatewayError,
+    NovaPosition,
     SessionConfig,
 )
 from .relay_speech import RelaySpeechClient
@@ -52,6 +53,10 @@ class LiveKitSpeechEvent:
     # including each part of an attributed prefix. Other providers also use "interim".
     nova_commit: str | None = None
     nova_prefix: bool = False
+    nova_position: NovaPosition | None = None
+    nova_alignment_supplied: bool = False
+    # Text and timestamps are usable only as a complete ordered alignment.
+    word_times: tuple[tuple[int, int, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -88,7 +93,21 @@ class LiveKitSTTBridge:
         self._stt_options = stt_options
         self._auto_reconnect = auto_reconnect
 
-    async def start(self, frame: AudioFrameLike) -> LiveKitSTTStream:
+    def prepared_nova(self) -> bool:
+        """A positive hint may take a funded connection before speech.
+
+        The owner revalidates both request and authority in take_prepared_nova().
+        A miss, a pending lookup and an error are never early opens.
+        """
+        return (
+            (self._provider, self._model) == ("deepgram", "nova-3")
+            and not self._turn_events
+            and self._auto_reconnect is False
+            and getattr(self._client, "prepared_nova", False) is True
+            and callable(getattr(self._client, "take_prepared_nova", None))
+        )
+
+    def _config(self, frame: AudioFrameLike) -> SessionConfig:
         request: dict[str, Any] = {
             "provider": self._provider,
             "language": self._language,
@@ -98,6 +117,32 @@ class LiveKitSTTBridge:
             request["stt"] = self._stt_options
         if self._turn_events:
             request["turn_events"] = True
+        return SessionConfig(
+            kind="stt",
+            execution=execution_from_env(self._credential_source),
+            request=request,
+            media={
+                "encoding": "pcm_s16le",
+                "sample_rate_hz": frame.sample_rate,
+                "channels": frame.num_channels,
+            },
+            integration={
+                "name": "livekit-python",
+                "version": _INTEGRATION_VERSION,
+                "transport": "livekit-webrtc",
+            },
+        )
+
+    async def take_prepared_nova(self, frame: AudioFrameLike) -> LiveKitSTTStream | None:
+        # This call must never fall through to an ordinary open. A readiness
+        # hint can be invalidated by a lease deadline or a lost claim.
+        take = getattr(self._client, "take_prepared_nova", None)
+        if take is None:
+            return None
+        session = await take(self._config(frame))
+        return None if session is None else self._wrap(session)
+
+    async def start(self, frame: AudioFrameLike) -> LiveKitSTTStream:
         # Only a RelaySpeechClient takes the flag; other clients keep their
         # own signature.
         reconnect = (
@@ -105,24 +150,9 @@ class LiveKitSTTBridge:
             if isinstance(self._client, RelaySpeechClient)
             else {}
         )
-        session = await self._client.open(
-            SessionConfig(
-                kind="stt",
-                execution=execution_from_env(self._credential_source),
-                request=request,
-                media={
-                    "encoding": "pcm_s16le",
-                    "sample_rate_hz": frame.sample_rate,
-                    "channels": frame.num_channels,
-                },
-                integration={
-                    "name": "livekit-python",
-                    "version": _INTEGRATION_VERSION,
-                    "transport": "livekit-webrtc",
-                },
-            ),
-            **reconnect,
-        )
+        return self._wrap(await self._client.open(self._config(frame), **reconnect))
+
+    def _wrap(self, session: Any) -> LiveKitSTTStream:
         return LiveKitSTTStream(
             session,
             local_speakers=not isinstance(self._client, RelaySpeechClient),
@@ -192,6 +222,11 @@ class LiveKitTTSBridge:
 class LiveKitTTSStream:
     def __init__(self, session: SpeechSession) -> None:
         self._session = session
+
+    @property
+    def release_after_reply(self) -> bool:
+        """A prepared voice session shares the reply lane with generation."""
+        return self._session.metadata.get("release_after_reply") is True
 
     @property
     def session_id(self) -> str:
@@ -285,6 +320,10 @@ class LiveKitSTTStream:
         return self.commit_ids and getattr(self._session, "nova_flush_overlap", False) is True
 
     @property
+    def parallel_nova(self) -> bool:
+        return self.nova_flush_overlap and getattr(self._session, "parallel_nova", False) is True
+
+    @property
     def turn_events(self) -> bool:
         """True when the relay granted the provider's own end of turn (speech.ended)."""
         return self._session.metadata.get("turn_events") is True
@@ -334,6 +373,19 @@ class LiveKitSTTStream:
 
     async def flush(self) -> None:
         await self._session.commit_audio()
+
+    def check_nova_owner(self) -> None:
+        check = getattr(self._session, "check_nova_owner", None)
+        if check is not None:
+            check()
+
+    def correct_nova(self, commit: str, event: LiveKitSpeechEvent) -> None:
+        """Report late words separately. This path never publishes another turn."""
+        correct = getattr(self._session, "correct_nova", None)
+        if correct is not None:
+            correct(commit, event)
+        else:
+            _logger.info("Nova late final", extra={"words": len(event.word_times)})
 
     async def flush_quiet(self) -> None:
         """Forward an early Nova flush to an owner that supports the quiet marker."""
@@ -467,6 +519,31 @@ def _stream_error(event: CanonicalEvent) -> GatewayError:
     )
 
 
+def _word_times(data: dict[str, Any], position: NovaPosition | None) -> tuple[tuple[int, int, str], ...]:
+    if position is None or data.get("translation") or data.get("speaker"):
+        return ()
+    words = data.get("words")
+    if not isinstance(words, list) or not words or len(words) > 512:
+        return ()
+    result = []
+    lower = position.offset_ms
+    for word in words:
+        if not isinstance(word, dict) or word.get("speaker"):
+            return ()
+        start, end, text = word.get("start_ms"), word.get("end_ms"), word.get("text")
+        if (
+            type(start) is not int or type(end) is not int
+            or not lower <= start < end <= position.offset_ms + position.sent_ms
+            or not isinstance(text, str) or not text or text != text.strip()
+        ):
+            return ()
+        result.append((start, end, text))
+        lower = end
+    if " ".join(word[2] for word in result) != data.get("text"):
+        return ()
+    return tuple(result)
+
+
 def _speech_events(
     event: CanonicalEvent, *, local_speakers: bool = False
 ) -> tuple[LiveKitSpeechEvent, ...]:
@@ -478,8 +555,13 @@ def _speech_events(
     }:
         return ()
     data = event.data
+    position = getattr(event, "nova_position", None)
     mapped = LiveKitSpeechEvent(
         type=event.type,
+        nova_position=position,
+        nova_alignment_supplied=position is not None
+        and any(field in data for field in ("words", "segments", "audio_start_ms", "audio_end_ms")),
+        word_times=_word_times(data, position),
         text=str(data.get("text", "")),
         start_time=_milliseconds(data.get("audio_start_ms")),
         end_time=_milliseconds(data.get("audio_end_ms")),
