@@ -78,8 +78,9 @@ class NovaPosition:
     sent_ms: int
     commit_ms: int | None
     offset_ms: int = 0
-    # Whole milliseconds of bit-exact zero PCM immediately before a quiet
-    # commit, counted locally at send time. Never obtained from the relay.
+    # Whole milliseconds of bit-exact zero PCM immediately before the
+    # commit, counted locally at send time. The reader must separately
+    # prove the source was real input rather than detector padding.
     zero_tail_ms: int = 0
 
 

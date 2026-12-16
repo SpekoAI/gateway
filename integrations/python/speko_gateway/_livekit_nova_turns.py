@@ -26,19 +26,55 @@ class _QuietEnd:
     end_ms: int
 
     @staticmethod
-    def from_ack(ack: LiveKitSpeechEvent, seal: int) -> _QuietEnd | None:
+    def from_ack(
+        ack: LiveKitSpeechEvent,
+        seal: int,
+        prefix: Sequence[LiveKitSpeechEvent],
+        resumed_quiet: bool,
+    ) -> _QuietEnd | None:
         pos = ack.nova_position
         profile, _, sequence = ack.commit_id.partition(":")
         if (
             pos is None
             or ack.nova_window is None
-            or profile not in _QUIET_IDS
+            or ack.text != ack.canonical_text
             or not sequence.isascii()
             or not sequence.isdecimal()
             or len(sequence) > 20
             or sequence.startswith("0")
             or not 0 < seal - ack.nova_window[1] <= pos.zero_tail_ms <= _NOVA_QUIET_MS
         ):
+            return None
+        if prefix:
+            # A resumed turn retains exactly one provisional result. The
+            # ordinary, timed follow-up must continue that whole result at
+            # the same sample. A partial, changed or skipped prefix cannot
+            # vouch for the start of a subsequent turn.
+            if (
+                not resumed_quiet
+                or len(prefix) != 1
+                or profile != "voice-nova-timed-v1"
+                or int(sequence) < 2
+            ):
+                return None
+            profile = "voice-nova-timed-q128-v1"
+            first = prefix[0]
+            prior = first.nova_position
+            if (
+                not NovaTurns.positioned(first)
+                or first.type != "transcript.final"
+                or first.commit_id != f"{profile}:{int(sequence) - 1}"
+                or first.speaker_scope != ack.speaker_scope
+                or first.text != first.canonical_text
+                or first.nova_window is None
+                or prior is None
+                or prior.commit_ms is None
+                or prior.offset_ms != pos.offset_ms
+                or first.nova_window[1] != prior.offset_ms + prior.commit_ms
+                or first.nova_window[1] != ack.nova_window[0]
+            ):
+                return None
+        elif profile not in _QUIET_IDS:
             return None
         return _QuietEnd(
             f"{profile}:{int(sequence) + 1}", pos.offset_ms, ack.nova_window[1]
@@ -246,6 +282,8 @@ class NovaTurns:
         ack: LiveKitSpeechEvent,
         timeout: float,
         prefix: Sequence[LiveKitSpeechEvent] = (),
+        *,
+        resumed_quiet: bool = False,
     ) -> tuple[bool, LiveKitSpeechEvent, list[LiveKitSpeechEvent]]:
         if not self.positioned(ack):
             ended = gate is None or await asyncio.wait_for(gate, timeout)
@@ -359,7 +397,7 @@ class NovaTurns:
             if part.word_times[-1][1] > end or (part.word_times[0][0] < last):
                 raise _uncertain()
             last = part.word_times[-1][1]
-        quiet = None if prefix else _QuietEnd.from_ack(ack, end)
+        quiet = _QuietEnd.from_ack(ack, end, prefix, resumed_quiet)
         self._closed.append(
             _Turn(scope, ack.commit_id, end, last if all_timed else None, quiet)
         )

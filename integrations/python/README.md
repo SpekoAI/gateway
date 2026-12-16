@@ -765,6 +765,11 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   Every overlapping millisecond must be bit-exact zero PCM in the preceding
   128 ms of unpadded input. This check uses the writer's snapshot and never
   advances the endpoint or changes the relay's 96 ms early-answer limit.
+  After a pause, the ordinary timed follow-up can supply the same proof
+  locally. It needs 128 ms of unpadded quiet at the confirmed endpoint.
+  Exactly one retained provisional segment must end at its own commit,
+  where the follow-up begins. All three segments must have consecutive
+  IDs on the same clock. The third must be a confirmed quiet commit.
   A word crossing a sealed boundary
   fails the stream. Late words for a published interval go to the owner's
   `correct_nova` callback with the original socket and commit. They cannot

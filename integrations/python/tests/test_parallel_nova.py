@@ -889,3 +889,215 @@ async def test_silent_tail_cannot_rescue_ambiguous_finals(bad):
     with pytest.raises(GatewayError, match="Uncertain Nova transcript ownership"):
         await anext(turns)
     await turns.aclose()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing source",
+        "not enough zeros",
+        "skipped",
+        "other socket",
+        "unconfirmed",
+        "different offset",
+        "changed prefix",
+        "words",
+        "gap",
+        "short prefix",
+        "extra prefix",
+        "no prefix",
+        "ordinary next",
+    ],
+)
+async def test_quiet_overlap_after_a_resumed_utterance_needs_all_three_windows(fault):
+    from dataclasses import replace
+
+    from speko_gateway import GatewayError
+    from speko_gateway._livekit_bridge import _speech_events
+    from speko_gateway._livekit_nova_turns import NovaTurns
+    from speko_gateway.client import CanonicalEvent, NovaPosition
+
+    def segment(index, text, start, end, stop, *, quiet=True, zeros=0):
+        profile = "voice-nova-timed-q128-v1" if quiet else "voice-nova-timed-v1"
+        key = f"{profile}:{index}"
+        data = {
+            "text": text,
+            "commit_id": key,
+            "segments": [{"start_ms": start, "end_ms": end, "text": text}],
+            "audio_start_ms": start,
+            "audio_end_ms": end,
+        }
+        if index == 2 and fault == "words":
+            data["words"] = []
+        (event,) = _speech_events(
+            CanonicalEvent(
+                type="transcript.final",
+                data=data,
+                speaker_scope="one",
+                nova_commit=key,
+                nova_position=NovaPosition(stop + 320, stop, zero_tail_ms=zeros),
+            )
+        )
+        return event
+
+    first = segment(2, "one", 2176, 4352, 4352)
+    if fault == "skipped":
+        first = segment(1, "one", 2176, 4352, 4352)
+    elif fault == "other socket":
+        first = replace(first, speaker_scope="other")
+    elif fault == "unconfirmed":
+        first = replace(first, nova_commit=None)
+    elif fault == "different offset":
+        first = replace(first, nova_position=NovaPosition(4672, 4342, offset_ms=10))
+    elif fault == "changed prefix":
+        first = replace(first, text="changed")
+    elif fault == "short prefix":
+        first = segment(2, "one", 2176, 4352, 4384)
+    ack = segment(
+        3,
+        "two",
+        4353 if fault == "gap" else 4352,
+        5440,
+        5568,
+        quiet=False,
+        zeros=127 if fault == "not enough zeros" else 128,
+    )
+    new = segment(4, "new", 5440, 8160, 8160, quiet=fault != "ordinary next")
+
+    async def source():
+        yield new
+
+    turns = NovaTurns(source(), lambda *_: pytest.fail("unexpected correction"))
+    try:
+        assert not (await release(turns, first, ended=False))[0]
+        prefix = [first]
+        if fault == "extra prefix":
+            prefix.append(first)
+        if fault == "no prefix":
+            prefix.clear()
+        assert await turns.release(
+            None, ack, 1, prefix, resumed_quiet=fault != "missing source"
+        ) == (True, ack, [])
+        if fault is None:
+            assert await anext(turns) is new
+        else:
+            with pytest.raises(
+                GatewayError, match="Uncertain Nova transcript ownership"
+            ):
+                await anext(turns)
+    finally:
+        await turns.aclose()
+
+
+async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_overlap():
+    """Exercise detection, ordered PCM, the actual writer and two publications."""
+    got = bytearray()
+    commits = []
+    windows = [(0, 224, "one"), (224, 448, "two"), (448, 800, "new")]
+
+    async def handler(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json(
+            {
+                "type": "session.ready",
+                "request_id": "test",
+                "commit_ids": True,
+                "route": {
+                    "provider": "deepgram",
+                    "model": "nova-3",
+                    "region": "fixture",
+                },
+            }
+        )
+        async for message in ws:
+            if message.type == aiohttp.WSMsgType.BINARY:
+                got.extend(message.data)
+                continue
+            command = message.json()
+            if command["type"] == "session.close":
+                break
+            i = len(commits)
+            commits.append((command["commit_id"], len(got) // 32))
+            start, end, text = windows[i] if i < len(windows) else (0, 0, "")
+            await ws.send_json(
+                {
+                    "type": "transcript.final",
+                    "text": text,
+                    "commit_id": command["commit_id"],
+                    "segments": [{"text": text, "start_ms": start, "end_ms": end}]
+                    if text
+                    else [],
+                }
+            )
+        await ws.send_json({"type": "session.closed", "usage": {}})
+        await ws.close()
+        return ws
+
+    class Owner(RelaySpeechClient):
+        async def open(self, *args, **kwargs):
+            stream = await super().open(
+                *args, nova_commit_coverage=True, nova_quiet_coverage=True, **kwargs
+            )
+            stream.nova_flush_overlap = stream.parallel_nova = True
+            return stream
+
+    vad = owned_probability_vad(
+        "inference",
+        min_speech_duration=0.02,
+        min_silence_duration=0.25,
+        prefix_padding_duration=0,
+    )
+    async with peer(handler) as origin:
+        owner = Owner(
+            api_key="sk_speko_agent_fixture",
+            session_id=str(uuid.uuid4()),
+            base_url=origin,
+        )
+        model = STT(
+            owner,
+            provider="deepgram",
+            model="nova-3",
+            credential_source="managed",
+            turn_vad=vad,
+            auto_reconnect=False,
+            session_stream=True,
+        )
+        stream = model.stream(manual_turns=True)
+        sent = bytearray()
+        published = []
+        words = []
+        try:
+            for voiced, count in [
+                (True, 3),
+                (False, 5),
+                (True, 2),
+                (False, 8),
+                (True, 3),
+                (False, 8),
+            ]:
+                data = (b"\xff\x0f" if voiced else b"\x00\x00") * 512
+                for _ in range(count):
+                    sent.extend(data)
+                    stream.push_frame(rtc.AudioFrame(data, 16000, 1, 512))
+            stream.end_input()
+            async with asyncio.timeout(5):
+                async for event in stream:
+                    if event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                        words.append(event.alternatives[0].text)
+                    elif event.type == stt.SpeechEventType.END_OF_SPEECH:
+                        published.append(" ".join(words))
+                        words.clear()
+        finally:
+            await stream.aclose()
+            await model.aclose()
+            await owner.aclose()
+        assert got == sent
+        assert commits[:3] == [
+            ("voice-nova-timed-q128-v1:1", 224),
+            ("voice-nova-timed-v1:2", 576),
+            ("voice-nova-timed-q128-v1:3", 800),
+        ]
+        assert published == ["one two", "new"] and not words

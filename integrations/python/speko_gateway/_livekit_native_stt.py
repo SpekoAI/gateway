@@ -294,6 +294,8 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._commit_answer: asyncio.Future[None] | None = None
         self._commit_published: asyncio.Future[None] | None = None
         self._commit_end: int | None = None
+        self._unpadded_samples = 0
+        self._resumed_quiet = False
         # An early Nova commit only finalizes audio. The local detector still decides whether
         # its answer ends this turn or belongs to the prefix of a continuing utterance.
         self._commit_release: asyncio.Future[bool] | None = None
@@ -632,7 +634,7 @@ class NativeSpeechStream(stt.RecognizeStream):
 
     async def _consume_vad(self) -> None:
         assert self._vad_stream is not None
-        unpadded_samples = 0
+        self._unpadded_samples = 0
         async for event in self._vad_stream:
             if event.samples_index < self._last_vad_index:
                 raise GatewayError(
@@ -653,7 +655,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                 real = self._vad_audio.acknowledge(raw)
                 samples = len(real) // (2 * self._channels)
                 # Never mark silence inferred from a window containing detector padding.
-                unpadded_samples = unpadded_samples + samples if len(real) == len(raw) else 0
+                self._unpadded_samples = self._unpadded_samples + samples if len(real) == len(raw) else 0
                 self._queued_samples -= samples
                 self._available_samples -= samples
                 self._history.extend(real)
@@ -697,7 +699,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                     else:
                         await self._vad_end(boundary)
                 elif samples and self._vad_speaking and self._probability_vad is not None:
-                    await self._overlap_nova(self._probability_vad.silence_samples, unpadded_samples)
+                    await self._overlap_nova(self._probability_vad.silence_samples)
                 if self._nova_input is not None:
                     # Only grant the next window once any commit for this one has
                     # been sent. Capture may already have the next frame in hand.
@@ -978,7 +980,8 @@ class NativeSpeechStream(stt.RecognizeStream):
                         release = self._commit_release
                         if release is not None or events.positioned(event):
                             ended, sealed, tail = await events.release(
-                                release, event, self._conn_options.timeout, self._finals[:-1]
+                                release, event, self._conn_options.timeout, self._finals[:-1],
+                                resumed_quiet=self._resumed_quiet,
                             )
                             if not ended:
                                 if published is not None and not published.done():
@@ -1353,7 +1356,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             and end <= self._received_duration
         )
 
-    async def _overlap_nova(self, silence: int, unpadded_samples: int) -> None:
+    async def _overlap_nova(self, silence: int) -> None:
         """Start at most one flush per local speech interval, with no extra audio or admission."""
         if self._commit_release is not None:
             if not silence and not self._commit_release.done():
@@ -1375,11 +1378,12 @@ class NativeSpeechStream(stt.RecognizeStream):
         loop = asyncio.get_running_loop()
         self._commit_release = loop.create_future()
         self._overlap_started = loop.time()
-        quiet = unpadded_samples * 1000 >= required and self._nova_source_quiet()
+        quiet = self._unpadded_samples * 1000 >= required and self._nova_source_quiet()
         await self._begin_commit(stream, self._processed_samples - silence, quiet=quiet)
 
     async def _begin_commit(
-        self, stream: LiveKitSTTStream, speech_end: int | None, *, quiet: bool = False
+        self, stream: LiveKitSTTStream, speech_end: int | None, *, quiet: bool = False,
+        resumed: bool = False,
     ) -> None:
         if getattr(stream, "commit_ids", False) is not True:
             raise GatewayError("Native session STT needs the relay's commit ids", retryable=False)
@@ -1399,6 +1403,14 @@ class NativeSpeechStream(stt.RecognizeStream):
             flushing = loop.time()
         self._commit_answer, self._commit_published = loop.create_future(), loop.create_future()
         self._commit_end = speech_end
+        # Keep the follow-up an ordinary commit. This local source check
+        # can only qualify an exact-zero interval verified by the writer.
+        self._resumed_quiet = (
+            resumed and self._nova_input is not None and speech_end is not None
+            and min(self._unpadded_samples, self._processed_samples - speech_end) * 1000
+            >= self._sample_rate * _NOVA_QUIET_MS
+            and self._nova_source_quiet()
+        )
         if self._commit_release is not None:
             flush = getattr(stream, "flush_quiet", stream.flush) if quiet else stream.flush
             await asyncio.wait_for(flush(), self._conn_options.timeout)
@@ -1442,6 +1454,7 @@ class NativeSpeechStream(stt.RecognizeStream):
     async def _finish_turn(self, speech_end: int | None = None, *, close: bool = False) -> None:
         assert self._gateway_stream is not None and self._receiver is not None
         stream, receiver = self._gateway_stream, self._receiver
+        resumed = False
         if self._commit_release is not None:
             # Only silence followed the flush if the final VAD endpoint is unchanged.
             release = self._commit_release
@@ -1458,9 +1471,10 @@ class NativeSpeechStream(stt.RecognizeStream):
             if release.result():
                 self._reconsider_turn()
                 return
+            resumed = True
         if self._session_stream and not close:
             # The request stays open for the next turn.
-            await self._begin_commit(stream, speech_end)
+            await self._begin_commit(stream, speech_end, resumed=resumed)
             await self._await_commit(receiver)
             self._reconsider_turn()
             return

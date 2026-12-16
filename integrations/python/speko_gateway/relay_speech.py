@@ -859,10 +859,15 @@ class RelaySpeechSession:
         value["commit_id"] = key = f"{prefix}{self._commit_seq}"
         if self._nova_positions:
             if self._written_bytes % 32 == 0:
-                quiet = not self._commits and prefix.endswith("q128-v1:")
+                # A timed follow-up to resumed speech uses the ordinary
+                # wire marker. Snapshot its bytes too. Only the detector
+                # can establish that they came from unpadded input.
+                snapshot = not self._commits and (
+                    prefix.endswith("q128-v1:") or prefix == "voice-nova-timed-v1:"
+                )
                 self._nova_boundaries[key] = (
                     self._written_bytes // 32,
-                    self._zero_tail_bytes // 32 if quiet else 0,
+                    self._zero_tail_bytes // 32 if snapshot else 0,
                 )
             self._zero_tail_bytes = 0
         self._commits[key] = self._commit_sent_at
@@ -877,7 +882,6 @@ class RelaySpeechSession:
                 await self._websocket.send_bytes(value)
                 if self._nova_positions:
                     self._written_bytes += len(value)
-                    # Only a q128 commit can vouch for unpadded input.
                     # Count bytes across packet boundaries without retaining PCM.
                     limit = _NOVA_QUIET_MS * 32
                     tail = value[-limit:]
