@@ -796,3 +796,96 @@ func TestManagedSessionsDialTheRouterOnASpekoRelayRoute(t *testing.T) {
 		t.Fatalf("router accepted on provider-direct: %v", err)
 	}
 }
+
+// resiaRequest is liveRequest for Resia Fullplex with a Responses backend.
+func resiaRequest(endpoint string, serviceTier string) runtimepkg.AdapterRequest {
+	request := liveRequest(endpoint, 24_000)
+	request.Plan.Route.Provider = ProviderResia
+	request.Plan.Route.Model = "resia-fullplex-1"
+	request.Options.S2S.Live = &protocol.LiveOptions{Delegation: &protocol.LiveDelegation{
+		Type:      protocol.LiveDelegationResponses,
+		Responses: &protocol.LiveResponsesConfig{Model: "gpt-5.6-luna", Instructions: "Book the table.", ServiceTier: serviceTier},
+	}}
+	return request
+}
+
+func TestResiaSessionStartSendsNoVoiceAndStoreFalse(t *testing.T) {
+	t.Parallel()
+	fake := newFakeLive(t, sessionsPath)
+	adapter, err := New(Config{Provider: ProviderResia, AllowedEndpointHosts: []string{fake.host()}, AllowInsecureEndpoint: true, SetupTimeout: 2 * time.Second, CloseDrainTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := adapter.Open(ctx, resiaRequest(fake.endpoint(), ""))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer stream.Close(context.Background())
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.start["model"] != "resia-fullplex-1" {
+		t.Fatalf("model = %#v", fake.start["model"])
+	}
+	if store, ok := fake.start["store"].(bool); !ok || store {
+		t.Fatalf("store = %#v, want false", fake.start["store"])
+	}
+	audio := fake.start["audio"].(map[string]any)
+	if _, present := audio["output"]; present {
+		t.Fatalf("an empty voice must send no audio.output (Resia rejects OpenAI voice names): %#v", audio)
+	}
+	responses := fake.start["delegation"].(map[string]any)["responses"].(map[string]any)
+	if responses["model"] != "gpt-5.6-luna" {
+		t.Fatalf("delegation = %#v", fake.start["delegation"])
+	}
+	if got := fake.headers.Get("Authorization"); got != "Bearer sk-customer-key" {
+		t.Fatalf("authorization = %q", got)
+	}
+}
+
+func TestResiaVoiceIsSentWhenSet(t *testing.T) {
+	t.Parallel()
+	start := buildSessionStart(vendorProfiles[ProviderResia], "resia-fullplex-1", "cartesia:voice_1", 16_000, nil)
+	session := start["session"].(map[string]any)
+	if session["audio"].(map[string]any)["output"].(map[string]any)["voice"] != "cartesia:voice_1" {
+		t.Fatalf("session = %#v", session)
+	}
+}
+
+func TestResiaRefusesServiceTierAndOtherProviders(t *testing.T) {
+	t.Parallel()
+	adapter, err := New(Config{Provider: ProviderResia})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := adapter.Open(ctx, resiaRequest("wss://api.resia.ai/v1/live/sessions", "flex")); err == nil || !strings.Contains(err.Error(), "service_tier") {
+		t.Fatalf("service_tier accepted: %v", err)
+	}
+	openai := liveRequest("wss://api.openai.com/v1/live/sessions", 24_000)
+	if _, err := adapter.Open(ctx, openai); err == nil || !strings.Contains(err.Error(), "cannot open provider") {
+		t.Fatalf("openai route accepted by the resia adapter: %v", err)
+	}
+	request := resiaRequest("wss://api.openai.com/v1/live/sessions", "")
+	if _, err := adapter.Open(ctx, request); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("openai host accepted for resia: %v", err)
+	}
+	if _, err := New(Config{Provider: "fish"}); err == nil {
+		t.Fatal("unknown provider profile accepted")
+	}
+}
+
+func TestOpenAIProfileIsUnchanged(t *testing.T) {
+	t.Parallel()
+	start := BuildSessionStart("gpt-live-1", "marin", 24_000, &protocol.S2SOptions{Live: &protocol.LiveOptions{Delegation: &protocol.LiveDelegation{
+		Type: protocol.LiveDelegationResponses, Responses: &protocol.LiveResponsesConfig{Model: "gpt-5.6-luna", ServiceTier: "flex"},
+	}}})
+	session := start["session"].(map[string]any)
+	if _, present := session["store"]; present {
+		t.Fatalf("openai session must not carry store: %#v", session)
+	}
+	if session["delegation"].(map[string]any)["responses"].(map[string]any)["service_tier"] != "flex" {
+		t.Fatalf("service_tier dropped for openai: %#v", session["delegation"])
+	}
+}

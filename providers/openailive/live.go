@@ -3,6 +3,14 @@
 // and delegates reasoning to a backend (the caller's own application, or a
 // Responses model it is configured with).
 //
+// Resia Fullplex (resia-fullplex-1, docs.resia.ai/live/sessions, read
+// 2026-12-17) serves the same Live wire on wss://api.resia.ai/v1/live/sessions,
+// so the same adapter serves it under the "resia" provider profile. The
+// profile changes only what the vendor requires: its own host, no OpenAI
+// voice name (Resia voices are cartesia:<id> or fish:<id>; an absent voice is
+// Resia's default), store:false (Resia keeps a recording unless told not to),
+// and no service_tier (Resia refuses it).
+//
 // The Live protocol is deliberately implemented apart from the Realtime
 // adapter (providers/openairealtime): it connects to
 // wss://api.openai.com/v1/live/sessions with no query parameters, opens with a
@@ -56,7 +64,6 @@ const (
 	// DefaultModel is the only GPT-Live model at launch.
 	DefaultModel = "gpt-live-1"
 
-	officialHost = "api.openai.com"
 	sessionsPath = "/v1/live/sessions"
 	// relayPath is the Speko Router route that speaks this protocol.
 	relayPath = "/v1/live"
@@ -71,12 +78,41 @@ const (
 	startEventID             = "speko_session_start"
 )
 
+// ProviderOpenAI and ProviderResia name the vendor profiles the adapter can
+// serve. An empty Config.Provider selects ProviderOpenAI.
+const (
+	ProviderOpenAI = "openai"
+	ProviderResia  = "resia"
+)
+
+// vendorProfile holds what differs between vendors on the same Live wire.
+type vendorProfile struct {
+	host string
+	// defaultVoice fills an empty voice. Empty means the voice is not sent,
+	// so the vendor uses its own default.
+	defaultVoice string
+	// storeFalse sends session.store=false. Resia saves a recording when
+	// store is absent; OpenAI does not.
+	storeFalse bool
+	// refusesServiceTier marks a vendor that rejects the Responses
+	// service_tier field.
+	refusesServiceTier bool
+}
+
+var vendorProfiles = map[string]vendorProfile{
+	ProviderOpenAI: {host: "api.openai.com", defaultVoice: DefaultVoice},
+	ProviderResia:  {host: "api.resia.ai", storeFalse: true, refusesServiceTier: true},
+}
+
 // SupportedSampleRates are the PCM16 rates the adapter accepts. Input and
 // output share one format, as in the vendor protocol.
 var SupportedSampleRates = []int{16_000, 24_000}
 
 // Config configures the adapter.
 type Config struct {
+	// Provider selects the vendor profile: ProviderOpenAI (the default when
+	// empty) or ProviderResia.
+	Provider        string
 	HTTPClient      *http.Client
 	EventBuffer     int
 	MaxMessageBytes int64
@@ -105,6 +141,8 @@ type Config struct {
 
 // Adapter implements runtime.Adapter for gpt-live-1.
 type Adapter struct {
+	provider          string
+	profile           vendorProfile
 	httpClient        *http.Client
 	eventBuffer       int
 	maxMessageBytes   int64
@@ -118,6 +156,13 @@ type Adapter struct {
 
 // New constructs the adapter.
 func New(config Config) (*Adapter, error) {
+	if config.Provider == "" {
+		config.Provider = ProviderOpenAI
+	}
+	profile, ok := vendorProfiles[config.Provider]
+	if !ok {
+		return nil, fmt.Errorf("openai live: unsupported provider %q", config.Provider)
+	}
 	if config.EventBuffer == 0 {
 		config.EventBuffer = defaultEventBuffer
 	}
@@ -133,7 +178,7 @@ func New(config Config) (*Adapter, error) {
 	if config.EventBuffer < 1 || config.MaxMessageBytes < 1 || config.SetupTimeout <= 0 || config.CloseDrainTimeout <= 0 {
 		return nil, errors.New("openai live: event buffer, message bound, setup and drain timeouts must be positive")
 	}
-	hosts, err := hostSet(officialHost, config.AllowedEndpointHosts)
+	hosts, err := hostSet(profile.host, config.AllowedEndpointHosts)
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +187,7 @@ func New(config Config) (*Adapter, error) {
 		return nil, err
 	}
 	return &Adapter{
+		provider: config.Provider, profile: profile,
 		httpClient: config.HTTPClient, eventBuffer: config.EventBuffer, maxMessageBytes: config.MaxMessageBytes,
 		setupTimeout: config.SetupTimeout, closeDrainTimeout: config.CloseDrainTimeout,
 		hosts: hosts, relayHosts: relayHosts, allowInsecure: config.AllowInsecureEndpoint, nativeEvents: config.NativeEvents,
@@ -174,8 +220,8 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		return nil, fmt.Errorf("openai live supports speech-to-speech sessions, got %q", request.Kind)
 	}
 	route := request.Plan.Route
-	if route.Provider != "openai" {
-		return nil, fmt.Errorf("openai live adapter cannot open provider %q", route.Provider)
+	if route.Provider != a.provider {
+		return nil, fmt.Errorf("%s live adapter cannot open provider %q", a.provider, route.Provider)
 	}
 	if route.Transport != protocol.TransportWebSocket {
 		return nil, fmt.Errorf("openai live requires websocket transport, got %q", route.Transport)
@@ -207,6 +253,15 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 	if request.Options.S2S.Live != nil {
 		if err := request.Options.S2S.Live.Validate(); err != nil {
 			return nil, fmt.Errorf("openai live options: %w", err)
+		}
+		if a.profile.refusesServiceTier {
+			if delegation := request.Options.S2S.Live.Delegation; delegation != nil && delegation.Responses != nil && delegation.Responses.ServiceTier != "" {
+				return nil, &runtimepkg.ProviderError{
+					Code:    "unsupported_option",
+					Message: fmt.Sprintf("%s live does not accept delegation.responses.service_tier", a.provider),
+					Hint:    "Remove service_tier from the Responses delegation settings.",
+				}
+			}
 		}
 	}
 	endpoint, viaRelay, err := a.parseEndpoint(route.Endpoint, request.Plan.Execution.ProviderRoute)
@@ -249,9 +304,9 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 	}
 	voice := strings.TrimSpace(request.Options.Voice)
 	if voice == "" {
-		voice = DefaultVoice
+		voice = a.profile.defaultVoice
 	}
-	start := BuildSessionStart(model, voice, request.Media.SampleRateHz, request.Options.S2S)
+	start := buildSessionStart(a.profile, model, voice, request.Media.SampleRateHz, request.Options.S2S)
 	if err := stream.writeJSON(ctx, start); err != nil {
 		_ = stream.abort()
 		return nil, err
@@ -335,12 +390,19 @@ func (a *Adapter) parseEndpoint(raw string, providerRoute protocol.ProviderRoute
 // options. Voice instructions ride session.instructions; backend
 // instructions ride delegation.responses.instructions and are never merged.
 func BuildSessionStart(model, voice string, sampleRateHz int, options *protocol.S2SOptions) map[string]any {
-	session := map[string]any{
-		"model": model,
-		"audio": map[string]any{
-			"format": map[string]any{"type": "audio/pcm", "rate": sampleRateHz},
-			"output": map[string]any{"voice": voice},
-		},
+	return buildSessionStart(vendorProfiles[ProviderOpenAI], model, voice, sampleRateHz, options)
+}
+
+// buildSessionStart is BuildSessionStart for one vendor profile. An empty
+// voice sends no audio.output, so the vendor selects its default voice.
+func buildSessionStart(profile vendorProfile, model, voice string, sampleRateHz int, options *protocol.S2SOptions) map[string]any {
+	audio := map[string]any{"format": map[string]any{"type": "audio/pcm", "rate": sampleRateHz}}
+	if voice != "" {
+		audio["output"] = map[string]any{"voice": voice}
+	}
+	session := map[string]any{"model": model, "audio": audio}
+	if profile.storeFalse {
+		session["store"] = false
 	}
 	var live *protocol.LiveOptions
 	if options != nil {
@@ -386,7 +448,7 @@ func BuildSessionStart(model, voice string, sampleRateHz int, options *protocol.
 		if backend.MaxOutputTokens > 0 {
 			responses["max_output_tokens"] = backend.MaxOutputTokens
 		}
-		if backend.ServiceTier != "" {
+		if backend.ServiceTier != "" && !profile.refusesServiceTier {
 			responses["service_tier"] = backend.ServiceTier
 		}
 		if len(backend.Reasoning) > 0 {
