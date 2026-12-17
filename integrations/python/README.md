@@ -265,13 +265,23 @@ stream's lease itself.
   with that reply. The SDK checks the owner's predicate and settings before
   and after admission and sends no text.
   An unused stream retains the same 15-second idle limit.
+- For an adopted model reply with independent speech capacity, use
+  `TTS.prepare_reply(current, owner=token)` with the same owner binding.
+  It can prepare the first stream before the speech guards release text.
+  It can also request a separate admission while a single interrupted
+  stream drains its final report. Both `input.cancel` and `session.close`
+  must have been sent. The old reader has no output sink. Its grant and
+  its usage report remain separate. Paired streams and ordinary opens
+  still wait for closure. Duplicate in-flight requests for the same
+  owner do not repeat the admission.
 - Only the preparing reply receives a failed open. Another reply can speak
   while the first is still current without consuming that failure. An
   explicit `concurrency_exhausted` refusal without a request ID allows
   the normal open on first text. An uncertain opening is never retried.
-- A stream holds the organization's TTS slot until it has closed, so the
-  stream that replaces it opens only after that: after an interruption, an
-  idle close, an option change and at the character limit.
+- A stream holds its TTS slot until it closes. Ordinary replacements wait
+  for that slot after interruption, an idle close, an option change or
+  rotation at the character limit. Only the separate admission requested
+  by `prepare_reply` can overlap a cancelled stream's terminal report.
 - Whitespace alone is sent only with the text that follows it. A reply's
   trailing whitespace is not sent.
 - A closing stream waits up to 2 seconds in all for the relay's terminal

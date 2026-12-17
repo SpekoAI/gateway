@@ -51,6 +51,7 @@ class Relay:
         self.silent_start = silent_start
         self.sockets: list[web.WebSocketResponse] = []
         self.first_audio = asyncio.Event()
+        self.first_close_gate: asyncio.Event | None = None
 
     async def handle(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
@@ -131,6 +132,8 @@ class Relay:
                 if self.kill_idle_after:
                     killer = asyncio.create_task(kill())
             elif control["type"] == "session.close" and not self.ignore_close:
+                if index == 0 and self.first_close_gate is not None:
+                    await self.first_close_gate.wait()
                 if self.one_slot:
                     # The slot is held until the provider has closed.
                     await asyncio.sleep(0.05)
@@ -449,6 +452,161 @@ async def test_the_stream_rotates_before_exceeding_its_character_limit() -> None
         await speak(model, "hello there")
         await until(lambda: relay.closed[0])
         assert relay.connections == 2
+
+
+async def test_live_reply_prepares_the_first_stream_without_sending_text() -> None:
+    relay = Relay()
+    async with model_on(relay) as model:
+        owner = object()
+        model.prepare_reply(lambda: False, owner=owner)
+        assert model._native._preparing is None
+        model.prepare_reply(lambda: True, owner=owner)
+        await until(lambda: model._native._conn is not None)
+        assert relay.controls == [[]]
+        assert model._native._conn.idle_timer is not None
+        model.prepare_reply(lambda: True, owner=owner)
+        assert model._native._preparing is None
+        with bind_tts_reply(owner):
+            assert PCM["one"] in await speak(model)
+        assert relay.connections == 1
+
+
+@pytest.mark.parametrize("one_slot", [True, False])
+async def test_live_reply_can_overlap_a_cancelled_streams_terminal_report(
+    one_slot: bool,
+) -> None:
+    relay = Relay(hold_first=True, one_slot=one_slot)
+    relay.first_close_gate = asyncio.Event()
+    async with model_on(relay) as model:
+        await interrupt(model, relay, heard=True)
+        native = model._native
+        await until(lambda: "session.close" in relay.controls[0])
+        assert relay.controls[0][-2:] == ["input.cancel", "session.close"]
+        owner = object()
+        try:
+            model.prepare_reply(lambda: True, owner=owner)
+            await until(lambda: native._preparing is None)
+            assert not relay.closed[0] and native._closing
+            if one_slot:
+                # The admission was definitively refused. The ordinary open
+                # must wait for the first close before asking once more.
+                assert relay.refused == 1 and relay.connections == 1
+                assert native._conn is None and not native._failures
+            else:
+                assert relay.active == 2 and relay.controls[1] == []
+            with bind_tts_reply(owner):
+                audio = asyncio.create_task(speak(model))
+            if one_slot:
+                await asyncio.sleep(0.02)
+                assert relay.refused == 1 and not audio.done()
+            else:
+                assert PCM["two"] in await asyncio.wait_for(audio, 1)
+                assert not relay.closed[0]
+        finally:
+            relay.first_close_gate.set()
+        assert PCM["two"] in await audio
+        await until(lambda: relay.closed[0] and not native._closing)
+        assert relay.connections == 2
+        assert relay.refused == int(one_slot)
+        assert "input.cancel" not in relay.controls[1]
+
+
+async def test_repeated_live_preparation_never_replays_an_uncertain_open(
+    monkeypatch,
+) -> None:
+    from speko_gateway.client import GatewayError
+
+    relay = Relay()
+    async with model_on(relay) as model:
+        native = model._native
+        started, finish = asyncio.Event(), asyncio.Event()
+        attempts = 0
+
+        async def unknown(options):
+            nonlocal attempts
+            attempts += 1
+            started.set()
+            await finish.wait()
+            raise GatewayError("uncertain", code="lost_handshake", retryable=True)
+
+        monkeypatch.setattr(native, "_admit", unknown)
+        owner = object()
+        model.prepare_reply(lambda: True, owner=owner)
+        await asyncio.wait_for(started.wait(), 1)
+        model.prepare_reply(lambda: True, owner=owner)
+        finish.set()
+        await until(lambda: native._preparing is None)
+        model.prepare_reply(lambda: True, owner=owner)
+        with pytest.raises(GatewayError, match="uncertain"):
+            await native.acquire(model._session_options(), owner=owner)
+        assert attempts == 1
+        assert not native._failures
+
+
+async def test_live_reply_never_opens_ahead_of_cancellation_controls(monkeypatch):
+    relay = Relay(hold_first=True)
+    async with model_on(relay) as model:
+        entered, resume = asyncio.Event(), asyncio.Event()
+        end = native_tts._Conn._end
+
+        async def delayed(self, *, cancel):
+            if cancel:
+                entered.set()
+                await resume.wait()
+            await end(self, cancel=cancel)
+
+        monkeypatch.setattr(native_tts._Conn, "_end", delayed)
+        await interrupt(model, relay, heard=True)
+        await asyncio.wait_for(entered.wait(), 1)
+        owner = object()
+        try:
+            model.prepare_reply(lambda: True, owner=owner)
+            await asyncio.sleep(0.02)
+            assert relay.connections == 1
+            assert "input.cancel" not in relay.controls[0]
+            assert model._native._preparing is not None
+        finally:
+            resume.set()
+        with bind_tts_reply(owner):
+            assert PCM["two"] in await speak(model)
+        assert relay.controls[0][-2:] == ["input.cancel", "session.close"]
+        assert relay.connections == 2
+
+
+async def test_live_reply_never_overlaps_a_paired_stream() -> None:
+    relay = Relay(hold_first=True, release_after_reply=True)
+    relay.first_close_gate = asyncio.Event()
+    async with model_on(relay) as model:
+        await interrupt(model, relay, heard=False)
+        await until(lambda: "session.close" in relay.controls[0])
+        try:
+            model.prepare_reply(lambda: True, owner=object())
+            assert model._native._preparing is None
+            assert relay.connections == 1
+        finally:
+            relay.first_close_gate.set()
+        assert PCM["two"] in await speak(model)
+        assert relay.closed[0]
+
+
+async def test_live_reply_discards_an_open_that_lost_the_turn(monkeypatch) -> None:
+    relay = Relay()
+    async with model_on(relay) as model:
+        native = model._native
+        admit = native._admit
+        current = True
+
+        async def lose_turn(options):
+            nonlocal current
+            conn = await admit(options)
+            current = False
+            return conn
+
+        monkeypatch.setattr(native, "_admit", lose_turn)
+        model.prepare_reply(lambda: current, owner=object())
+        await until(lambda: native._preparing is None and not native._closing)
+        assert native._conn is None
+        assert relay.controls == [["session.close"]]
 
 
 async def test_replacement_overlaps_model_without_sending_text_or_stealing_a_slot() -> (

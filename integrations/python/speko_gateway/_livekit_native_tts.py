@@ -5,7 +5,7 @@ The relay protocol already takes many utterances per stream: each
 A reply used to open its own admitted stream; this keeps one open, lazily, and
 lends it to one reply at a time.
 
-- Open at the first reply's text. Reuse it for later replies while the options
+- By default, open on first text. Reuse it for later replies while the options
   are unchanged.
 - The relay renews the stream's lease itself. A stream the relay or the
   provider ended, or that failed while idle, is dropped and the next reply
@@ -21,8 +21,9 @@ lends it to one reply at a time.
   utterance, then a graceful ``session.close`` (the edge reports the stream's
   usage only to a closed stream). The relay does not say when the provider has
   finished cancelling, so only uninterrupted replies share a stream.
-- A stream holds the organization's TTS slot until it has closed, so its
-  replacement opens only after that.
+- By default a replacement waits for the old slot to be released. An
+  opted-in live reply may ask for its own admission once both cancellation
+  controls have been sent. The old reader still drains its terminal report.
 - Whitespace alone is held until text follows it: sent alone it would open a
   provider utterance that nothing commits, and a close would wait on it.
 """
@@ -70,6 +71,7 @@ class _Conn:
         self.characters = 0
         # Text was appended and the audio of its utterance is not done.
         self.busy = False
+        self.cancel_and_close_sent = False
         self.dead = False
         self.sink: asyncio.Queue[Any] | None = None
         self.idle_timer: asyncio.TimerHandle | None = None
@@ -100,6 +102,7 @@ class _Conn:
         if cancel:
             await self.stream.cancel()
         await self.stream.finish()
+        self.cancel_and_close_sent = cancel
         await asyncio.shield(self.reader)
 
     async def close(self, *, cancel: bool = False) -> None:
@@ -204,6 +207,7 @@ class _Preparation:
     current: Callable[[], bool]
     owner: object
     context: Context
+    live_reply: bool
 
 
 @dataclass
@@ -218,29 +222,41 @@ class NativeTTS:
         self._client = client
         self._lock = asyncio.Lock()
         self._conn: _Conn | None = None
-        self._closing: set[asyncio.Task[None]] = set()
+        self._closing: dict[asyncio.Task[None], _Conn] = {}
         self._closed = False
+        self._paired = False
         self._interrupted = False
         self._preparing: asyncio.Task[None] | None = None
         self._pending: _Preparation | None = None
+        self._opening_owner: object | None = None
         self._failures: list[_FailedPreparation] = []
 
     def prepare_replacement(
-        self, options: dict[str, Any], current: Callable[[], bool], *, owner: object
+        self,
+        options: dict[str, Any],
+        current: Callable[[], bool],
+        *,
+        owner: object,
+        live_reply: bool = False,
     ) -> None:
-        """Open only a replacement for a busy, interrupted stream. Never send text."""
+        """Prepare an admitted stream without sending any text."""
         # A cancelled reply still owns the lock until its send and receive
         # tasks have stopped. Only its release can say if it was interrupted.
-        if self._closed or (
-            not self._interrupted and (self._conn is None or self._conn.sink is None)
-        ):
+        if self._closed or self._paired or owner is self._opening_owner:
+            return
+        if self._conn is not None:
+            if self._conn.sink is None:
+                return  # already have an idle stream
+        elif not self._interrupted and not live_reply:
             return
         # A token identifies one reply, even if it briefly loses the floor.
         if not current() or any(f.owner is owner for f in self._failures):
             return
         # Replace only the unspent request. All waiters keep joining the same
         # coordinator, including those already waiting for the old lease.
-        self._pending = _Preparation(options, current, owner, copy_context())
+        self._pending = _Preparation(
+            options, current, owner, copy_context(), live_reply
+        )
         if self._preparing is None:
             task = asyncio.create_task(
                 self._prepare_after_close(), name="speko.tts.replace"
@@ -252,20 +268,34 @@ class NativeTTS:
     async def _prepare_after_close(self) -> None:
         try:
             async with self._lock:
-                if self._closed or not self._interrupted:
-                    return
-                if self._closing:
-                    await asyncio.wait(self._closing)
-                # The worker's admission predicate belongs to the selected
-                # caller. Creating the task in its context also works on 3.10.
                 while self._pending is not None:
                     request = self._pending
+                    if self._closed or self._paired or self._conn is not None:
+                        return
+                    if not self._interrupted and not request.live_reply:
+                        return
+                    if self._closing and not self._can_overlap(request):
+                        await asyncio.wait(self._closing)
+                        continue  # the newest caller may have replaced the request
+                    # The worker's admission predicate belongs to the selected
+                    # caller. Creating the task in its context also works on 3.10.
                     await request.context.run(
                         asyncio.create_task, self._open_replacement(request)
                     )
         finally:
             self._pending = None
+            self._opening_owner = None
             self._preparing = None
+
+    def _can_overlap(self, request: _Preparation) -> bool:
+        # At most one old stream draining. It has no sink and both control
+        # frames were written. Its provider slot still belongs to that stream.
+        return (
+            request.live_reply
+            and self._interrupted
+            and len(self._closing) == 1
+            and next(iter(self._closing.values())).cancel_and_close_sent
+        )
 
     async def _open_replacement(self, request: _Preparation) -> None:
         # A newer turn may have arrived before this task started.
@@ -273,12 +303,18 @@ class NativeTTS:
             return
         self._pending = None
         current, owner = request.current, request.owner
-        if self._closed or not self._interrupted or not current():
+        if self._closed or not current():
             return
+        self._opening_owner = owner
         self._failures = [f for f in self._failures if f.current()]
+        overlap = self._can_overlap(request)
         self._interrupted = False
         try:
-            conn = await self._open(request.options)
+            conn = (
+                await self._admit(request.options)
+                if overlap
+                else await self._open(request.options)
+            )
         except Exception as error:  # noqa: BLE001
             # A late text consumer must see the same outcome as one
             # already waiting. Never retry an ambiguous open for it
@@ -343,7 +379,11 @@ class NativeTTS:
         # A closing stream holds the organization's TTS slot until it has closed.
         if self._closing:
             await asyncio.wait(self._closing)
+        return await self._admit(options)
+
+    async def _admit(self, options: dict[str, Any]) -> _Conn:
         stream = await LiveKitTTSBridge(self._client, **options).start()
+        self._paired = stream.release_after_reply
         return _Conn(stream, options)
 
     async def _rotate(self, old: _Conn, sink: asyncio.Queue[Any]) -> _Conn:
@@ -390,8 +430,8 @@ class NativeTTS:
             self._conn = None
         conn.sink = None
         task = asyncio.create_task(conn.close(cancel=cancel))
-        self._closing.add(task)
-        task.add_done_callback(self._closing.discard)
+        self._closing[task] = conn
+        task.add_done_callback(self._closing.pop)
         task.add_done_callback(_retrieve)
 
     async def aclose(self) -> None:
