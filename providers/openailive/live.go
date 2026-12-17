@@ -38,6 +38,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -104,13 +105,18 @@ type vendorProfile struct {
 	// refusesSystemHistory marks a vendor whose session.start input accepts
 	// only developer, user and assistant messages (Resia).
 	refusesSystemHistory bool
+	// pinsBackendOnUpdate refuses a session.update that names another backend
+	// model or raises max_output_tokens above the start value. The Router
+	// admits and reserves the backend from session.start, and the vendor
+	// bills the backend tokens to Speko (Resia).
+	pinsBackendOnUpdate bool
 }
 
 var vendorProfiles = map[string]vendorProfile{
 	ProviderOpenAI: {host: "api.openai.com", defaultVoice: DefaultVoice},
 	ProviderResia: {
 		host: "api.resia.ai", storeFalse: true, refusesServiceTier: true,
-		updateRepeatsDelegationType: true, refusesSystemHistory: true,
+		updateRepeatsDelegationType: true, refusesSystemHistory: true, pinsBackendOnUpdate: true,
 	},
 }
 
@@ -319,7 +325,7 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		live = request.Options.S2S.Live
 	}
 	stream := &liveStream{
-		profile: a.profile, delegationType: startDelegationType(live),
+		profile: a.profile, delegationType: startDelegationType(live), startBackend: startBackend(live),
 		conn: conn, ctx: streamCtx, cancel: cancel, nativeEvents: a.nativeEvents,
 		drainTimeout: a.closeDrainTimeout,
 		billingModel: model,
@@ -426,6 +432,16 @@ func startDelegationType(live *protocol.LiveOptions) protocol.LiveDelegationType
 		return protocol.LiveDelegationResponses
 	}
 	return protocol.LiveDelegationClient
+}
+
+// startBackend is the Responses backend buildSessionStart sends, or nil for
+// client delegation.
+func startBackend(live *protocol.LiveOptions) *protocol.LiveResponsesConfig {
+	if startDelegationType(live) != protocol.LiveDelegationResponses {
+		return nil
+	}
+	backend := *live.Delegation.Responses
+	return &backend
 }
 
 // buildSessionStart is BuildSessionStart for one vendor profile. An empty
@@ -564,7 +580,9 @@ type liveStream struct {
 	profile vendorProfile
 	// delegationType is the delegation type session.start sent; it never
 	// changes during the session.
-	delegationType       protocol.LiveDelegationType
+	delegationType protocol.LiveDelegationType
+	// startBackend is the Responses backend session.start sent, or nil.
+	startBackend         *protocol.LiveResponsesConfig
 	billingModel         string
 	billingBackendModels map[string]string
 	conn                 *websocket.Conn
@@ -668,9 +686,41 @@ func (s *liveStream) SendProviderControl(ctx context.Context, control protocol.P
 			if delegation.Type != "" && !repeated {
 				return fmt.Errorf("%w: session.update cannot change the delegation type", runtimepkg.ErrUnsupportedOperation)
 			}
+			if s.profile.pinsBackendOnUpdate {
+				if err := s.checkBackendUpdate(raw); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return s.writeRaw(ctx, control.Payload)
+}
+
+// checkBackendUpdate refuses a backend update that names a model other than
+// the start backend, or raises max_output_tokens above the start value.
+func (s *liveStream) checkBackendUpdate(raw json.RawMessage) error {
+	var delegation struct {
+		Responses *struct {
+			Model           *string `json:"model"`
+			MaxOutputTokens *int    `json:"max_output_tokens"`
+		} `json:"responses"`
+	}
+	if json.Unmarshal(raw, &delegation) != nil {
+		return fmt.Errorf("%w: session.update carries an invalid delegation", runtimepkg.ErrUnsupportedOperation)
+	}
+	if delegation.Responses == nil {
+		return nil
+	}
+	if s.startBackend == nil {
+		return fmt.Errorf("%w: session.update cannot add a backend to a client-delegation session", runtimepkg.ErrUnsupportedOperation)
+	}
+	if model := delegation.Responses.Model; model != nil && *model != s.startBackend.Model {
+		return fmt.Errorf("%w: session.update cannot change the backend model %q", runtimepkg.ErrUnsupportedOperation, s.startBackend.Model)
+	}
+	if limit := delegation.Responses.MaxOutputTokens; limit != nil && (*limit < 1 || (s.startBackend.MaxOutputTokens > 0 && *limit > s.startBackend.MaxOutputTokens)) {
+		return fmt.Errorf("%w: session.update cannot raise max_output_tokens above %d", runtimepkg.ErrUnsupportedOperation, s.startBackend.MaxOutputTokens)
+	}
+	return nil
 }
 
 // Close sends session.close and drains until session.closed or the drain
@@ -933,8 +983,21 @@ func (s *liveStream) handle(event serverEvent, raw []byte) {
 				observation = &protocol.BillingObservation{OperationID: "backend/" + id, ProviderResponseID: id, Model: model, Mode: "backend", Quantities: map[string]int64{}}
 			}
 		}
+		completed, responseID, first := s.recordBackendUsage(event)
+		// The first terminal event of a backend response completes its
+		// operation with the token and hosted-tool counts, so a schedule that
+		// prices the backend (Resia) can settle it. A response whose model was
+		// never named stays pending: a complete operation must name its model.
+		if first && observation != nil && observation.Model != "" && responseID == observation.ProviderResponseID {
+			if quantities, ok := backendQuantities(completed); ok {
+				observation.Quantities = quantities
+				observation.Complete = true
+			}
+		}
 		s.providerEvent(event.Type, raw, observation)
-		s.recordBackendUsage(event)
+		if first {
+			s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: marshalData(map[string]string{"provider_request_id": responseID}), Extensions: s.extension(event.Event)})
+		}
 	case "session.closed":
 		s.providerEvent(event.Type, raw, billing.Duration("voice", s.billingModel, "streaming", raw, 1000, "usage", "seconds"))
 		seconds := 0.0
@@ -987,49 +1050,59 @@ func (s *liveStream) recordVoiceSnapshot(seconds float64, final bool, reason str
 	}
 }
 
-// recordBackendUsage reads a nested response.completed (or legacy
-// response.done) and records its usage once per response id. Function calls
-// are the application's to run; only hosted web_search calls are counted as
-// billable tool calls, from the completed output items.
-func (s *liveStream) recordBackendUsage(event serverEvent) {
+// recordBackendUsage reads a nested terminal response event
+// (response.completed, legacy response.done, response.incomplete,
+// response.failed or response.cancelled) and records its usage once per
+// response id. It returns the recorded usage, the response id, and true only
+// for the first terminal event of that response; a replay returns false. A
+// failed or cancelled response without usage records zero tokens. Function
+// calls are the application's to run; only hosted web_search calls are
+// counted as billable tool calls, from the completed output items.
+func (s *liveStream) recordBackendUsage(event serverEvent) (BackendUsage, string, bool) {
 	if len(event.Event) == 0 {
-		return
+		return BackendUsage{}, "", false
 	}
 	var nested nestedResponseEvent
 	if json.Unmarshal(event.Event, &nested) != nil || nested.Response == nil {
-		return
+		return BackendUsage{}, "", false
 	}
 	switch nested.Type {
 	case "response.completed", "response.done", "response.incomplete":
+		if nested.Response.Usage == nil {
+			return BackendUsage{}, "", false
+		}
+	case "response.failed", "response.cancelled":
 	default:
-		if nested.Type == "response.output_item.done" && nested.Item != nil && nested.Item.Type == "web_search_call" && nested.Response != nil && nested.Response.ID != "" {
+		if nested.Type == "response.output_item.done" && nested.Item != nil && nested.Item.Type == "web_search_call" && nested.Response.ID != "" {
 			s.usageMu.Lock()
 			usage := s.usage.Backend[nested.Response.ID]
 			usage.ToolCalls++
 			s.usage.Backend[nested.Response.ID] = usage
 			s.usageMu.Unlock()
 		}
-		return
+		return BackendUsage{}, "", false
 	}
-	if nested.Response.ID == "" || nested.Response.Usage == nil {
-		return
+	if nested.Response.ID == "" {
+		return BackendUsage{}, "", false
 	}
 	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
 	usage, seen := s.usage.Backend[nested.Response.ID]
 	if seen && usage.Completed {
 		// A replayed completion for a response already accounted: keep the
 		// native envelope (already forwarded) but do not re-observe usage.
-		s.usageMu.Unlock()
-		return
+		return usage, nested.Response.ID, false
 	}
 	usage.Completed = true
-	usage.InputTokens = nested.Response.Usage.InputTokens
-	usage.OutputTokens = nested.Response.Usage.OutputTokens
-	if nested.Response.Usage.InputTokensDetails != nil {
-		usage.CachedInputTokens = nested.Response.Usage.InputTokensDetails.CachedTokens
-	}
-	if nested.Response.Usage.OutputTokensDetails != nil {
-		usage.ReasoningTokens = nested.Response.Usage.OutputTokensDetails.ReasoningTokens
+	if reported := nested.Response.Usage; reported != nil {
+		usage.InputTokens = reported.InputTokens
+		usage.OutputTokens = reported.OutputTokens
+		if reported.InputTokensDetails != nil {
+			usage.CachedInputTokens = reported.InputTokensDetails.CachedTokens
+		}
+		if reported.OutputTokensDetails != nil {
+			usage.ReasoningTokens = reported.OutputTokensDetails.ReasoningTokens
+		}
 	}
 	// The completed output list is authoritative for hosted tool calls when
 	// the vendor includes it; forwarded lifecycle snapshots may carry an empty
@@ -1044,8 +1117,33 @@ func (s *liveStream) recordBackendUsage(event serverEvent) {
 		usage.ToolCalls = listed
 	}
 	s.usage.Backend[nested.Response.ID] = usage
-	s.usageMu.Unlock()
-	s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: marshalData(map[string]string{"provider_request_id": nested.Response.ID}), Extensions: s.extension(event.Event)})
+	return usage, nested.Response.ID, true
+}
+
+// backendQuantities renders one completed backend response as billing
+// quantities in the LLM token split (relay/llm normalizeOpenAIUsage): input
+// without its cached part, cached input, output without its reasoning part,
+// reasoning, and hosted web search calls, each in thousandths. It refuses
+// counts that cannot be split (cached above input, reasoning above output).
+func backendQuantities(usage BackendUsage) (map[string]int64, bool) {
+	if usage.InputTokens < 0 || usage.OutputTokens < 0 || usage.CachedInputTokens < 0 || usage.ReasoningTokens < 0 || usage.ToolCalls < 0 ||
+		usage.CachedInputTokens > usage.InputTokens || usage.ReasoningTokens > usage.OutputTokens {
+		return nil, false
+	}
+	quantities := map[string]int64{
+		"input_tokens":        usage.InputTokens - usage.CachedInputTokens,
+		"cached_input_tokens": usage.CachedInputTokens,
+		"output_tokens":       usage.OutputTokens - usage.ReasoningTokens,
+		"reasoning_tokens":    usage.ReasoningTokens,
+		"web_search_calls":    usage.ToolCalls,
+	}
+	for unit, count := range quantities {
+		if count > math.MaxInt64/1000 {
+			return nil, false
+		}
+		quantities[unit] = count * 1000
+	}
+	return quantities, true
 }
 
 func (s *liveStream) handleError(event serverEvent, raw []byte) {

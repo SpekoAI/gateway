@@ -927,3 +927,36 @@ func TestResiaRefusesSystemHistory(t *testing.T) {
 		t.Fatalf("system history accepted for resia: %v", err)
 	}
 }
+
+func TestResiaUpdateCannotMoveTheReservedBackend(t *testing.T) {
+	t.Parallel()
+	fake := newFakeLive(t, sessionsPath)
+	adapter, err := New(Config{Provider: ProviderResia, AllowedEndpointHosts: []string{fake.host()}, AllowInsecureEndpoint: true, SetupTimeout: 2 * time.Second, CloseDrainTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	request := resiaRequest(fake.endpoint(), "")
+	request.Options.S2S.Live.Delegation.Responses.MaxOutputTokens = 1024
+	stream, err := adapter.Open(ctx, request)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer stream.Close(context.Background())
+	controls := stream.(runtimepkg.ProviderControlStream)
+	for _, tc := range []struct {
+		name    string
+		payload string
+		allowed bool
+	}{
+		{"same model and lower limit", `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"model":"gpt-5.6-luna","max_output_tokens":512}}}}`, true},
+		{"other model", `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"model":"gpt-6-astra"}}}}`, false},
+		{"higher limit", `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"max_output_tokens":4096}}}}`, false},
+	} {
+		err := controls.SendProviderControl(ctx, protocol.ProviderControl{Type: "session.update", Payload: json.RawMessage(tc.payload)})
+		if tc.allowed != (err == nil) {
+			t.Fatalf("%s: err = %v, allowed = %v", tc.name, err, tc.allowed)
+		}
+	}
+}
