@@ -97,11 +97,21 @@ type vendorProfile struct {
 	// refusesServiceTier marks a vendor that rejects the Responses
 	// service_tier field.
 	refusesServiceTier bool
+	// updateRepeatsDelegationType marks a vendor whose session.update must
+	// carry the session's unchanged delegation type (Resia,
+	// docs.resia.ai/live/events, read 2026-12-17). OpenAI updates carry none.
+	updateRepeatsDelegationType bool
+	// refusesSystemHistory marks a vendor whose session.start input accepts
+	// only developer, user and assistant messages (Resia).
+	refusesSystemHistory bool
 }
 
 var vendorProfiles = map[string]vendorProfile{
 	ProviderOpenAI: {host: "api.openai.com", defaultVoice: DefaultVoice},
-	ProviderResia:  {host: "api.resia.ai", storeFalse: true, refusesServiceTier: true},
+	ProviderResia: {
+		host: "api.resia.ai", storeFalse: true, refusesServiceTier: true,
+		updateRepeatsDelegationType: true, refusesSystemHistory: true,
+	},
 }
 
 // SupportedSampleRates are the PCM16 rates the adapter accepts. Input and
@@ -254,6 +264,17 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		if err := request.Options.S2S.Live.Validate(); err != nil {
 			return nil, fmt.Errorf("openai live options: %w", err)
 		}
+		if a.profile.refusesSystemHistory {
+			for i, item := range request.Options.S2S.Live.History {
+				if item.Role == "system" {
+					return nil, &runtimepkg.ProviderError{
+						Code:    "unsupported_option",
+						Message: fmt.Sprintf("%s live does not accept a system message in the start history (history[%d])", a.provider, i),
+						Hint:    "Use the developer role for instruction messages in the start history.",
+					}
+				}
+			}
+		}
 		if a.profile.refusesServiceTier {
 			if delegation := request.Options.S2S.Live.Delegation; delegation != nil && delegation.Responses != nil && delegation.Responses.ServiceTier != "" {
 				return nil, &runtimepkg.ProviderError{
@@ -293,7 +314,12 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 	conn.SetReadLimit(a.maxMessageBytes)
 
 	streamCtx, cancel := context.WithCancel(context.Background())
+	var live *protocol.LiveOptions
+	if request.Options.S2S != nil {
+		live = request.Options.S2S.Live
+	}
 	stream := &liveStream{
+		profile: a.profile, delegationType: startDelegationType(live),
 		conn: conn, ctx: streamCtx, cancel: cancel, nativeEvents: a.nativeEvents,
 		drainTimeout: a.closeDrainTimeout,
 		billingModel: model,
@@ -393,6 +419,15 @@ func BuildSessionStart(model, voice string, sampleRateHz int, options *protocol.
 	return buildSessionStart(vendorProfiles[ProviderOpenAI], model, voice, sampleRateHz, options)
 }
 
+// startDelegationType is the delegation type buildSessionStart sends: client
+// unless a responses delegation carries its backend settings.
+func startDelegationType(live *protocol.LiveOptions) protocol.LiveDelegationType {
+	if live != nil && live.Delegation != nil && live.Delegation.Mode() == protocol.LiveDelegationResponses && live.Delegation.Responses != nil {
+		return protocol.LiveDelegationResponses
+	}
+	return protocol.LiveDelegationClient
+}
+
 // buildSessionStart is BuildSessionStart for one vendor profile. An empty
 // voice sends no audio.output, so the vendor selects its default voice.
 func buildSessionStart(profile vendorProfile, model, voice string, sampleRateHz int, options *protocol.S2SOptions) map[string]any {
@@ -426,7 +461,7 @@ func buildSessionStart(profile vendorProfile, model, voice string, sampleRateHz 
 		session["input"] = input
 	}
 	delegation := map[string]any{"type": string(protocol.LiveDelegationClient)}
-	if live != nil && live.Delegation != nil && live.Delegation.Mode() == protocol.LiveDelegationResponses && live.Delegation.Responses != nil {
+	if startDelegationType(live) == protocol.LiveDelegationResponses {
 		backend := live.Delegation.Responses
 		responses := map[string]any{"model": backend.Model}
 		if backend.Instructions != "" {
@@ -526,6 +561,10 @@ type UsageStream interface {
 }
 
 type liveStream struct {
+	profile vendorProfile
+	// delegationType is the delegation type session.start sent; it never
+	// changes during the session.
+	delegationType       protocol.LiveDelegationType
 	billingModel         string
 	billingBackendModels map[string]string
 	conn                 *websocket.Conn
@@ -619,7 +658,14 @@ func (s *liveStream) SendProviderControl(ctx context.Context, control protocol.P
 			var delegation struct {
 				Type string `json:"type"`
 			}
-			if json.Unmarshal(raw, &delegation) != nil || delegation.Type != "" {
+			if json.Unmarshal(raw, &delegation) != nil {
+				return fmt.Errorf("%w: session.update cannot change the delegation type", runtimepkg.ErrUnsupportedOperation)
+			}
+			// OpenAI updates carry no type. Resia requires the unchanged
+			// type, so a vendor with that rule may repeat the type
+			// session.start sent, and only that type.
+			repeated := s.profile.updateRepeatsDelegationType && delegation.Type == string(s.delegationType)
+			if delegation.Type != "" && !repeated {
 				return fmt.Errorf("%w: session.update cannot change the delegation type", runtimepkg.ErrUnsupportedOperation)
 			}
 		}

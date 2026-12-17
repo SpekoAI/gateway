@@ -889,3 +889,41 @@ func TestOpenAIProfileIsUnchanged(t *testing.T) {
 		t.Fatalf("service_tier dropped for openai: %#v", session["delegation"])
 	}
 }
+
+func TestResiaUpdateRepeatsOnlyTheStartDelegationType(t *testing.T) {
+	t.Parallel()
+	fake := newFakeLive(t, sessionsPath)
+	adapter, err := New(Config{Provider: ProviderResia, AllowedEndpointHosts: []string{fake.host()}, AllowInsecureEndpoint: true, SetupTimeout: 2 * time.Second, CloseDrainTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := adapter.Open(ctx, resiaRequest(fake.endpoint(), ""))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer stream.Close(context.Background())
+	controls := stream.(runtimepkg.ProviderControlStream)
+	same := json.RawMessage(`{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"instructions":"Be brief."}}}}`)
+	if err := controls.SendProviderControl(ctx, protocol.ProviderControl{Type: "session.update", Payload: same}); err != nil {
+		t.Fatalf("Resia update with the unchanged type was refused: %v", err)
+	}
+	changed := json.RawMessage(`{"type":"session.update","session":{"delegation":{"type":"client"}}}`)
+	if err := controls.SendProviderControl(ctx, protocol.ProviderControl{Type: "session.update", Payload: changed}); err == nil {
+		t.Fatal("Resia update that changes the delegation type was forwarded")
+	}
+}
+
+func TestResiaRefusesSystemHistory(t *testing.T) {
+	t.Parallel()
+	adapter, err := New(Config{Provider: ProviderResia})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	request := resiaRequest("wss://api.resia.ai/v1/live/sessions", "")
+	request.Options.S2S.Live.History = []protocol.LiveHistoryItem{{Role: "user", Text: "Hi."}, {Role: "system", Text: "Be brief."}}
+	if _, err := adapter.Open(context.Background(), request); err == nil || !strings.Contains(err.Error(), "history[1]") {
+		t.Fatalf("system history accepted for resia: %v", err)
+	}
+}
