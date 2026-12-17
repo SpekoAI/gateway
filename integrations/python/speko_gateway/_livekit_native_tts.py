@@ -361,8 +361,15 @@ class NativeTTS:
                 return
             if conn.busy:
                 # Interrupted: nothing says when the provider has cancelled.
-                self._interrupted = True
+                # A speculative replacement would hold the next model's
+                # only place on a shared reply lane.
+                self._interrupted = not conn.stream.release_after_reply
                 self._retire(conn, cancel=True)
+                return
+            if conn.stream.release_after_reply:
+                # End the admitted provider stream, retaining the audio
+                # already emitted. _open joins the existing terminal drain.
+                self._retire(conn)
                 return
             # A reply that sent nothing leaves the bound of the last one running.
             if conn.idle_timer is None:

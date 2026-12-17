@@ -222,7 +222,22 @@ relay stream at the first reply's text and sends each later reply as more
 utterances on it (`input.commit` per utterance). The relay renews the
 stream's lease itself.
 
-- The stream is reused while the options are unchanged. A change through
+- On successful session LLM streams with a request ID and
+  `Speko-Reply-Concurrency: 1`, `RelayLLMClient` calls
+  `_on_single_reply_lane()` before the first event. A worker can use
+  this response-local hint to finish generation before requesting a verdict
+  and finish reviews before starting speech. The SDK never grants a place.
+- On a TTS WebSocket, only the boolean `prepare_recognition: true` in
+  `session.ready` reaches session metadata. A worker with a scripted greeting
+  can use it to schedule a separate reserved Nova lookup once it commits
+  greeting text. It grants no STT operation. Other streams ignore it.
+- On a relay session with `release_after_reply: true`, synthesis shares
+  a place with generation and evaluation. The SDK closes the stream when
+  the reply releases it, after all its utterances. A barge-in still cancels
+  the current utterance. A replacement waits for actual speech text.
+  The next open joins the terminal drain. The router enforces the shared
+  limit even for clients that ignore the hint.
+- Other streams are reused while the options are unchanged. A change through
   `update_options` closes it and the next reply opens a new one.
 - A stream that the relay or the provider ended, or that failed while idle,
   is dropped and the next reply opens a new one. A reply that meets a failure
@@ -532,6 +547,16 @@ What to supply:
   `bind_agent(agent)` finds the session when the first stream starts. Code
   that reads the stream itself uses `stream(manual_turns=True)`.
   `recognize()` on a complete buffer needs no binding.
+- `await client.prepare_connection()` on `RelayLLMClient`,
+  `RelaySpeechClient` or `RelayEvaluationClient` can prepare an idle connection to the configured
+  HTTPS relay. It uses the client's own pool and normal certificate checks.
+  It sends no HTTP, WebSocket upgrade, credentials or content. It grants no permission to run a
+  model. Preparation times out after two seconds. A miss returns `False`
+  and leaves the normal request path available. The owner can cancel it.
+  If the first request arrives 3.5 seconds or more after preparation
+  started, the pool discards the unused socket before writing. Warming
+  it again cannot extend the relay's five-second first-header window.
+  A connection that has served a request uses ordinary HTTP keepalive.
 - `RelayLLMClient.stream_response(request)` sends a fresh UUID as its
   `Idempotency-Key`. Pass `idempotency_key=` when the key carries meaning to
   the relay's cell, such as a model recovery probe's. The key is 1 to 256
@@ -566,6 +591,14 @@ Commit answers (STT):
   without applying the coverage checks.
   A supporting relay can answer early when a speech endpoint has contiguous
   coverage into the last 96 ms of quiet and no outstanding words.
+- Deploy support for `voice-nova-timed-v1:` and
+  `voice-nova-timed-q128-v1:` before the parallel LiveKit reader. Only
+  its positioned 16 kHz stream opts in from the first commit. The same
+  counter covers both forms. Commit snapshots share the PCM writer lock.
+  Each boundary advances by whole milliseconds after the prior answer.
+  Otherwise the socket falls back to the ordinary prefixes. A delayed
+  aligned final has no acknowledgement ID. The reader assigns its words
+  to the original interval and keeps corrections out of the next turn.
 - The `transcript.final` that answers a commit carries that id in
   `event.data["commit_id"]`. A final the provider sent on its own carries
   none, and an id the session did not send is removed.
@@ -698,13 +731,29 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   (`session.ready` `commit_ids: true`); the Speko Router always does.
 - An owner of an opted-in Nova session can expose `nova_flush_overlap=True`
   on its stream wrapper. On the mono local probability VAD with a 250 ms
-  end threshold and correlated commits, the stream can send one
+  end threshold and correlated commits, the stream can send an
   `input.commit` after 128 ms of captured silence. It holds the answer
   until the normal end. If speech resumes, the answer stays in the same
   filtered turn. The next commit covers the remaining speech and waits
-  for that first answer before sending. No frame is resent. Close still
+  for that first answer before sending. Once the parallel reader has
+  retained a single intact, timed quiet result on the original clock,
+  it can also send the ordinary follow-up after another 128 ms of
+  continuous unpadded quiet. It never waits for the first answer just
+  to take this opportunity. If the caller resumes a second time, both
+  results stay in the same turn and the next commit waits for the
+  normal endpoint. No frame is resent. Close still
   flushes any remaining input. A missing answer or endpoint fails within
   the connection timeout once the other arrives.
+  On the parallel timed path, once the original detector confirms that
+  endpoint, the writer keeps sending classified quiet windows while the
+  final is outstanding. It suspends sending ahead of detection. A possible
+  new onset waits for the previous publication before either capture
+  position advances. A resumed prefix still waits for its own answer
+  before the next commit. Normal input closure drains the pending reply.
+  Input can queue up while an answer is outstanding. Before releasing
+  another classified frame, the detector waits up to the connection
+  timeout for space in the 64-frame sender. It preserves frame order
+  and the separate capture backlog limit. A stopped writer fails the wait.
 - On sessions with `nova_quiet_coverage=True`, the owner can forward
   `commit_quiet_audio()` to mark that early flush. LiveKit requires 128 ms
   of consecutive quiet from unpadded inference windows. Where LiveKit
@@ -722,8 +771,61 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
 - The stream's close sends a last `input.commit` and `session.close`; when
   nothing was heard since the last turn, no turn is formed.
 - The connection is billed for every second it is open, not only speech.
-- Limit: a final the provider sends for a turn's audio after the commit's
-  answer joins the next turn.
+- With quiet coverage on mono 16 kHz PCM16, the SDK counts successful audio
+  writes under the commit lock. The owner preserves this physical clock
+  across socket changes. A confirmed local endpoint seals that interval,
+  including a regular commit after resumed speech. One reader can collect
+  additional finals during the existing VAD wait. It never extends the wait.
+  A split needs ordered, non-overlapping word times inside the sent audio
+  and an exact match to the canonical text. A whole new result can also
+  carry an unambiguous enclosing interval. When formatting changes the
+  words, one exact segment must contain all their ordered timestamps.
+  Missing or contradictory word bounds cannot authorize a whole segment.
+  A retained unaligned prefix cannot extend beyond the seal even when
+  a later acknowledgement has no words.
+  With no words supplied, two
+  consecutive confirmed quiet commits on the same socket may have adjacent
+  single-segment results that meet just before the first seal. Both segments
+  must match their complete text. The new one must extend past the seal.
+  The overlap needs bit-exact zero PCM in the preceding 128 ms of unpadded
+  input. A timed quiet commit can also prove an overlap of up to 250 ms
+  on the original stream if the detector independently checks the same
+  zeros in continuous, unpadded capture as the writer saw on the wire.
+  This never advances the endpoint or changes the relay's 96 ms early-answer limit.
+  A single intact result can also end up to 128 ms beyond its quiet commit
+  on the original parallel stream. The detector must confirm the end and
+  the complete excess must be zero PCM on both the written and classified
+  timeline. The quiet suffix and excess must be continuous, unpadded source
+  audio. The seal stays at the commit. This never splits a segment.
+  After a pause, the ordinary timed follow-up can supply the same proof
+  locally. It needs at least 128 ms of unpadded quiet at the confirmed
+  endpoint. The detector and writer must both prove the entire overlap,
+  up to the full 250 ms endpoint. Each retained provisional segment
+  must meet its successor exactly within its own 128 ms quiet window.
+  The first provisional commit uses the timed quiet prefix. At most
+  one more uses the ordinary timed prefix. These parts form a single
+  turn. Only the commit confirmed at the endpoint seals it. All segments
+  need consecutive IDs on the same clock. The first segment of the next
+  turn must be a confirmed quiet commit.
+  A word crossing a sealed boundary
+  fails the stream. Late words for a published interval go to the owner's
+  `correct_nova` callback with the original socket and commit. They cannot
+  start another turn. Other providers retain wire order.
+- An owner can offer a funded, ready stream through `prepared_nova` and
+  `take_prepared_nova`. After a real quiet window the SDK may claim it
+  before speech. A miss leaves the onset path in charge. On streams with
+  `parallel_nova`, one bounded sender can write one full window ahead of
+  local detection. It checks the detector saw the same PCM and drains before
+  every commit. Queue overflow, a write failure or loss of ownership ends the
+  attempt. Detector padding never goes to recognition.
+- For the first three parallel Nova commits, `native stt Nova input`
+  records how much audio follows the detector's speech boundary, the wall
+  time between those frame arrivals at the SDK, the detector's wait after
+  the last frame, queued audio, writer drain and commit write time.
+  Audio durations can overlap elapsed times. Unknown, synthetic or evicted
+  arrivals give no delivery measurement. This does not measure microphone
+  capture, upstream transport, provider processing or the acoustic end
+  of speech. No PCM, words, request or participant IDs enter this record.
 
 The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
 

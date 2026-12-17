@@ -23,7 +23,9 @@ import aiohttp.http_exceptions
 
 from ._relay_socket import (
     NATIVE_SOCKET_ORIGIN,
+    RelayTCPConnector,
     cancelled_open,
+    prepare_https,
     reject_redirects,
     socket_headers,
 )
@@ -236,6 +238,7 @@ class RelayEvaluationClient:
         self._base_url = base_url.rstrip("/")
         self._platform_session_id = session_id
         self._session = aiohttp.ClientSession(
+            connector=RelayTCPConnector(),
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "User-Agent": USER_AGENT,
@@ -257,6 +260,10 @@ class RelayEvaluationClient:
 
     async def aclose(self) -> None:
         await self._session.close()
+
+    async def prepare_connection(self) -> bool:
+        """Warm only the HTTPS connection. No evaluation or authorization is sent."""
+        return await prepare_https(self._session, self._base_url)
 
     async def evaluate(
         self,
@@ -388,7 +395,7 @@ class RelayLLMClient:
         self._session = aiohttp.ClientSession(
             connector=aiohttp.UnixConnector(path=socket_path)
             if socket_path is not None
-            else None,
+            else RelayTCPConnector(),
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "User-Agent": USER_AGENT,
@@ -419,6 +426,10 @@ class RelayLLMClient:
 
     async def aclose(self) -> None:
         await self._session.close()
+
+    async def prepare_connection(self) -> bool:
+        """Warm only the HTTPS connection. No prompt or authorization is sent."""
+        return await prepare_https(self._session, self._base_url)
 
     def _registered_request(
         self,
@@ -608,6 +619,13 @@ class RelayLLMClient:
                 "Native relay LLM transport failed", retryable=False
             ) from None
 
+    def _on_single_reply_lane(self) -> None:
+        """A paired grant serializes generation, evaluation and synthesis.
+
+        Called in this response's reading task before any event. This hint
+        may delay a consumer. It never permits work or bypasses admission.
+        """
+
     async def _stream_response(
         self, request: dict[str, Any], *, idempotency_key: str | None = None
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
@@ -662,6 +680,12 @@ class RelayLLMClient:
                 raise failure
             _report_llm_leg(response)
             request_id = _response_request_id(response)
+            if (
+                self._platform_session_id
+                and request_id
+                and response.headers.get("Speko-Reply-Concurrency") == "1"
+            ):
+                self._on_single_reply_lane()
             terminal = False
             async with _stream_failures(request_id):
                 async for event, payload in _sse_events(response):

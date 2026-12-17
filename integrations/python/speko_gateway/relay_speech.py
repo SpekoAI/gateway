@@ -41,13 +41,22 @@ from ._relay_continuation import (
 )
 from ._relay_socket import (
     NATIVE_SOCKET_ORIGIN,
+    RelayTCPConnector,
     cancelled_open,
+    prepare_https,
     reserved_nova_miss,
     socket_headers,
     validate_session_id,
 )
 from ._user_agent import USER_AGENT
-from .client import CanonicalEvent, GatewayError, SessionConfig
+from .client import (
+    _NOVA_ENDPOINT_MS,
+    _NOVA_QUIET_MS,
+    CanonicalEvent,
+    GatewayError,
+    NovaPosition,
+    SessionConfig,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -265,7 +274,7 @@ class RelaySpeechClient:
         self._session = aiohttp.ClientSession(
             connector=aiohttp.UnixConnector(path=socket_path)
             if socket_path is not None
-            else None,
+            else RelayTCPConnector(),
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "User-Agent": USER_AGENT,
@@ -275,6 +284,12 @@ class RelaySpeechClient:
             trace_configs=[trace],
             timeout=aiohttp.ClientTimeout(total=None, connect=setup_timeout),
         )
+
+    async def prepare_connection(self) -> bool:
+        """Open only verified TLS. Never upgrade or configure a provider stream."""
+        if self._closing:
+            return False
+        return await prepare_https(self._session, self._origin)
 
     async def aclose(self) -> None:
         # Set first: a session that open() registers after this (its dial
@@ -550,6 +565,16 @@ class RelaySpeechClient:
                     "request_id": ready["request_id"],
                     "route": dict(route),
                     "commit_ids": ready.get("commit_ids") is True,
+                    **(
+                        {"release_after_reply": True}
+                        if config.kind == "tts" and ready.get("release_after_reply") is True
+                        else {}
+                    ),
+                    **(
+                        {"prepare_recognition": True}
+                        if config.kind == "tts" and ready.get("prepare_recognition") is True
+                        else {}
+                    ),
                     "turn_events": turn_events and ready.get("turn_events") is True,
                     "turn_silence_updates": config.kind == "stt"
                     and ready.get("turn_silence_updates") is True,
@@ -571,6 +596,7 @@ class RelaySpeechClient:
                 commit_ids=ready.get("commit_ids") is True,
                 nova_commit_coverage=nova_commit_coverage,
                 nova_quiet_coverage=nova_quiet_coverage,
+                nova_positions=nova_quiet_coverage and media["sample_rate_hz"] == 16_000,
                 close_timeout=self._close_timeout,
             )
 
@@ -769,6 +795,7 @@ class RelaySpeechSession:
         commit_ids: bool = False,
         nova_commit_coverage: bool = False,
         nova_quiet_coverage: bool = False,
+        nova_positions: bool = False,
         close_timeout: float = CLOSE_TIMEOUT_SECONDS,
     ) -> None:
         self._websocket, self._kind, self.metadata = websocket, kind, metadata
@@ -795,6 +822,12 @@ class RelaySpeechSession:
         self._commit_prefix = "voice-nova-v1:" if nova_commit_coverage else "speko-c"
         self._nova_quiet_coverage = nova_quiet_coverage is True
         self._commits: dict[str, float] = {}
+        self._nova_positions = nova_positions and self.nova_quiet_coverage
+        self._timed_nova = False
+        self._sealed_bytes = 0
+        self._written_bytes = 0
+        self._zero_tail_bytes = 0
+        self._nova_boundaries: dict[str, tuple[int, int]] = {}
         self._text_limit, self._text_characters = text_limit, 0
 
     @property
@@ -807,7 +840,44 @@ class RelaySpeechSession:
         """Whether an early flush can mark a quiet input tail on this session."""
         return self._nova_quiet_coverage and self.nova_commit_coverage
 
-    async def _send(self, value: dict[str, Any] | bytes) -> None:
+    def use_timed_nova(self) -> None:
+        """Opt into aligned late finals before the first commit on a positioned reader."""
+        if self._nova_positions and not self._commit_seq:
+            self._timed_nova = True
+
+    def _stamp_commit(self, value: dict[str, Any], prefix: str) -> None:
+        # Called under the PCM writer lock. Only new, whole milliseconds on
+        # an unbroken sequence of acknowledged intervals can take late words.
+        self._commit_sent_at = time.monotonic()
+        if not self._commit_ids:
+            return
+        self._commit_seq += 1
+        if self._timed_nova:
+            if self._commits or self._written_bytes <= self._sealed_bytes or self._written_bytes % 32:
+                self._timed_nova = False
+            else:
+                self._sealed_bytes = self._written_bytes
+                prefix = prefix.replace("voice-nova-", "voice-nova-timed-", 1)
+        value["commit_id"] = key = f"{prefix}{self._commit_seq}"
+        if self._nova_positions:
+            if self._written_bytes % 32 == 0:
+                # A timed follow-up to resumed speech uses the ordinary
+                # wire marker. Snapshot its bytes too. Only the detector
+                # can establish that they came from unpadded input.
+                limit = 0
+                if not self._commits:
+                    if prefix in ("voice-nova-timed-q128-v1:", "voice-nova-timed-v1:"):
+                        limit = _NOVA_ENDPOINT_MS
+                    elif prefix == "voice-nova-q128-v1:":
+                        limit = _NOVA_QUIET_MS
+                self._nova_boundaries[key] = (
+                    self._written_bytes // 32,
+                    min(limit, self._zero_tail_bytes // 32),
+                )
+            self._zero_tail_bytes = 0
+        self._commits[key] = self._commit_sent_at
+
+    async def _send(self, value: dict[str, Any] | bytes, *, commit_prefix: str | None = None) -> None:
         async with self._lock:
             if self._closed or self._finishing:
                 if isinstance(value, dict) and value["type"] == "session.close":
@@ -815,7 +885,19 @@ class RelaySpeechSession:
                 raise GatewayError("Relay speech session is closed", retryable=False)
             if isinstance(value, bytes):
                 await self._websocket.send_bytes(value)
+                if self._nova_positions:
+                    self._written_bytes += len(value)
+                    # Count bytes across packet boundaries without retaining PCM.
+                    limit = _NOVA_ENDPOINT_MS * 32
+                    tail = value[-limit:]
+                    used = len(tail.rstrip(b"\0"))
+                    self._zero_tail_bytes = (
+                        len(tail) - used if used
+                        else min(limit, self._zero_tail_bytes + len(tail))
+                    )
             else:
+                if commit_prefix is not None:
+                    self._stamp_commit(value, commit_prefix)
                 characters = (
                     len(value["text"]) if value["type"] == "input.append" else 0
                 )
@@ -852,13 +934,7 @@ class RelaySpeechSession:
     async def _commit_audio(self, prefix: str) -> None:
         if self._kind != "stt":
             raise ValueError("Audio commit requires STT")
-        self._commit_sent_at = time.monotonic()
-        commit = {"type": "input.commit"}
-        if self._commit_ids:
-            self._commit_seq += 1
-            commit["commit_id"] = f"{prefix}{self._commit_seq}"
-            self._commits[commit["commit_id"]] = self._commit_sent_at
-        await self._send(commit)
+        await self._send({"type": "input.commit"}, commit_prefix=prefix)
 
     async def update_turn_silence(self, min_ms: int, max_ms: int) -> bool:
         """Change the silences after which the provider ends the caller's turn,
@@ -1079,6 +1155,8 @@ class RelaySpeechSession:
                             "Relay speech protocol failed", retryable=False
                         )
                     data = payload["usage"]
+                boundary = None
+                zero_tail = 0
                 if event == "transcript.final" and "commit_id" in data:
                     commit_id = data["commit_id"]
                     sent = (
@@ -1090,6 +1168,7 @@ class RelaySpeechSession:
                         # Only an id this session sent marks a commit's answer.
                         del data["commit_id"]
                     else:
+                        boundary, zero_tail = self._nova_boundaries.pop(commit_id, (None, 0))
                         _log.info("relay speech final %.0f ms after commit", (time.monotonic() - sent) * 1000)
                 nova_commit = None
                 if event == "transcript.final" and self.nova_commit_coverage:
@@ -1108,6 +1187,8 @@ class RelaySpeechSession:
                 yield CanonicalEvent(
                     type=_EVENT_NAMES.get(event, event), data=data, speaker_scope=self._speaker_scope,
                     nova_commit=nova_commit,
+                    nova_position=NovaPosition(self._written_bytes // 32, boundary, zero_tail_ms=zero_tail)
+                    if self._nova_positions and event in {"transcript.delta", "transcript.final"} else None,
                 )
             if not self._terminal and not self._closed and not self._closing:
                 raise GatewayError(

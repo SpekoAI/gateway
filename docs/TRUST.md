@@ -208,8 +208,12 @@ BYOK unchanged) and the public `relayapi` wire contract.
   signal at least 128 ms of VAD silence in the STT input with
   `voice-nova-q128-v1:` and the same counter. The LiveKit integration
   excludes detector padding and identified synthetic input. It cannot
-  detect silence inserted upstream without a source marker. No commit
-  ID includes caller content or grants authority.
+  detect silence inserted upstream without a source marker. The managed
+  16 kHz LiveKit reader with timed turn attribution adds `timed-` after
+  `voice-nova-` from the first commit. This allows aligned late words on
+  their original interval. An unacknowledged, fractional or repeated
+  boundary ends this mode. No commit ID includes caller content or
+  grants authority.
 
 ## Telemetry and billing
 

@@ -33,9 +33,11 @@ class Relay:
         kill_idle_after: float = 0,
         ignore_close: bool = False,
         one_slot: bool = False,
+        release_after_reply: object = None,
     ) -> None:
         self.ignore_close = ignore_close
         self.one_slot = one_slot
+        self.release_after_reply = release_after_reply
         self.active = 0
         self.refused = 0
         self.texts: list[list[str]] = []
@@ -83,6 +85,11 @@ class Relay:
         await ws.send_json(
             {
                 "type": "session.ready",
+                **(
+                    {"release_after_reply": self.release_after_reply}
+                    if self.release_after_reply is not None
+                    else {}
+                ),
                 "request_id": f"request-{self.connections}",
                 "route": {"provider": "fixture", "model": "fixture-model"},
             }
@@ -837,3 +844,41 @@ async def test_eager_refusal_does_not_leave_a_finished_preparation(monkeypatch) 
             loop.set_task_factory(factory)
         assert native._preparing is None and native._pending is None
         assert not native._failures and not native._lock.locked()
+
+
+@pytest.mark.parametrize("value", [True, False, "true", 1])
+async def test_only_a_shared_reply_lane_releases_speech_at_the_reply_boundary(value):
+    relay = Relay(one_slot=True, release_after_reply=value)
+    async with model_on(relay) as model:
+        assert PCM["one"] in await speak(model)
+        if value is True:
+            await until(lambda: relay.closed == [True])
+        assert PCM["two"] in await speak(model)
+        assert relay.commits == 2
+        assert relay.refused == 0
+        if value is True:
+            await until(lambda: relay.closed == [True, True])
+            assert relay.connections == 2
+            assert all(
+                c[-1] == "session.close" and "input.cancel" not in c
+                for c in relay.controls
+            )
+        else:
+            assert relay.connections == 1
+            assert relay.closed == [False]
+
+
+async def test_barge_in_on_a_shared_lane_waits_for_actual_replacement_text():
+    relay = Relay(one_slot=True, hold_first=True, release_after_reply=True)
+    async with model_on(relay) as model:
+        owner = object()
+        await interrupt(model, relay, heard=True)
+        model.prepare_replacement(lambda: True, owner=owner)
+        await until(lambda: relay.closed[0])
+        assert model._native._preparing is None
+        assert relay.connections == 1 and relay.refused == 0
+        assert relay.controls[0][-2:] == ["input.cancel", "session.close"]
+        with bind_tts_reply(owner):
+            assert PCM["two"] in await speak(model)
+        await until(lambda: relay.closed[1])
+        assert relay.connections == 2

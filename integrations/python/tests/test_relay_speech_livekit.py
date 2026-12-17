@@ -1719,8 +1719,17 @@ async def assert_native_continuation(own_vad, wrapper, first_terminal_delay, *, 
             second = await boundary(320, vad.VADEventType.START_OF_SPEECH)
             if not wait_for_first_terminal:
                 assert await asyncio.wait_for(terminal.get(), 3) == 0
-            assert await asyncio.wait_for(admitted.get(), 0.1 if len(expected_turns) == 1 else 0.8) == 1, "resumed speech must transcribe before endpointing commits the first fragment"
+            assert await asyncio.wait_for(admitted.get(), 3) == 1
             if len(expected_turns) == 1:
+                # Check the ordering directly. The peer can take longer to
+                # send ready than the endpoint delay while the first turn
+                # correctly remains open for resumed speech.
+                assert any(
+                    stream._turn_commit is not None
+                    and not stream._turn_commit.done()
+                    and stream._turn_text.split() == first_text.split()
+                    for stream in model._streams
+                ), "resumed speech must transcribe before the first fragment commits"
                 assert turns.empty()
             else:
                 assert await asyncio.wait_for(turns.get(), 3) == expected_turns[0]
