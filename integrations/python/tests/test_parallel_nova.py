@@ -213,36 +213,38 @@ async def test_nova_turn_uses_timed_words_without_extending_endpoint(
                     buffer.clear()
                     completed.set()
 
+        async def exercise_turn():
+            push(True, 3)
+            push(False, 4)
+            await saw_ack.wait()
+            await asyncio.shield(stream._commit_answer)
+            push(False, 1)
+            if kind not in ("no_second", "late"):
+                await arrived.wait()
+                await observed.wait()
+            assert not completed.is_set() and not buffer and not checked
+            if kind == "cancel":
+                await stream.aclose()
+                assert not completed.is_set() and not buffer and not checked
+            else:
+                if kind == "resume":
+                    push(True, 2)
+                    push(False, 8)
+                elif kind != "close":
+                    push(False, 3)
+                if kind != "close":
+                    await completed.wait()
+                if kind in ("fresh", "mixed", "late"):
+                    completed.clear()
+                    push(True, 3)
+                    push(False, 8)
+                    await completed.wait()
+                stream.end_input()
+                await collector
+
         collector = asyncio.create_task(collect())
         try:
-            async with asyncio.timeout(4):
-                push(True, 3)
-                push(False, 4)
-                await saw_ack.wait()
-                await asyncio.shield(stream._commit_answer)
-                push(False, 1)
-                if kind not in ("no_second", "late"):
-                    await arrived.wait()
-                    await observed.wait()
-                assert not completed.is_set() and not buffer and not checked
-                if kind == "cancel":
-                    await stream.aclose()
-                    assert not completed.is_set() and not buffer and not checked
-                else:
-                    if kind == "resume":
-                        push(True, 2)
-                        push(False, 8)
-                    elif kind != "close":
-                        push(False, 3)
-                    if kind != "close":
-                        await completed.wait()
-                    if kind in ("fresh", "mixed", "late"):
-                        completed.clear()
-                        push(True, 3)
-                        push(False, 8)
-                        await completed.wait()
-                    stream.end_input()
-                    await collector
+            await asyncio.wait_for(exercise_turn(), timeout=4)
         finally:
             await stream.aclose()
             await asyncio.gather(collector, return_exceptions=True)
@@ -1489,6 +1491,18 @@ async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_over
             endpoint.set()
             await original_end(event)
 
+        async def wait_for_prefix():
+            await prefix_sent.wait()
+            await asyncio.shield(stream._commit_published)
+
+        async def collect_turns():
+            async for event in stream:
+                if event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                    words.append(event.alternatives[0].text)
+                elif event.type == stt.SpeechEventType.END_OF_SPEECH:
+                    published.append(" ".join(words))
+                    words.clear()
+
         stream._vad_end = note_end
         try:
             for voiced, count in [
@@ -1513,18 +1527,10 @@ async def test_resumed_follow_up_keeps_its_id_and_a_fresh_turn_after_silent_over
                     sent.extend(raw)
                     stream.push_frame(rtc.AudioFrame(raw, 16000, 1, 512))
                 if ready and len(sent) == 320 * 32:
-                    async with asyncio.timeout(3):
-                        await prefix_sent.wait()
-                        await asyncio.shield(stream._commit_published)
+                    await asyncio.wait_for(wait_for_prefix(), timeout=3)
                     assert not endpoint.is_set()
             stream.end_input()
-            async with asyncio.timeout(5):
-                async for event in stream:
-                    if event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
-                        words.append(event.alternatives[0].text)
-                    elif event.type == stt.SpeechEventType.END_OF_SPEECH:
-                        published.append(" ".join(words))
-                        words.clear()
+            await asyncio.wait_for(collect_turns(), timeout=5)
         except APIConnectionError:
             if not nonzero:
                 raise
