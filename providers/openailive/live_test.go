@@ -953,6 +953,9 @@ func TestResiaUpdateCannotMoveTheReservedBackend(t *testing.T) {
 		{"same model and lower limit", `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"model":"gpt-5.6-luna","max_output_tokens":512}}}}`, true},
 		{"other model", `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"model":"gpt-6-astra"}}}}`, false},
 		{"higher limit", `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"max_output_tokens":4096}}}}`, false},
+		{"function and web search tools", `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"tools":[{"type":"function","name":"book","parameters":{"type":"object"}},{"type":"web_search"}]}}}}`, true},
+		{"image generation tool", `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"tools":[{"type":"image_generation"}]}}}}`, false},
+		{"mcp tool", `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"tools":[{"type":"mcp","server_url":"https://example.com"}]}}}}`, false},
 	} {
 		err := controls.SendProviderControl(ctx, protocol.ProviderControl{Type: "session.update", Payload: json.RawMessage(tc.payload)})
 		if tc.allowed != (err == nil) {

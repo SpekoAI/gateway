@@ -701,8 +701,9 @@ func (s *liveStream) SendProviderControl(ctx context.Context, control protocol.P
 func (s *liveStream) checkBackendUpdate(raw json.RawMessage) error {
 	var delegation struct {
 		Responses *struct {
-			Model           *string `json:"model"`
-			MaxOutputTokens *int    `json:"max_output_tokens"`
+			Model           *string           `json:"model"`
+			MaxOutputTokens *int              `json:"max_output_tokens"`
+			Tools           []json.RawMessage `json:"tools"`
 		} `json:"responses"`
 	}
 	if json.Unmarshal(raw, &delegation) != nil {
@@ -719,6 +720,17 @@ func (s *liveStream) checkBackendUpdate(raw json.RawMessage) error {
 	}
 	if limit := delegation.Responses.MaxOutputTokens; limit != nil && (*limit < 1 || (s.startBackend.MaxOutputTokens > 0 && *limit > s.startBackend.MaxOutputTokens)) {
 		return fmt.Errorf("%w: session.update cannot raise max_output_tokens above %d", runtimepkg.ErrUnsupportedOperation, s.startBackend.MaxOutputTokens)
+	}
+	// Tools follow the session.start rules (protocol.LiveTool.Validate):
+	// function and web_search only. A hosted tool the start would refuse
+	// (image_generation, mcp, ...) has no reserved budget and no price.
+	if len(delegation.Responses.Tools) > protocol.MaxLiveTools {
+		return fmt.Errorf("%w: session.update carries more than %d tools", runtimepkg.ErrUnsupportedOperation, protocol.MaxLiveTools)
+	}
+	for i, raw := range delegation.Responses.Tools {
+		if err := protocol.NewLiveTool(raw).Validate(); err != nil {
+			return fmt.Errorf("%w: session.update tools[%d]: %v", runtimepkg.ErrUnsupportedOperation, i, err)
+		}
 	}
 	return nil
 }
