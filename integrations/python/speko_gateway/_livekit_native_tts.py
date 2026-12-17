@@ -22,8 +22,9 @@ lends it to one reply at a time.
   usage only to a closed stream). The relay does not say when the provider has
   finished cancelling, so only uninterrupted replies share a stream.
 - By default a replacement waits for the old slot to be released. An
-  opted-in live reply may ask for its own admission once both cancellation
-  controls have been sent. The old reader still drains its terminal report.
+  opted-in live reply may ask for its own admission once the interrupted
+  or idle stream has sent its closing controls. The old reader still drains
+  its terminal report.
 - Whitespace alone is held until text follows it: sent alone it would open a
   provider utterance that nothing commits, and a close would wait on it.
 """
@@ -71,6 +72,8 @@ class _Conn:
         self.characters = 0
         # Text was appended and the audio of its utterance is not done.
         self.busy = False
+        self.idle_retirement = False
+        self.close_sent = False
         self.cancel_and_close_sent = False
         self.dead = False
         self.sink: asyncio.Queue[Any] | None = None
@@ -102,6 +105,7 @@ class _Conn:
         if cancel:
             await self.stream.cancel()
         await self.stream.finish()
+        self.close_sent = True
         self.cancel_and_close_sent = cancel
         await asyncio.shield(self.reader)
 
@@ -288,14 +292,17 @@ class NativeTTS:
             self._preparing = None
 
     def _can_overlap(self, request: _Preparation) -> bool:
-        # At most one old stream draining. It has no sink and both control
-        # frames were written. Its provider slot still belongs to that stream.
-        return (
-            request.live_reply
-            and self._interrupted
-            and len(self._closing) == 1
-            and next(iter(self._closing.values())).cancel_and_close_sent
-        )
+        # The old slot is still occupied. A live reply may take its own
+        # after the last input is fenced. Rotation, option changes and
+        # paired streams keep waiting for full release.
+        if not request.live_reply or self._paired or len(self._closing) != 1:
+            return False
+        old = next(iter(self._closing.values()))
+        if old.sink is not None or old.stream.release_after_reply:
+            return False
+        if self._interrupted:
+            return old.cancel_and_close_sent
+        return old.idle_retirement and old.close_sent and old.options == request.options
 
     async def _open_replacement(self, request: _Preparation) -> None:
         # A newer turn may have arrived before this task started.
@@ -423,6 +430,7 @@ class NativeTTS:
     def _retire_idle(self, conn: _Conn) -> None:
         # Also under a reply that has sent nothing: the relay's timer still runs.
         if conn is self._conn and not conn.busy:
+            conn.idle_retirement = conn.sink is None
             self._retire(conn)
 
     def _retire(self, conn: _Conn, *, cancel: bool = False) -> None:

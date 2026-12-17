@@ -472,16 +472,27 @@ async def test_live_reply_prepares_the_first_stream_without_sending_text() -> No
 
 
 @pytest.mark.parametrize("one_slot", [True, False])
-async def test_live_reply_can_overlap_a_cancelled_streams_terminal_report(
+@pytest.mark.parametrize("idle", [False, True])
+async def test_live_reply_can_overlap_a_retiring_streams_terminal_report(
+    monkeypatch,
     one_slot: bool,
+    idle: bool,
 ) -> None:
-    relay = Relay(hold_first=True, one_slot=one_slot)
+    relay = Relay(hold_first=not idle, one_slot=one_slot)
     relay.first_close_gate = asyncio.Event()
     async with model_on(relay) as model:
-        await interrupt(model, relay, heard=True)
+        if idle:
+            with monkeypatch.context() as patch:
+                patch.setattr(native_tts, "_IDLE_CLOSE", 0.05)
+                assert PCM["one"] in await speak(model)
+        else:
+            await interrupt(model, relay, heard=True)
         native = model._native
         await until(lambda: "session.close" in relay.controls[0])
-        assert relay.controls[0][-2:] == ["input.cancel", "session.close"]
+        if idle:
+            assert "input.cancel" not in relay.controls[0]
+        else:
+            assert relay.controls[0][-2:] == ["input.cancel", "session.close"]
         owner = object()
         try:
             model.prepare_reply(lambda: True, owner=owner)
@@ -509,6 +520,44 @@ async def test_live_reply_can_overlap_a_cancelled_streams_terminal_report(
         assert relay.connections == 2
         assert relay.refused == int(one_slot)
         assert "input.cancel" not in relay.controls[1]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_idle_overlap_needs_same_options_and_a_written_close(
+    monkeypatch, changed
+):
+    relay = Relay()
+    relay.first_close_gate = asyncio.Event()
+    async with model_on(relay) as model:
+        native = model._native
+        assert PCM["one"] in await speak(model)
+        old = native._conn
+        entered, resume = asyncio.Event(), asyncio.Event()
+        finish = old.stream.finish
+
+        async def blocked():
+            entered.set()
+            await resume.wait()
+            await finish()
+
+        monkeypatch.setattr(old.stream, "finish", blocked)
+        native._retire_idle(old)
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            if changed:
+                resume.set()
+                await until(lambda: "session.close" in relay.controls[0])
+                model.update_options(voice="another")
+            owner = object()
+            model.prepare_reply(lambda: True, owner=owner)
+            await asyncio.sleep(0.03)
+            assert native._preparing is not None and relay.connections == 1
+        finally:
+            resume.set()
+            relay.first_close_gate.set()
+        with bind_tts_reply(owner):
+            assert PCM["two"] in await speak(model)
+        assert relay.connections == 2 and relay.closed[0]
 
 
 async def test_repeated_live_preparation_never_replays_an_uncertain_open(

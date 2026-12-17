@@ -268,10 +268,12 @@ stream's lease itself.
 - For an adopted model reply with independent speech capacity, use
   `TTS.prepare_reply(current, owner=token)` with the same owner binding.
   It can prepare the first stream before the speech guards release text.
-  It can also request a separate admission while a single interrupted
-  stream drains its final report. Both `input.cancel` and `session.close`
-  must have been sent. The old reader has no output sink. Its grant and
-  its usage report remain separate. Paired streams and ordinary opens
+  It can also request a separate admission while a single stream drains
+  its final report. An interrupted stream must have sent `input.cancel`
+  then `session.close`. An idle stream with unchanged settings must have
+  sent `session.close` without a reply attached. The old reader has no
+  output sink. Its grant and usage report remain separate. The model needs
+  its own grant or a funded call covering both routes. Paired streams and ordinary opens
   still wait for closure. Duplicate in-flight requests for the same
   owner do not repeat the admission.
 - Only the preparing reply receives a failed open. Another reply can speak

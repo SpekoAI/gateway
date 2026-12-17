@@ -1569,9 +1569,10 @@ class TTS(tts.TTS):
     def prepare_reply(self, current: Callable[[], bool], *, owner: object) -> None:
         """Request a separate admission for an adopted, multi-lane voice reply.
 
-        May prepare the first stream or overlap a cancelled stream's terminal
-        report. Use only after the model has its grant and the caller holds
-        the turn. Bind the same owner to the reply with bind_tts_reply.
+        May prepare the first stream or overlap the terminal report of
+        an interrupted or idle stream. Use only when the caller holds the
+        turn and the model has its grant or a funded multi-lane call covers
+        both routes. Bind the same owner to the reply with bind_tts_reply.
         """
         self._prepare(current, owner, live_reply=True)
 
