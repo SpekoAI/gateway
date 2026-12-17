@@ -786,6 +786,10 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   across socket changes. A confirmed local endpoint seals that interval,
   including a regular commit after resumed speech. One reader can collect
   additional finals during the existing VAD wait. It never extends the wait.
+  The reader reports ambiguous turn ownership as `Nova turn rejected` with
+  a fixed reason. For interval failures it includes proof flags and relative
+  window offsets capped at ten seconds. It omits speech, identifiers and
+  error details.
   A split needs ordered, non-overlapping word times inside the sent audio
   and an exact match to the canonical text. A whole new result can also
   carry an unambiguous enclosing interval. When formatting changes the
