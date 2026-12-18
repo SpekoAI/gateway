@@ -308,3 +308,53 @@ func TestMetaRealtimeHandshakeRefusesMiscasedResponsesFields(t *testing.T) {
 		t.Errorf("a tool schema's own names must pass: %v", err)
 	}
 }
+
+// A tool schema nested 8,000 levels deep (48 KiB) is refused before any
+// decode, at the bounded nesting depth.
+func TestMetaRealtimeHandshakeRefusesDeepNesting(t *testing.T) {
+	t.Parallel()
+	schema := strings.Repeat(`{"a":`, 8000) + `null` + strings.Repeat(`}`, 8000)
+	raw := `{"model":"muse-realtime-voice-1.0","session":{"delegation":{"type":"RESPONSES","responses":{"tools":[{"type":"function","name":"deep","parameters":` + schema + `}]}}}}`
+	if _, err := relayapi.DecodeMetaRealtimeHandshake([]byte(raw)); err == nil || !strings.Contains(err.Error(), "nests deeper") {
+		t.Fatalf("deep handshake: %v", err)
+	}
+}
+
+// The pinned session is re-encoded for the connector, and the carrier caps
+// it at 192 KiB. Encoding keeps HTML characters verbatim, so 40,000 '<' stay
+// 40,000 bytes instead of becoming 240,000 (\u003c), and the size is checked
+// on the encoded bytes, which catches what encoding still expands: U+2028 is
+// always written as a 6-byte escape.
+func TestMetaRealtimeSessionEncodesWithinTheCarrierLimit(t *testing.T) {
+	t.Parallel()
+	pinned := func(instructions, delegationInstructions string) (relayapi.MetaRealtimeHandshake, relayapi.MetaRealtimeSession) {
+		t.Helper()
+		// Written by hand: the characters arrive raw, as a client sends them.
+		raw := `{"model":"muse-realtime-voice-1.0","session":{"instructions":"` + instructions + `","delegation_instructions":"` + delegationInstructions + `"}}`
+		handshake, err := relayapi.DecodeMetaRealtimeHandshake([]byte(raw))
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		withResponses, _, err := handshake.Session.WithPinnedResponses()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return handshake, withResponses.WithPinnedAudio()
+	}
+	handshake, session := pinned(strings.Repeat("<", 40_000), "")
+	encoded, err := session.Encode()
+	if err != nil {
+		t.Fatalf("40,000 '<': %v", err)
+	}
+	if len(encoded) > relayapi.MaxMetaRealtimeHandshakeBytes || !strings.Contains(string(encoded), strings.Repeat("<", 40_000)) {
+		t.Fatalf("encoded session is %d bytes, want the '<' verbatim", len(encoded))
+	}
+	handshake.Session = session
+	if replay, err := handshake.Encode(); err != nil || len(replay) > relayapi.MaxMetaRealtimeHandshakeBytes {
+		t.Fatalf("replay handshake: %d bytes, %v", len(replay), err)
+	}
+	_, expanded := pinned(strings.Repeat("\u2028", 32_000), strings.Repeat("\u2028", 2_000))
+	if encoded, err := expanded.Encode(); err == nil {
+		t.Fatalf("a session encoding to %d bytes passed the carrier limit", len(encoded))
+	}
+}

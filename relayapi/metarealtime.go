@@ -1,6 +1,7 @@
 package relayapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -246,7 +247,7 @@ func exactHandshakeNames(path []string, name string) (bool, error) {
 	}
 	for _, r := range name {
 		if r != '_' && (r < 'a' || r > 'z') {
-			return false, fmt.Errorf("member %q is not a handshake field", strings.Join(append(path, name), "."))
+			return false, fmt.Errorf("member %q is not a handshake field", strings.Join(append(path[:len(path):len(path)], name), "."))
 		}
 	}
 	return false, nil
@@ -463,7 +464,7 @@ func (s MetaRealtimeSession) WithPinnedResponses() (MetaRealtimeSession, MetaRea
 	}
 	members["model"], _ = json.Marshal(summary.Model)
 	members["max_output_tokens"], _ = json.Marshal(summary.MaxOutputTokens)
-	responses, err := json.Marshal(members)
+	responses, err := marshalVerbatim(members)
 	if err != nil {
 		return s, summary, fmt.Errorf("delegation.responses: %w", err)
 	}
@@ -579,4 +580,48 @@ func DecodeMetaRealtimeAudio(payload []byte) (string, bool) {
 		return "", false
 	}
 	return audio, true
+}
+
+// Encode is the session as the Router forwards it (to the connector, and on
+// to the vendor), refused when it exceeds the 192 KiB carrier limit
+// (protocol.MaxMetaRealtimeSessionBytes). Decoding bounds what the caller
+// sent; this bounds what the Router sends after pinning, which is larger:
+// the pinned formats and backend add bytes, and encoding expands some
+// characters (U+2028 and U+2029 are always written as 6-byte escapes). HTML
+// characters stay verbatim, so '<' is not tripled into \u003c.
+func (s MetaRealtimeSession) Encode() (json.RawMessage, error) {
+	encoded, err := marshalVerbatim(s)
+	if err != nil {
+		return nil, err
+	}
+	if len(encoded) > MaxMetaRealtimeHandshakeBytes {
+		return nil, fmt.Errorf("session: %d bytes once pinned and encoded; at most %d", len(encoded), MaxMetaRealtimeHandshakeBytes)
+	}
+	return encoded, nil
+}
+
+// Encode is the handshake as the Router replays it on a regional handoff,
+// where it is decoded again: refused past the handshake frame limit.
+func (h MetaRealtimeHandshake) Encode() (json.RawMessage, error) {
+	encoded, err := marshalVerbatim(h)
+	if err != nil {
+		return nil, err
+	}
+	if len(encoded) > MaxMetaRealtimeHandshakeBytes {
+		return nil, fmt.Errorf("handshake: %d bytes once pinned and encoded; at most %d", len(encoded), MaxMetaRealtimeHandshakeBytes)
+	}
+	return encoded, nil
+}
+
+// marshalVerbatim is json.Marshal without HTML escaping. The setting reaches
+// the raw members inside v too (encoding/json compacts json.RawMessage with
+// the encoder's own escaping), so a caller's '<' stays one byte throughout.
+func marshalVerbatim(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
