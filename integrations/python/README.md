@@ -827,6 +827,14 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   fails the stream. Late words for a published interval go to the owner's
   `correct_nova` callback with the original socket and commit. They cannot
   start another turn. Other providers retain wire order.
+- A Scribe v3 Live session owner can supply `scribe_tail_guard` for a
+  persistent request with local boundaries and commit IDs. A closing
+  flush can repeat the last word of the committed turn. The SDK omits
+  the repeated word only on an uninterrupted request with no new onset,
+  a single matching word, and up to eight seconds of complete 16 kHz
+  mono input with peak magnitude at most 32 PCM counts since the commit.
+  A new onset, any louder sample or a different word preserves the final.
+  The closing commit, usage and terminal report are unchanged.
 - An admitted Nova-3 owner can expose `drain_short_nova` to settle a
   first short web interruption. At the first local VAD end, if the request
   has at most 1.6 seconds of 16 kHz mono input and no pending or timed

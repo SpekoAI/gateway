@@ -249,6 +249,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._vad_idle_deadline = 0.0
         self._vad_finished = False
         self._finals: list[LiveKitSpeechEvent] = []
+        self._scribe_end: int | None = None
         self._final_chars = 0
         self._request_id = utils.shortuuid()
         self._speaker_scope = ""
@@ -764,6 +765,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             )
 
     async def _vad_start(self, event: vad.VADEvent) -> None:
+        self._scribe_end = None
         raw = self._audio(event.frames)
         # In session mode the request outlives the turn: this speech's audio, prefix included, already went to it.
         session_open = self._session_stream and self._gateway_stream is not None
@@ -945,6 +947,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._request_start_sample = prepared_start
         # Provider labels belong to this physical request. A provider request
         # ID may be reused; generate an independent full-width namespace.
+        self._scribe_end = None
         self._speaker_scope = uuid.uuid4().hex
         self._finishing = False
         self._finals = []
@@ -1681,6 +1684,33 @@ class NativeSpeechStream(stt.RecognizeStream):
         )
         self._reconsider_turn()
 
+    def _silent_scribe_tail(self) -> bool:
+        """A closing flush can repeat the last word after an answered Scribe commit."""
+        if (
+            self._scribe_end is None
+            or self._speech_open
+            or self._vad_speaking
+            or self._vad_onset_pending
+            or self._channels != 1
+            or self._sample_rate != 16_000
+            or len(self._finals) != 1
+            or getattr(self._gateway_stream, "scribe_tail_guard", False) is not True
+        ):
+            return False
+        event = self._finals[0]
+        if event.speaker_id or event.canonical_text not in (None, event.text):
+            return False
+        word = event.text.strip().rstrip(".!?,…").casefold()
+        prior = self._turn_text.rsplit(" ", 1)[-1].rstrip(".!?,…").casefold()
+        if not word.isalpha() or word != prior:
+            return False
+        # Require the entire post-commit PCM interval. Allow decoder noise up to
+        # -60 dBFS peak. A single louder sample preserves even a sub-VAD repeat.
+        n = self._processed_samples - self._scribe_end
+        if not 0 < n <= min(len(self._history) // 2, self._sample_rate * 8):
+            return False
+        return all(-32 <= v <= 32 for v in memoryview(self._history).cast("h")[-n:])
+
     async def _emit_turn(self, speech_end: int | None, *, continues: bool, timed: bool = True) -> None:
         """Publish the finals gathered since the last turn as one, then END_OF_SPEECH at `speech_end`.
         `continues`: the relay request stays open after this turn (session mode). `timed`: False leaves
@@ -1733,6 +1763,11 @@ class NativeSpeechStream(stt.RecognizeStream):
             and not open_before
             and self._speech_generation != generation_before
         )
+        if not continues and not reopened and self._silent_scribe_tail():
+            # The physical request has already delivered session.closed and usage.
+            # No new speech interval or user turn for a duplicate terminal word.
+            _log.info("Scribe closed over silence after a repeated final word")
+            return
         if self._session_stream and self._finals and not reopened:
             # Words for a speech interval the framework already saw close open a new one.
             self._open_speech()
@@ -1749,6 +1784,14 @@ class NativeSpeechStream(stt.RecognizeStream):
         if len(canonical_text) > 1 << 20:
             raise GatewayError("Native speech transcript exceeded its bound", retryable=False)
         self._turn_text = " ".join(canonical_text.split())
+        if (
+            continues
+            and owns_open
+            and self._turn_text
+            and speech_end is not None
+            and getattr(self._gateway_stream, "scribe_tail_guard", False) is True
+        ):
+            self._scribe_end = self._processed_samples
         # A provider turn is the framework's turn on its own: nothing waits for its acceptance, and the next one
         # is never chained to it.
         if (
