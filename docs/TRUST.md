@@ -35,6 +35,19 @@ flowchart LR
   boolean `true`. It refuses other recognition options before connecting.
   The relay still requires a funded reservation. The setup sends no audio
   and grants no authority to open another stream.
+- For an opted-in short Nova-3 turn, the Python LiveKit client closes the
+  request at the local endpoint and waits for its usage report. A later
+  turn needs its own admission. No audio is replayed. If the client cannot
+  attribute words to a turn, its local warning includes a fixed reason,
+  optional timing flags and window offsets capped at ten seconds in either
+  direction. It omits audio, text, provider payloads and identifiers.
+- The optional Scribe closing-word check uses the local audio buffer.
+  It can suppress a repeated final after verified silence without changing
+  the provider request or its usage report.
+- An opted-in LiveKit reply can request separate speech admission while a
+  cancelled or idle stream finishes closing. Preparation sends no text.
+  The old stream keeps its own usage report and cannot play into the new
+  reply.
 
 ## Speech adapter metadata
 

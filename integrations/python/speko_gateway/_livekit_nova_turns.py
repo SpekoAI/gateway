@@ -129,7 +129,26 @@ class _Turn:
     quiet_end: _QuietEnd | None = None
 
 
-def _uncertain() -> GatewayError:
+def _uncertain(
+    reason: str,
+    event: LiveKitSpeechEvent | None = None,
+    seal: int = 0,
+    quiet: _QuietEnd | None = None,
+) -> GatewayError:
+    # The provider's event and exception can contain caller speech. Report only
+    # the local decision and bounded timing differences relative to the seal.
+    metrics: dict[str, str | int] = {"reason": reason}
+    if event is not None:
+        metrics["quiet_proof"] = quiet is not None
+        metrics["confirmed_commit"] = NovaTurns.positioned(event)
+        metrics["aligned_window"] = event.nova_window is not None
+        if event.nova_window is not None:
+            start, end = event.nova_window
+            metrics["window_start_gap_ms"] = max(-10000, min(10000, start - seal))
+            metrics["window_end_gap_ms"] = max(-10000, min(10000, end - seal))
+            if quiet is not None:
+                metrics["adjacent_window"] = quiet.end_ms == start
+    _log.warning("Nova turn rejected", extra=metrics)
     return GatewayError("Uncertain Nova transcript ownership", retryable=False)
 
 
@@ -200,7 +219,7 @@ class NovaTurns:
         if event.nova_word_conflict:
             if event.type == "transcript.delta":
                 return None
-            raise _uncertain()
+            raise _uncertain("conflicting_bounds")
         if not event.word_times:
             # Some final windows meet one 32 ms packet before the client
             # seal. The entire overlap must have been bit-exact silence.
@@ -220,7 +239,7 @@ class NovaTurns:
                 return event
             if event.type == "transcript.delta":
                 return None
-            raise _uncertain()
+            raise _uncertain("unproved_interval", event, current.end_ms, quiet)
         if event.word_times[0][0] >= current.end_ms:
             if event.type == "transcript.final" and event.text == event.canonical_text:
                 return _part(event, 0, len(event.word_times))
@@ -235,7 +254,7 @@ class NovaTurns:
             or event.text != event.canonical_text
             or event.word_times[0][0] < self._discarded_through
         ):
-            raise _uncertain()
+            raise _uncertain("ambiguous_correction")
         cursor = 0
         pieces = []
         for turn in self._closed:
@@ -245,14 +264,14 @@ class NovaTurns:
                 if start >= turn.end_ms:
                     break
                 if end > turn.end_ms:
-                    raise _uncertain()
+                    raise _uncertain("crossed_turn")
                 cursor += 1
             if first < cursor:
                 if (
                     turn.last_word_ms is None
                     or event.word_times[first][0] < turn.last_word_ms
                 ):
-                    raise _uncertain()
+                    raise _uncertain("overlapping_correction")
                 part = _part(event, first, cursor)
                 pieces.append(
                     (
@@ -346,14 +365,14 @@ class NovaTurns:
                 try:
                     event = read.result()
                 except StopAsyncIteration:
-                    raise _uncertain() from None
+                    raise _uncertain("stream_ended") from None
                 if (
                     event.type not in {"transcript.final", "transcript.delta"}
                     or event.commit_id
                 ):
-                    raise _uncertain()
+                    raise _uncertain("unexpected_event")
                 if event.speaker_scope != scope or event.nova_position is None:
-                    raise _uncertain()
+                    raise _uncertain("source_changed")
                 self._pending.append(event)
                 buffered += len(event.text)
         if gate is not None and not await asyncio.wait_for(
@@ -367,7 +386,7 @@ class NovaTurns:
             self._closed.clear()
             self._discarded_through = 0
         if self._closed and self._closed[-1].end_ms >= end:
-            raise _uncertain()
+            raise _uncertain("repeated_boundary")
         if len(self._closed) == self._closed.maxlen:
             self._discarded_through = self._closed[0].end_ms
         # The result which carried the acknowledgement can itself contain
@@ -399,14 +418,14 @@ class NovaTurns:
                 and verified_padding(ack)
             )
         ):
-            raise _uncertain()
+            raise _uncertain("unproved_padding", ack, end)
         boundary = len(ack.word_times)
         for i, (start, stop, _) in enumerate(ack.word_times):
             if start >= end:
                 boundary = i
                 break
             if stop > end:
-                raise _uncertain()
+                raise _uncertain("crossed_commit")
         if boundary < len(ack.word_times):
             fresh = _part(ack, boundary, len(ack.word_times))
             self._pending.append(replace(fresh, commit_id="", nova_commit=None))
@@ -428,7 +447,7 @@ class NovaTurns:
             if not part.text or part.speaker_scope != scope:
                 continue
             if part.nova_word_conflict:
-                raise _uncertain()
+                raise _uncertain("conflicting_prefix")
             if not part.word_times:
                 # An earlier stable prefix has no independent commit at
                 # this seal. A later empty ack cannot move its words back
@@ -438,13 +457,13 @@ class NovaTurns:
                     and part.end_time is not None
                     and round(part.end_time * 1000) > end
                 ):
-                    raise _uncertain()
+                    raise _uncertain("prefix_past_commit")
                 # Preserve an intact canonical result. A later split cannot
                 # establish that it follows an untimed word of that result.
                 all_timed = False
                 continue
             if part.word_times[-1][1] > end or (part.word_times[0][0] < last):
-                raise _uncertain()
+                raise _uncertain("overlapping_prefix")
             last = part.word_times[-1][1]
         quiet = _QuietEnd.from_ack(
             ack,

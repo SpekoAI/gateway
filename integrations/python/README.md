@@ -265,13 +265,26 @@ stream's lease itself.
   with that reply. The SDK checks the owner's predicate and settings before
   and after admission and sends no text.
   An unused stream retains the same 15-second idle limit.
+- For an adopted model reply with independent speech capacity, use
+  `TTS.prepare_reply(current, owner=token)` with the same owner binding.
+  It can prepare the first stream before the speech guards release text.
+  It can also request a separate admission while a single stream drains
+  its final report. An interrupted stream must have sent `input.cancel`
+  then `session.close`. An idle stream with unchanged settings must have
+  sent `session.close` without a reply attached. A waiting preparation
+  rechecks eligibility as soon as those controls are sent. The old reader has no
+  output sink. Its grant and usage report remain separate. The model needs
+  its own grant or a funded call covering both routes. Paired streams and ordinary opens
+  still wait for closure. Duplicate in-flight requests for the same
+  owner do not repeat the admission.
 - Only the preparing reply receives a failed open. Another reply can speak
   while the first is still current without consuming that failure. An
   explicit `concurrency_exhausted` refusal without a request ID allows
   the normal open on first text. An uncertain opening is never retried.
-- A stream holds the organization's TTS slot until it has closed, so the
-  stream that replaces it opens only after that: after an interruption, an
-  idle close, an option change and at the character limit.
+- A stream holds its TTS slot until it closes. Ordinary replacements wait
+  for that slot after interruption, an idle close, an option change or
+  rotation at the character limit. Only the separate admission requested
+  by `prepare_reply` can overlap a cancelled stream's terminal report.
 - Whitespace alone is sent only with the text that follows it. A reply's
   trailing whitespace is not sent.
 - A closing stream waits up to 2 seconds in all for the relay's terminal
@@ -776,6 +789,10 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   across socket changes. A confirmed local endpoint seals that interval,
   including a regular commit after resumed speech. One reader can collect
   additional finals during the existing VAD wait. It never extends the wait.
+  The reader reports ambiguous turn ownership as `Nova turn rejected` with
+  a fixed reason. For interval failures it includes proof flags and relative
+  window offsets capped at ten seconds. It omits speech, identifiers and
+  error details.
   A split needs ordered, non-overlapping word times inside the sent audio
   and an exact match to the canonical text. A whole new result can also
   carry an unambiguous enclosing interval. When formatting changes the
@@ -811,6 +828,22 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   fails the stream. Late words for a published interval go to the owner's
   `correct_nova` callback with the original socket and commit. They cannot
   start another turn. Other providers retain wire order.
+- A Scribe v3 Live session owner can supply `scribe_tail_guard` for a
+  persistent request with local boundaries and commit IDs. A closing
+  flush can repeat the last word of the committed turn. The SDK omits
+  the repeated word only on an uninterrupted request with no new onset,
+  a single matching word, and up to eight seconds of complete 16 kHz
+  mono input with peak magnitude at most 32 PCM counts since the commit.
+  This includes the last partial detector window. A new onset, any
+  louder sample or a different word preserves the final.
+  The closing commit, usage and terminal report are unchanged.
+- An admitted Nova-3 owner can expose `drain_short_nova` to settle short
+  web questions and interruptions. At the first local VAD endpoint of
+  each fresh request, if the request contains at most four seconds of
+  16 kHz mono input and has no pending or timed
+  flush, the SDK sends `session.close` and waits for the final report.
+  The next onset opens a separate request without replaying input.
+  A drop still fails the stream. Longer turns retain their connection.
 - An owner can offer a funded, ready stream through `prepared_nova` and
   `take_prepared_nova`. After a real quiet window the SDK may claim it
   before speech. A miss leaves the onset path in charge. On streams with

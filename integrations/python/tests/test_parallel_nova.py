@@ -1149,7 +1149,7 @@ async def test_nova_contiguous_segments_may_only_overlap_in_proven_zero_pcm(
         "mismatched",
     ],
 )
-async def test_silent_tail_cannot_rescue_ambiguous_finals(bad):
+async def test_silent_tail_cannot_rescue_ambiguous_finals(bad, caplog):
     from dataclasses import replace
 
     from speko_gateway import GatewayError
@@ -1238,6 +1238,16 @@ async def test_silent_tail_cannot_rescue_ambiguous_finals(bad):
         assert (await anext(turns)).start_time == 0.54
     with pytest.raises(GatewayError, match="Uncertain Nova transcript ownership"):
         await anext(turns)
+    records = [r for r in caplog.records if r.message == "Nova turn rejected"]
+    assert len(records) == 1
+    record = records[0]
+    assert "word" not in record.message and "voice-nova" not in str(record.__dict__)
+    if bad == "gap":
+        assert record.reason == "unproved_interval"
+        assert record.window_start_gap_ms == -31
+        assert record.window_end_gap_ms == 480
+        assert record.quiet_proof and not record.adjacent_window
+        assert record.confirmed_commit and record.aligned_window
     await turns.aclose()
 
 

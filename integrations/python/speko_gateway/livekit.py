@@ -1564,12 +1564,28 @@ class TTS(tts.TTS):
         The owner must still hold the turn and the same speech settings when
         the old stream closes and the replacement arrives. Never sends text.
         """
+        self._prepare(current, owner, live_reply=False)
+
+    def prepare_reply(self, current: Callable[[], bool], *, owner: object) -> None:
+        """Request a separate admission for an adopted, multi-lane voice reply.
+
+        May prepare the first stream or overlap the terminal report of
+        an interrupted or idle stream. Use only when the caller holds the
+        turn and the model has its grant or a funded multi-lane call covers
+        both routes. Bind the same owner to the reply with bind_tts_reply.
+        """
+        self._prepare(current, owner, live_reply=True)
+
+    def _prepare(
+        self, current: Callable[[], bool], owner: object | None, *, live_reply: bool
+    ) -> None:
         if owner is not None and self._native is not None and not self._closed:
             options = self._session_options()
             self._native.prepare_replacement(
                 options,
                 lambda: options == self._session_options() and current(),
                 owner=owner,
+                live_reply=live_reply,
             )
 
     def update_options(

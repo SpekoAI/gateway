@@ -249,6 +249,7 @@ class NativeSpeechStream(stt.RecognizeStream):
         self._vad_idle_deadline = 0.0
         self._vad_finished = False
         self._finals: list[LiveKitSpeechEvent] = []
+        self._scribe_end: int | None = None
         self._final_chars = 0
         self._request_id = utils.shortuuid()
         self._speaker_scope = ""
@@ -636,6 +637,10 @@ class NativeSpeechStream(stt.RecognizeStream):
         audio.last_padded = audio.real_fed
         self._push_vad_audio(self._frame(bytes(size)), padding=True)
 
+    def _remember_audio(self, real: bytes) -> None:
+        self._history.extend(real)
+        del self._history[: -30 * self._sample_rate * 2 * self._channels]
+
     async def _consume_vad(self) -> None:
         assert self._vad_stream is not None
         self._unpadded_samples = 0
@@ -673,8 +678,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._unpadded_samples = self._unpadded_samples + samples if len(real) == len(raw) else 0
                 self._queued_samples -= samples
                 self._available_samples -= samples
-                self._history.extend(real)
-                del self._history[: -30 * self._sample_rate * 2 * self._channels]
+                self._remember_audio(real)
                 self._last_vad_index = event.samples_index
                 self._processed_samples += samples
                 boundary = None
@@ -741,6 +745,9 @@ class NativeSpeechStream(stt.RecognizeStream):
             # No later utterance can arrive beyond this explicit input fence.
             if self._unprocessed:
                 real = self._vad_audio.acknowledge(bytes(self._unprocessed))
+                # Keep the final PCM proof aligned with the processed clock
+                # even if the detector never classified its partial window.
+                self._remember_audio(real)
                 if self._nova_input is not None:
                     self._nova_input.acknowledge(real)
                 elif real:
@@ -764,6 +771,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             )
 
     async def _vad_start(self, event: vad.VADEvent) -> None:
+        self._scribe_end = None
         raw = self._audio(event.frames)
         # In session mode the request outlives the turn: this speech's audio, prefix included, already went to it.
         session_open = self._session_stream and self._gateway_stream is not None
@@ -872,8 +880,25 @@ class NativeSpeechStream(stt.RecognizeStream):
                 )
             previous_end, self._last_speech_end = self._last_speech_end, speech_end
 
+            # Finalize can leave the last word pending until another question.
+            # Only drain the first utterance of a fresh request. Its four
+            # seconds include the VAD prefix and captured trailing silence.
+            # No speculative flush, pending commit or timed writer can straddle it.
+            drain = (
+                self._session_stream
+                and (previous_end is None or previous_end <= self._request_start_sample)
+                and not self._stt_turns
+                and self._nova_input is None
+                and self._commit_release is None
+                and self._commit_answer is None
+                and self._channels == 1
+                and self._sample_rate == 16_000
+                and 0 < self._processed_samples - self._request_start_sample <= 64_000
+                and getattr(self._gateway_stream, "drain_short_nova", False) is True
+            )
+
             async def finish() -> None:
-                await self._finish_turn(speech_end)
+                await self._finish_turn(speech_end, drain=drain)
                 if self._dropped_all:
                     # None of this request joined the previous turn.
                     self._last_speech_end = previous_end
@@ -928,6 +953,7 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._request_start_sample = prepared_start
         # Provider labels belong to this physical request. A provider request
         # ID may be reused; generate an independent full-width namespace.
+        self._scribe_end = None
         self._speaker_scope = uuid.uuid4().hex
         self._finishing = False
         self._finals = []
@@ -1617,7 +1643,9 @@ class NativeSpeechStream(stt.RecognizeStream):
         )
         return release.result()
 
-    async def _finish_turn(self, speech_end: int | None = None, *, close: bool = False) -> None:
+    async def _finish_turn(
+        self, speech_end: int | None = None, *, close: bool = False, drain: bool = False
+    ) -> None:
         assert self._gateway_stream is not None and self._receiver is not None
         stream, receiver = self._gateway_stream, self._receiver
         resumed = False
@@ -1630,14 +1658,17 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._reconsider_turn()
                 return
             resumed = True
-        if self._session_stream and not close:
+        if self._session_stream and not close and not drain:
             # The request stays open for the next turn.
             await self._begin_commit(stream, speech_end, resumed=resumed)
             await self._await_commit(receiver)
             self._reconsider_turn()
             return
         self._finishing = True
-        await stream.flush()
+        # CloseStream already drains Nova. Do not also request a Finalize
+        # over the same opening audio. Wait for the terminal usage frame.
+        if not drain:
+            await stream.flush()
         await stream.finish()
         await self._wait_for_receiver(stream, receiver, self._terminal)
         if not (
@@ -1658,6 +1689,33 @@ class NativeSpeechStream(stt.RecognizeStream):
             self._close(stream, receiver), name="speko.native.stt.close_request"
         )
         self._reconsider_turn()
+
+    def _silent_scribe_tail(self) -> bool:
+        """A closing flush can repeat the last word after an answered Scribe commit."""
+        if (
+            self._scribe_end is None
+            or self._speech_open
+            or self._vad_speaking
+            or self._vad_onset_pending
+            or self._channels != 1
+            or self._sample_rate != 16_000
+            or len(self._finals) != 1
+            or getattr(self._gateway_stream, "scribe_tail_guard", False) is not True
+        ):
+            return False
+        event = self._finals[0]
+        if event.speaker_id or event.canonical_text not in (None, event.text):
+            return False
+        word = event.text.strip().rstrip(".!?,…").casefold()
+        prior = self._turn_text.rsplit(" ", 1)[-1].rstrip(".!?,…").casefold()
+        if not word.isalpha() or word != prior:
+            return False
+        # Require the entire post-commit PCM interval. Allow decoder noise up to
+        # -60 dBFS peak. A single louder sample preserves even a sub-VAD repeat.
+        n = self._processed_samples - self._scribe_end
+        if not 0 < n <= min(len(self._history) // 2, self._sample_rate * 8):
+            return False
+        return all(-32 <= v <= 32 for v in memoryview(self._history).cast("h")[-n:])
 
     async def _emit_turn(self, speech_end: int | None, *, continues: bool, timed: bool = True) -> None:
         """Publish the finals gathered since the last turn as one, then END_OF_SPEECH at `speech_end`.
@@ -1711,6 +1769,11 @@ class NativeSpeechStream(stt.RecognizeStream):
             and not open_before
             and self._speech_generation != generation_before
         )
+        if not continues and not reopened and self._silent_scribe_tail():
+            # The physical request has already delivered session.closed and usage.
+            # No new speech interval or user turn for a duplicate terminal word.
+            _log.info("Scribe closed over silence after a repeated final word")
+            return
         if self._session_stream and self._finals and not reopened:
             # Words for a speech interval the framework already saw close open a new one.
             self._open_speech()
@@ -1727,6 +1790,14 @@ class NativeSpeechStream(stt.RecognizeStream):
         if len(canonical_text) > 1 << 20:
             raise GatewayError("Native speech transcript exceeded its bound", retryable=False)
         self._turn_text = " ".join(canonical_text.split())
+        if (
+            continues
+            and owns_open
+            and self._turn_text
+            and speech_end is not None
+            and getattr(self._gateway_stream, "scribe_tail_guard", False) is True
+        ):
+            self._scribe_end = self._processed_samples
         # A provider turn is the framework's turn on its own: nothing waits for its acceptance, and the next one
         # is never chained to it.
         if (
