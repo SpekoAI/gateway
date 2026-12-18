@@ -3,6 +3,14 @@
 // and delegates reasoning to a backend (the caller's own application, or a
 // Responses model it is configured with).
 //
+// Resia Fullplex (resia-fullplex-1, docs.resia.ai/live/sessions, read
+// 2026-12-17) serves the same Live wire on wss://api.resia.ai/v1/live/sessions,
+// so the same adapter serves it under the "resia" provider profile. The
+// profile changes only what the vendor requires: its own host, no OpenAI
+// voice name (Resia voices are cartesia:<id> or fish:<id>; an absent voice is
+// Resia's default), store:false (Resia keeps a recording unless told not to),
+// and no service_tier (Resia refuses it).
+//
 // The Live protocol is deliberately implemented apart from the Realtime
 // adapter (providers/openairealtime): it connects to
 // wss://api.openai.com/v1/live/sessions with no query parameters, opens with a
@@ -30,6 +38,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -56,7 +65,6 @@ const (
 	// DefaultModel is the only GPT-Live model at launch.
 	DefaultModel = "gpt-live-1"
 
-	officialHost = "api.openai.com"
 	sessionsPath = "/v1/live/sessions"
 	// relayPath is the Speko Router route that speaks this protocol.
 	relayPath = "/v1/live"
@@ -71,12 +79,56 @@ const (
 	startEventID             = "speko_session_start"
 )
 
+// ProviderOpenAI and ProviderResia name the vendor profiles the adapter can
+// serve. An empty Config.Provider selects ProviderOpenAI.
+const (
+	ProviderOpenAI = "openai"
+	ProviderResia  = "resia"
+)
+
+// vendorProfile holds what differs between vendors on the same Live wire.
+type vendorProfile struct {
+	host string
+	// defaultVoice fills an empty voice. Empty means the voice is not sent,
+	// so the vendor uses its own default.
+	defaultVoice string
+	// storeFalse sends session.store=false. Resia saves a recording when
+	// store is absent; OpenAI does not.
+	storeFalse bool
+	// refusesServiceTier marks a vendor that rejects the Responses
+	// service_tier field.
+	refusesServiceTier bool
+	// updateRepeatsDelegationType marks a vendor whose session.update must
+	// carry the session's unchanged delegation type (Resia,
+	// docs.resia.ai/live/events, read 2026-12-17). OpenAI updates carry none.
+	updateRepeatsDelegationType bool
+	// refusesSystemHistory marks a vendor whose session.start input accepts
+	// only developer, user and assistant messages (Resia).
+	refusesSystemHistory bool
+	// pinsBackendOnUpdate refuses a session.update that names another backend
+	// model or raises max_output_tokens above the start value. The Router
+	// admits and reserves the backend from session.start, and the vendor
+	// bills the backend tokens to Speko (Resia).
+	pinsBackendOnUpdate bool
+}
+
+var vendorProfiles = map[string]vendorProfile{
+	ProviderOpenAI: {host: "api.openai.com", defaultVoice: DefaultVoice},
+	ProviderResia: {
+		host: "api.resia.ai", storeFalse: true, refusesServiceTier: true,
+		updateRepeatsDelegationType: true, refusesSystemHistory: true, pinsBackendOnUpdate: true,
+	},
+}
+
 // SupportedSampleRates are the PCM16 rates the adapter accepts. Input and
 // output share one format, as in the vendor protocol.
 var SupportedSampleRates = []int{16_000, 24_000}
 
 // Config configures the adapter.
 type Config struct {
+	// Provider selects the vendor profile: ProviderOpenAI (the default when
+	// empty) or ProviderResia.
+	Provider        string
 	HTTPClient      *http.Client
 	EventBuffer     int
 	MaxMessageBytes int64
@@ -105,6 +157,8 @@ type Config struct {
 
 // Adapter implements runtime.Adapter for gpt-live-1.
 type Adapter struct {
+	provider          string
+	profile           vendorProfile
 	httpClient        *http.Client
 	eventBuffer       int
 	maxMessageBytes   int64
@@ -118,6 +172,13 @@ type Adapter struct {
 
 // New constructs the adapter.
 func New(config Config) (*Adapter, error) {
+	if config.Provider == "" {
+		config.Provider = ProviderOpenAI
+	}
+	profile, ok := vendorProfiles[config.Provider]
+	if !ok {
+		return nil, fmt.Errorf("openai live: unsupported provider %q", config.Provider)
+	}
 	if config.EventBuffer == 0 {
 		config.EventBuffer = defaultEventBuffer
 	}
@@ -133,7 +194,7 @@ func New(config Config) (*Adapter, error) {
 	if config.EventBuffer < 1 || config.MaxMessageBytes < 1 || config.SetupTimeout <= 0 || config.CloseDrainTimeout <= 0 {
 		return nil, errors.New("openai live: event buffer, message bound, setup and drain timeouts must be positive")
 	}
-	hosts, err := hostSet(officialHost, config.AllowedEndpointHosts)
+	hosts, err := hostSet(profile.host, config.AllowedEndpointHosts)
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +203,7 @@ func New(config Config) (*Adapter, error) {
 		return nil, err
 	}
 	return &Adapter{
+		provider: config.Provider, profile: profile,
 		httpClient: config.HTTPClient, eventBuffer: config.EventBuffer, maxMessageBytes: config.MaxMessageBytes,
 		setupTimeout: config.SetupTimeout, closeDrainTimeout: config.CloseDrainTimeout,
 		hosts: hosts, relayHosts: relayHosts, allowInsecure: config.AllowInsecureEndpoint, nativeEvents: config.NativeEvents,
@@ -174,8 +236,8 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		return nil, fmt.Errorf("openai live supports speech-to-speech sessions, got %q", request.Kind)
 	}
 	route := request.Plan.Route
-	if route.Provider != "openai" {
-		return nil, fmt.Errorf("openai live adapter cannot open provider %q", route.Provider)
+	if route.Provider != a.provider {
+		return nil, fmt.Errorf("%s live adapter cannot open provider %q", a.provider, route.Provider)
 	}
 	if route.Transport != protocol.TransportWebSocket {
 		return nil, fmt.Errorf("openai live requires websocket transport, got %q", route.Transport)
@@ -208,6 +270,26 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 		if err := request.Options.S2S.Live.Validate(); err != nil {
 			return nil, fmt.Errorf("openai live options: %w", err)
 		}
+		if a.profile.refusesSystemHistory {
+			for i, item := range request.Options.S2S.Live.History {
+				if item.Role == "system" {
+					return nil, &runtimepkg.ProviderError{
+						Code:    "unsupported_option",
+						Message: fmt.Sprintf("%s live does not accept a system message in the start history (history[%d])", a.provider, i),
+						Hint:    "Use the developer role for instruction messages in the start history.",
+					}
+				}
+			}
+		}
+		if a.profile.refusesServiceTier {
+			if delegation := request.Options.S2S.Live.Delegation; delegation != nil && delegation.Responses != nil && delegation.Responses.ServiceTier != "" {
+				return nil, &runtimepkg.ProviderError{
+					Code:    "unsupported_option",
+					Message: fmt.Sprintf("%s live does not accept delegation.responses.service_tier", a.provider),
+					Hint:    "Remove service_tier from the Responses delegation settings.",
+				}
+			}
+		}
 	}
 	endpoint, viaRelay, err := a.parseEndpoint(route.Endpoint, request.Plan.Execution.ProviderRoute)
 	if err != nil {
@@ -238,7 +320,12 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 	conn.SetReadLimit(a.maxMessageBytes)
 
 	streamCtx, cancel := context.WithCancel(context.Background())
+	var live *protocol.LiveOptions
+	if request.Options.S2S != nil {
+		live = request.Options.S2S.Live
+	}
 	stream := &liveStream{
+		profile: a.profile, delegationType: startDelegationType(live), startBackend: startBackend(live),
 		conn: conn, ctx: streamCtx, cancel: cancel, nativeEvents: a.nativeEvents,
 		drainTimeout: a.closeDrainTimeout,
 		billingModel: model,
@@ -249,9 +336,9 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 	}
 	voice := strings.TrimSpace(request.Options.Voice)
 	if voice == "" {
-		voice = DefaultVoice
+		voice = a.profile.defaultVoice
 	}
-	start := BuildSessionStart(model, voice, request.Media.SampleRateHz, request.Options.S2S)
+	start := buildSessionStart(a.profile, model, voice, request.Media.SampleRateHz, request.Options.S2S)
 	if err := stream.writeJSON(ctx, start); err != nil {
 		_ = stream.abort()
 		return nil, err
@@ -335,12 +422,38 @@ func (a *Adapter) parseEndpoint(raw string, providerRoute protocol.ProviderRoute
 // options. Voice instructions ride session.instructions; backend
 // instructions ride delegation.responses.instructions and are never merged.
 func BuildSessionStart(model, voice string, sampleRateHz int, options *protocol.S2SOptions) map[string]any {
-	session := map[string]any{
-		"model": model,
-		"audio": map[string]any{
-			"format": map[string]any{"type": "audio/pcm", "rate": sampleRateHz},
-			"output": map[string]any{"voice": voice},
-		},
+	return buildSessionStart(vendorProfiles[ProviderOpenAI], model, voice, sampleRateHz, options)
+}
+
+// startDelegationType is the delegation type buildSessionStart sends: client
+// unless a responses delegation carries its backend settings.
+func startDelegationType(live *protocol.LiveOptions) protocol.LiveDelegationType {
+	if live != nil && live.Delegation != nil && live.Delegation.Mode() == protocol.LiveDelegationResponses && live.Delegation.Responses != nil {
+		return protocol.LiveDelegationResponses
+	}
+	return protocol.LiveDelegationClient
+}
+
+// startBackend is the Responses backend buildSessionStart sends, or nil for
+// client delegation.
+func startBackend(live *protocol.LiveOptions) *protocol.LiveResponsesConfig {
+	if startDelegationType(live) != protocol.LiveDelegationResponses {
+		return nil
+	}
+	backend := *live.Delegation.Responses
+	return &backend
+}
+
+// buildSessionStart is BuildSessionStart for one vendor profile. An empty
+// voice sends no audio.output, so the vendor selects its default voice.
+func buildSessionStart(profile vendorProfile, model, voice string, sampleRateHz int, options *protocol.S2SOptions) map[string]any {
+	audio := map[string]any{"format": map[string]any{"type": "audio/pcm", "rate": sampleRateHz}}
+	if voice != "" {
+		audio["output"] = map[string]any{"voice": voice}
+	}
+	session := map[string]any{"model": model, "audio": audio}
+	if profile.storeFalse {
+		session["store"] = false
 	}
 	var live *protocol.LiveOptions
 	if options != nil {
@@ -364,7 +477,7 @@ func BuildSessionStart(model, voice string, sampleRateHz int, options *protocol.
 		session["input"] = input
 	}
 	delegation := map[string]any{"type": string(protocol.LiveDelegationClient)}
-	if live != nil && live.Delegation != nil && live.Delegation.Mode() == protocol.LiveDelegationResponses && live.Delegation.Responses != nil {
+	if startDelegationType(live) == protocol.LiveDelegationResponses {
 		backend := live.Delegation.Responses
 		responses := map[string]any{"model": backend.Model}
 		if backend.Instructions != "" {
@@ -386,7 +499,7 @@ func BuildSessionStart(model, voice string, sampleRateHz int, options *protocol.
 		if backend.MaxOutputTokens > 0 {
 			responses["max_output_tokens"] = backend.MaxOutputTokens
 		}
-		if backend.ServiceTier != "" {
+		if backend.ServiceTier != "" && !profile.refusesServiceTier {
 			responses["service_tier"] = backend.ServiceTier
 		}
 		if len(backend.Reasoning) > 0 {
@@ -464,6 +577,12 @@ type UsageStream interface {
 }
 
 type liveStream struct {
+	profile vendorProfile
+	// delegationType is the delegation type session.start sent; it never
+	// changes during the session.
+	delegationType protocol.LiveDelegationType
+	// startBackend is the Responses backend session.start sent, or nil.
+	startBackend         *protocol.LiveResponsesConfig
 	billingModel         string
 	billingBackendModels map[string]string
 	conn                 *websocket.Conn
@@ -557,12 +676,63 @@ func (s *liveStream) SendProviderControl(ctx context.Context, control protocol.P
 			var delegation struct {
 				Type string `json:"type"`
 			}
-			if json.Unmarshal(raw, &delegation) != nil || delegation.Type != "" {
+			if json.Unmarshal(raw, &delegation) != nil {
 				return fmt.Errorf("%w: session.update cannot change the delegation type", runtimepkg.ErrUnsupportedOperation)
+			}
+			// OpenAI updates carry no type. Resia requires the unchanged
+			// type, so a vendor with that rule may repeat the type
+			// session.start sent, and only that type.
+			repeated := s.profile.updateRepeatsDelegationType && delegation.Type == string(s.delegationType)
+			if delegation.Type != "" && !repeated {
+				return fmt.Errorf("%w: session.update cannot change the delegation type", runtimepkg.ErrUnsupportedOperation)
+			}
+			if s.profile.pinsBackendOnUpdate {
+				if err := s.checkBackendUpdate(raw); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	return s.writeRaw(ctx, control.Payload)
+}
+
+// checkBackendUpdate refuses a backend update that names a model other than
+// the start backend, or raises max_output_tokens above the start value.
+func (s *liveStream) checkBackendUpdate(raw json.RawMessage) error {
+	var delegation struct {
+		Responses *struct {
+			Model           *string           `json:"model"`
+			MaxOutputTokens *int              `json:"max_output_tokens"`
+			Tools           []json.RawMessage `json:"tools"`
+		} `json:"responses"`
+	}
+	if json.Unmarshal(raw, &delegation) != nil {
+		return fmt.Errorf("%w: session.update carries an invalid delegation", runtimepkg.ErrUnsupportedOperation)
+	}
+	if delegation.Responses == nil {
+		return nil
+	}
+	if s.startBackend == nil {
+		return fmt.Errorf("%w: session.update cannot add a backend to a client-delegation session", runtimepkg.ErrUnsupportedOperation)
+	}
+	if model := delegation.Responses.Model; model != nil && *model != s.startBackend.Model {
+		return fmt.Errorf("%w: session.update cannot change the backend model %q", runtimepkg.ErrUnsupportedOperation, s.startBackend.Model)
+	}
+	if limit := delegation.Responses.MaxOutputTokens; limit != nil && (*limit < 1 || (s.startBackend.MaxOutputTokens > 0 && *limit > s.startBackend.MaxOutputTokens)) {
+		return fmt.Errorf("%w: session.update cannot raise max_output_tokens above %d", runtimepkg.ErrUnsupportedOperation, s.startBackend.MaxOutputTokens)
+	}
+	// Tools follow the session.start rules (protocol.LiveTool.Validate):
+	// function and web_search only. A hosted tool the start would refuse
+	// (image_generation, mcp, ...) has no reserved budget and no price.
+	if len(delegation.Responses.Tools) > protocol.MaxLiveTools {
+		return fmt.Errorf("%w: session.update carries more than %d tools", runtimepkg.ErrUnsupportedOperation, protocol.MaxLiveTools)
+	}
+	for i, raw := range delegation.Responses.Tools {
+		if err := protocol.NewLiveTool(raw).Validate(); err != nil {
+			return fmt.Errorf("%w: session.update tools[%d]: %v", runtimepkg.ErrUnsupportedOperation, i, err)
+		}
+	}
+	return nil
 }
 
 // Close sends session.close and drains until session.closed or the drain
@@ -825,8 +995,21 @@ func (s *liveStream) handle(event serverEvent, raw []byte) {
 				observation = &protocol.BillingObservation{OperationID: "backend/" + id, ProviderResponseID: id, Model: model, Mode: "backend", Quantities: map[string]int64{}}
 			}
 		}
+		completed, responseID, first := s.recordBackendUsage(event)
+		// The first terminal event of a backend response completes its
+		// operation with the token and hosted-tool counts, so a schedule that
+		// prices the backend (Resia) can settle it. A response whose model was
+		// never named stays pending: a complete operation must name its model.
+		if first && observation != nil && observation.Model != "" && responseID == observation.ProviderResponseID {
+			if quantities, ok := backendQuantities(completed); ok {
+				observation.Quantities = quantities
+				observation.Complete = true
+			}
+		}
 		s.providerEvent(event.Type, raw, observation)
-		s.recordBackendUsage(event)
+		if first {
+			s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: marshalData(map[string]string{"provider_request_id": responseID}), Extensions: s.extension(event.Event)})
+		}
 	case "session.closed":
 		s.providerEvent(event.Type, raw, billing.Duration("voice", s.billingModel, "streaming", raw, 1000, "usage", "seconds"))
 		seconds := 0.0
@@ -879,49 +1062,59 @@ func (s *liveStream) recordVoiceSnapshot(seconds float64, final bool, reason str
 	}
 }
 
-// recordBackendUsage reads a nested response.completed (or legacy
-// response.done) and records its usage once per response id. Function calls
-// are the application's to run; only hosted web_search calls are counted as
-// billable tool calls, from the completed output items.
-func (s *liveStream) recordBackendUsage(event serverEvent) {
+// recordBackendUsage reads a nested terminal response event
+// (response.completed, legacy response.done, response.incomplete,
+// response.failed or response.cancelled) and records its usage once per
+// response id. It returns the recorded usage, the response id, and true only
+// for the first terminal event of that response; a replay returns false. A
+// failed or cancelled response without usage records zero tokens. Function
+// calls are the application's to run; only hosted web_search calls are
+// counted as billable tool calls, from the completed output items.
+func (s *liveStream) recordBackendUsage(event serverEvent) (BackendUsage, string, bool) {
 	if len(event.Event) == 0 {
-		return
+		return BackendUsage{}, "", false
 	}
 	var nested nestedResponseEvent
 	if json.Unmarshal(event.Event, &nested) != nil || nested.Response == nil {
-		return
+		return BackendUsage{}, "", false
 	}
 	switch nested.Type {
 	case "response.completed", "response.done", "response.incomplete":
+		if nested.Response.Usage == nil {
+			return BackendUsage{}, "", false
+		}
+	case "response.failed", "response.cancelled":
 	default:
-		if nested.Type == "response.output_item.done" && nested.Item != nil && nested.Item.Type == "web_search_call" && nested.Response != nil && nested.Response.ID != "" {
+		if nested.Type == "response.output_item.done" && nested.Item != nil && nested.Item.Type == "web_search_call" && nested.Response.ID != "" {
 			s.usageMu.Lock()
 			usage := s.usage.Backend[nested.Response.ID]
 			usage.ToolCalls++
 			s.usage.Backend[nested.Response.ID] = usage
 			s.usageMu.Unlock()
 		}
-		return
+		return BackendUsage{}, "", false
 	}
-	if nested.Response.ID == "" || nested.Response.Usage == nil {
-		return
+	if nested.Response.ID == "" {
+		return BackendUsage{}, "", false
 	}
 	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
 	usage, seen := s.usage.Backend[nested.Response.ID]
 	if seen && usage.Completed {
 		// A replayed completion for a response already accounted: keep the
 		// native envelope (already forwarded) but do not re-observe usage.
-		s.usageMu.Unlock()
-		return
+		return usage, nested.Response.ID, false
 	}
 	usage.Completed = true
-	usage.InputTokens = nested.Response.Usage.InputTokens
-	usage.OutputTokens = nested.Response.Usage.OutputTokens
-	if nested.Response.Usage.InputTokensDetails != nil {
-		usage.CachedInputTokens = nested.Response.Usage.InputTokensDetails.CachedTokens
-	}
-	if nested.Response.Usage.OutputTokensDetails != nil {
-		usage.ReasoningTokens = nested.Response.Usage.OutputTokensDetails.ReasoningTokens
+	if reported := nested.Response.Usage; reported != nil {
+		usage.InputTokens = reported.InputTokens
+		usage.OutputTokens = reported.OutputTokens
+		if reported.InputTokensDetails != nil {
+			usage.CachedInputTokens = reported.InputTokensDetails.CachedTokens
+		}
+		if reported.OutputTokensDetails != nil {
+			usage.ReasoningTokens = reported.OutputTokensDetails.ReasoningTokens
+		}
 	}
 	// The completed output list is authoritative for hosted tool calls when
 	// the vendor includes it; forwarded lifecycle snapshots may carry an empty
@@ -936,8 +1129,33 @@ func (s *liveStream) recordBackendUsage(event serverEvent) {
 		usage.ToolCalls = listed
 	}
 	s.usage.Backend[nested.Response.ID] = usage
-	s.usageMu.Unlock()
-	s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: marshalData(map[string]string{"provider_request_id": nested.Response.ID}), Extensions: s.extension(event.Event)})
+	return usage, nested.Response.ID, true
+}
+
+// backendQuantities renders one completed backend response as billing
+// quantities in the LLM token split (relay/llm normalizeOpenAIUsage): input
+// without its cached part, cached input, output without its reasoning part,
+// reasoning, and hosted web search calls, each in thousandths. It refuses
+// counts that cannot be split (cached above input, reasoning above output).
+func backendQuantities(usage BackendUsage) (map[string]int64, bool) {
+	if usage.InputTokens < 0 || usage.OutputTokens < 0 || usage.CachedInputTokens < 0 || usage.ReasoningTokens < 0 || usage.ToolCalls < 0 ||
+		usage.CachedInputTokens > usage.InputTokens || usage.ReasoningTokens > usage.OutputTokens {
+		return nil, false
+	}
+	quantities := map[string]int64{
+		"input_tokens":        usage.InputTokens - usage.CachedInputTokens,
+		"cached_input_tokens": usage.CachedInputTokens,
+		"output_tokens":       usage.OutputTokens - usage.ReasoningTokens,
+		"reasoning_tokens":    usage.ReasoningTokens,
+		"web_search_calls":    usage.ToolCalls,
+	}
+	for unit, count := range quantities {
+		if count > math.MaxInt64/1000 {
+			return nil, false
+		}
+		quantities[unit] = count * 1000
+	}
+	return quantities, true
 }
 
 func (s *liveStream) handleError(event serverEvent, raw []byte) {
