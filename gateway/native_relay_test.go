@@ -718,6 +718,7 @@ func TestNativeRelayVoiceRoutesForwardOnlyTheirModelSelector(t *testing.T) {
 		relayapi.QwenTranslationRoutePath + "?model=qwen3.8-livetranslate-flash-realtime",
 		relayapi.LiveRoutePath,
 		relayapi.BidiRoutePath,
+		relayapi.MetaRealtimeRoutePath,
 		"/v1/live/sessions",
 	} {
 		conn, _, err := websocket.Dial(ctx, local.URL+target, &websocket.DialOptions{HTTPHeader: nativeHeaders("sk_speko_agent_owned")})
@@ -744,6 +745,7 @@ func TestNativeRelayVoiceRoutesForwardOnlyTheirModelSelector(t *testing.T) {
 		relayapi.RealtimeRoutePath + "?model=gpt-realtime-2.1", // valid query, not an upgrade
 		relayapi.LiveRoutePath + "?model=gpt-live-1",
 		relayapi.BidiRoutePath + "?model=gemini-3.8-live",
+		relayapi.MetaRealtimeRoutePath + "?model=muse-realtime-voice-1.0",
 		"/v1/live/sessions?model=gpt-live-1",
 		"/v1/stt/stream?model=fixture",
 	} {

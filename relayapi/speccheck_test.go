@@ -440,6 +440,16 @@ func wireSchemaTable() []struct {
 		{relayapi.LiveContentPart{}, asyncapi("LiveContentPart")},
 		{relayapi.LiveDelegationConfig{}, asyncapi("LiveDelegationConfig")},
 		{relayapi.LiveResponsesConfig{}, asyncapi("LiveResponsesConfig")},
+		{relayapi.MetaRealtimeHandshake{}, asyncapi("MetaRealtimeHandshake")},
+		{relayapi.MetaRealtimeSession{}, asyncapi("MetaRealtimeSession")},
+		{relayapi.MetaRealtimeAudio{}, asyncapi("MetaRealtimeAudio")},
+		{relayapi.MetaRealtimeAudioInput{}, asyncapi("MetaRealtimeAudioInput")},
+		{relayapi.MetaRealtimeAudioOutput{}, asyncapi("MetaRealtimeAudioOutput")},
+		{relayapi.MetaRealtimeAudioFormat{}, asyncapi("MetaRealtimeAudioFormat")},
+		{relayapi.MetaRealtimeTurnDetection{}, asyncapi("MetaRealtimeTurnDetection")},
+		{relayapi.MetaRealtimeVADSettings{}, asyncapi("MetaRealtimeVADSettings")},
+		{relayapi.MetaRealtimeDelegation{}, asyncapi("MetaRealtimeDelegation")},
+		{relayapi.MetaRealtimeHistoryItem{}, asyncapi("MetaRealtimeHistoryItem")},
 	}
 }
 

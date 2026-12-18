@@ -662,7 +662,9 @@ connectors.
   `protocol` (`protocol.SpeechProtocol`): `openai.realtime.v1`,
   `openai.live.v1`, `google.live.v1`, `xai.realtime.v1`,
   `openai.realtime.translation.v1`, `alibaba.livetranslate.v1`,
-  `inworld.realtime.v1` or `fishaudio.realtime.v1`. The
+  `inworld.realtime.v1`, `fishaudio.realtime.v1` or `meta.realtime.v1`
+  (Meta Muse Realtime Voice, served natively on `/v1/voice/realtime`; its
+  handshake session rides `VoiceSessionConfigure.meta_realtime`). The
   connector checks it against its embedded catalog before it reads a
   credential and dispatches the matching adapter.
 - Live plans may carry the `backend_input`, `backend_output` and
@@ -700,7 +702,7 @@ consumes that header and never sends it upstream. A model request also needs:
 | `GET /v1/stt/stream`, `GET /v1/tts/stream` | WebSocket speech streams |
 | `POST /v1/llm/responses`, `POST /v1/stt/transcriptions`, `POST /v1/tts/speech` | HTTP |
 | `GET /v1/realtime`, `/v1/realtime/translations`, `/v1/realtime/translations/qwen` | WebSocket. Exactly one `?model=` query parameter |
-| `GET /v1/live`, `/v1/live/sessions`, `/v1/bidi` | WebSocket. No query parameters. `/v1/live/sessions` is sent to the Router's `/v1/live` |
+| `GET /v1/live`, `/v1/live/sessions`, `/v1/bidi`, `/v1/voice/realtime` | WebSocket. No query parameters; the first frame names the model. `/v1/live/sessions` is sent to the Router's `/v1/live` |
 | `GET /v1/models`, `GET /metrics` | Answered locally |
 
 WebSocket frames are limited to 2 MiB. Redirects from the Router are refused.

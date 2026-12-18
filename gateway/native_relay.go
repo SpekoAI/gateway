@@ -72,13 +72,15 @@ var nativeHTTPRoutes = map[string]bool{
 }
 
 // The Router's native voice routes. True marks the routes whose model is the
-// one query parameter; GPT-Live and Gemini name it in their first frame.
+// one query parameter; GPT-Live, Gemini and Muse Realtime Voice name it in
+// their first frame.
 var nativeVoiceRoutes = map[string]bool{
 	relayapi.RealtimeRoutePath:        true,
 	relayapi.TranslationRoutePath:     true,
 	relayapi.QwenTranslationRoutePath: true,
 	relayapi.LiveRoutePath:            false,
 	relayapi.BidiRoutePath:            false,
+	relayapi.MetaRealtimeRoutePath:    false,
 	nativeLiveSessionsPath:            false,
 }
 
