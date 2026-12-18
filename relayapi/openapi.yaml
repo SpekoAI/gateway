@@ -1,5 +1,5 @@
-# json-mirror: openapi.json sha256:4ba0c8b2a7e9f25dd84548894068e78da2be7b9f39a705bb6cfabcb2262ae25d
-# yaml-body: sha256:5a3b0158828579eeb620d99c269f080f1318afa64477e78b48b48b3679e99704
+# json-mirror: openapi.json sha256:8192b8609b4623453aca731e5791a2795f982010d6f94eeab68dc9d91202dcb1
+# yaml-body: sha256:a6262fe20a2ede1329803f116c226fce6d167091820ebad910015d4af90dabbe
 #
 # This YAML document is the hand-authored, human-readable source of the HTTP
 # contract. openapi.json is its checked-in JSON mirror: the same document,
@@ -932,24 +932,27 @@ components:
           $ref: "#/components/schemas/BatchAudioLimits"
         endpoint:
           type: string
-          enum: [/v1/realtime, /v1/live, /v1/bidi, /v1/realtime/translations, /v1/realtime/translations/qwen]
+          enum: [/v1/realtime, /v1/live, /v1/bidi, /v1/realtime/translations, /v1/realtime/translations/qwen, /v1/voice/realtime]
           description: >-
             The public Router WebSocket route an S2S model is served on;
             omitted for every other kind, whose routes are fixed per kind.
             Select the model exactly: /v1/realtime, /v1/realtime/translations
             and /v1/realtime/translations/qwen take it as the `model` query
             parameter, /v1/live in the first session.start frame,
-            /v1/bidi in the first setup frame. A model sent to another route
+            /v1/bidi in the first setup frame, /v1/voice/realtime in the first
+            handshake frame. A model sent to another route
             is refused with capability_unsupported.
         protocol:
           type: string
-          enum: [openai.realtime.v1, xai.realtime.v1, openai.live.v1, google.live.v1, openai.realtime.translation.v1, alibaba.livetranslate.v1, inworld.realtime.v1]
+          enum: [openai.realtime.v1, xai.realtime.v1, openai.live.v1, google.live.v1, openai.realtime.translation.v1, alibaba.livetranslate.v1, inworld.realtime.v1, meta.realtime.v1]
           description: >-
             The native event protocol the S2S route speaks; omitted for every
             other kind. It also tells a client how to frame its messages: the
             OpenAI, xAI, Inworld, GPT-Live, OpenAI translation and Alibaba
             LiveTranslate protocols tag every message by "type"; google.live.v1 uses its
-            single top-level key.
+            single top-level key; meta.realtime.v1 wraps every event in an
+            envelope ({"event_id", "type", "message"}) whose message.type the
+            vendor acts on.
         benchmark:
           $ref: "#/components/schemas/ModelBenchmark"
       required:

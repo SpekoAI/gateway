@@ -1,0 +1,32 @@
+[
+  {
+    "model": "muse-realtime-voice-1.0",
+    "authorization": {"access_token": "ignored-by-the-router"},
+    "session": {
+      "instructions": "You are a friendly assistant. Keep answers short.",
+      "audio": {
+        "input": {
+          "format": {"type": "audio/pcm", "rate": 24000},
+          "turn_detection": {
+            "create_response": true,
+            "vad_settings": {"type": "native_vad", "endpointing_delay_ms": 600}
+          }
+        },
+        "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "rain"}
+      },
+      "max_output_tokens": 512,
+      "delegation": {"type": "CLIENT"},
+      "delegation_instructions": "## Delegated Backend Capabilities\n\nThe backend can use these tools:\n- `get_weather`: Get the current weather for a city.",
+      "preseeded_history": [
+        {"role": "user", "text": "I'd like to change my delivery address."},
+        {"role": "assistant", "text": "Sure. What's the new address?"}
+      ]
+    }
+  },
+  {"event_id": "evt_1", "type": "input_audio_buffer.append", "message": {"type": "input_audio_buffer.append", "audio": "AAAAAA=="}},
+  {"event_id": "evt_2", "type": "conversation.item.create", "message": {"type": "conversation.item.create", "item": {"type": "commentary", "role": "delegation_output", "delegation_id": "dlg_1", "content": [{"type": "input_text", "text": "54 degrees and light rain."}]}}},
+  {"event_id": "evt_3", "type": "response.create", "message": {"type": "response.create"}},
+  {"event_id": "evt-srv-1", "type": "session.created", "message": {"type": "session.created", "session": {"audio": {"output": {"voice": "rain"}}}}},
+  {"event_id": "evt-srv-2", "type": "response.output_audio.delta", "message": {"type": "response.output_audio.delta", "response_id": "resp_1", "delta": "AAAAAA=="}},
+  {"type": "error", "error": {"code": "budget_exhausted", "message": "the session budget was exhausted", "hint": "Add credit or start a new session.", "retryable": false, "request_id": "req_5cd2f7"}}
+]

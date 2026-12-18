@@ -15,8 +15,9 @@ import (
 // on wss://api.openai.com/v1/live/sessions. Catalog rows carry the protocol,
 // signed relay plans assert it, connectors verify it before touching a
 // credential, and the Router exposes the realtime-shaped protocols, GPT-Live,
-// Gemini Live, and Alibaba LiveTranslate natively on their own public routes
-// (/v1/realtime, /v1/live, /v1/bidi, /v1/realtime/translations/qwen).
+// Gemini Live, Alibaba LiveTranslate and Meta Muse Realtime Voice natively on
+// their own public routes (/v1/realtime, /v1/live, /v1/bidi,
+// /v1/realtime/translations/qwen, /v1/voice/realtime).
 type SpeechProtocol string
 
 const (
@@ -71,6 +72,18 @@ const (
 	// budget groups instead of s2s_duration. Public route: GET
 	// /v1/realtime?model=<id>; the exact model selects this protocol.
 	SpeechProtocolInworldRealtimeV1 SpeechProtocol = "inworld.realtime.v1"
+	// SpeechProtocolMetaRealtimeV1 is Meta Muse Realtime Voice
+	// (muse-realtime-voice-1.0) on wss://api.meta.ai/v1/voice/realtime. Its
+	// event NAMES follow OpenAI Realtime, but every event in both directions
+	// is wrapped in an envelope — {"event_id", "type", "message": {"type",
+	// …}} — and the vendor acts on message.type. The session is configured
+	// once, by a handshake that is the connection's first frame and carries
+	// the model, the key and the whole session; there is no session.update.
+	// The model does not call tools: it delegates, either to the caller
+	// (CLIENT) or to a Muse model through the Responses API (RESPONSES).
+	// Public route: GET /v1/voice/realtime, mirroring the vendor's own path,
+	// with the handshake as the first frame exactly as against the vendor.
+	SpeechProtocolMetaRealtimeV1 SpeechProtocol = "meta.realtime.v1"
 )
 
 // ValidSpeechProtocol reports whether p names a known speech protocol.
@@ -78,7 +91,7 @@ func ValidSpeechProtocol(p SpeechProtocol) bool {
 	switch p {
 	case SpeechProtocolOpenAIRealtimeV1, SpeechProtocolOpenAILiveV1, SpeechProtocolGoogleLiveV1, SpeechProtocolXAIRealtimeV1,
 		SpeechProtocolOpenAIRealtimeTranslationV1, SpeechProtocolAlibabaLiveTranslateV1, SpeechProtocolInworldRealtimeV1,
-		SpeechProtocolFishRealtimeV1:
+		SpeechProtocolFishRealtimeV1, SpeechProtocolMetaRealtimeV1:
 		return true
 	}
 	return false
@@ -100,6 +113,9 @@ func (p SpeechProtocol) PublicRoute() string {
 		// relayapi.QwenTranslationRoutePath; this package cannot import
 		// relayapi, and TestSpeechProtocolsAndPublicRoutes pins the two.
 		return "/v1/realtime/translations/qwen"
+	case SpeechProtocolMetaRealtimeV1:
+		// relayapi.MetaRealtimeRoutePath, pinned by the same test.
+		return "/v1/voice/realtime"
 	}
 	return ""
 }
@@ -534,6 +550,24 @@ var liveTranslateProviderControls = map[string]bool{
 	"input_audio_buffer.clear":  true,
 }
 
+// Meta Muse Realtime Voice client events the hop forwards, by the event type
+// the vendor acts on (the envelope's message.type, which must equal the outer
+// type). input_audio_buffer.append is the media path and the handshake is the
+// admitted session definition, so neither is a control. There is no
+// session.update, conversation.item.truncate or input_audio_buffer.clear on
+// this protocol: the vendor fixes settings at the handshake and trims an
+// interrupted reply itself. input_audio_buffer.commit is valid only on a
+// manual_endpointing session; the vendor refuses it otherwise with an error
+// event that the caller sees verbatim.
+var metaRealtimeProviderControls = map[string]bool{
+	"input_audio_buffer.commit":  true,
+	"response.create":            true,
+	"response.cancel":            true,
+	"conversation.item.create":   true,
+	"delegation.item.create":     true,
+	"delegation.response.create": true,
+}
+
 // Gemini Live client messages the hop forwards, named by their top-level KEY.
 // `setup` is not forwardable (the hop owns it, and it is the admitted session
 // definition) and `realtimeInput` is the media path, so neither appears here.
@@ -580,6 +614,8 @@ func ProviderControlAllowed(protocol SpeechProtocol, controlType string) bool {
 		return liveTranslateProviderControls[controlType]
 	case SpeechProtocolInworldRealtimeV1:
 		return inworldRealtimeProviderControls[controlType]
+	case SpeechProtocolMetaRealtimeV1:
+		return metaRealtimeProviderControls[controlType]
 	}
 	return false
 }
@@ -598,6 +634,8 @@ func ProviderControlTypes(protocol SpeechProtocol) []string {
 		table = liveTranslateProviderControls
 	case SpeechProtocolInworldRealtimeV1:
 		table = inworldRealtimeProviderControls
+	case SpeechProtocolMetaRealtimeV1:
+		table = metaRealtimeProviderControls
 	}
 	types := make([]string, 0, len(table))
 	for name := range table {
@@ -630,6 +668,15 @@ func (c ProviderControl) Validate(protocol SpeechProtocol) error {
 	}
 	if tagged.Type != c.Type {
 		return fmt.Errorf("payload: type tag %q does not match envelope type %q", tagged.Type, c.Type)
+	}
+	if protocol == SpeechProtocolMetaRealtimeV1 {
+		// The vendor acts on message.type, not on the outer tag, so an event
+		// whose two tags disagree, or that the vendor could read differently
+		// from encoding/json, could run a command the allowlist never saw.
+		// Both tags, read exactly, must name the forwarded control.
+		if outer, inner, ok := MetaRealtimeEventTags(c.Payload); !ok || outer != c.Type || inner != c.Type {
+			return fmt.Errorf("payload: type and message.type must be exact type tags equal to %q, in a frame naming no member twice", c.Type)
+		}
 	}
 	if protocol == SpeechProtocolOpenAIRealtimeTranslationV1 && c.Type == "session.update" {
 		if _, err := ValidateTranslationSessionUpdate(c.Payload); err != nil {
@@ -682,6 +729,9 @@ type VoiceSessionConfigure struct {
 	// Carried through to S2SOptions so the adapter sees what the caller asked
 	// for; the adapter still decides whether this model may have one at all.
 	ThinkingLevel string `json:"thinking_level,omitempty"`
+	// MetaRealtime carries the caller's Muse Realtime Voice handshake session
+	// on the native /v1/voice/realtime route. Nil on every other protocol.
+	MetaRealtime *MetaRealtimeOptions `json:"meta_realtime,omitempty"`
 }
 
 // Validate checks the configure document.
@@ -712,6 +762,14 @@ func (c VoiceSessionConfigure) Validate() error {
 			return fmt.Errorf("bidi: %w", err)
 		}
 	}
+	if c.MetaRealtime != nil {
+		if c.Protocol != SpeechProtocolMetaRealtimeV1 {
+			return fmt.Errorf("meta_realtime: valid only for %s", SpeechProtocolMetaRealtimeV1)
+		}
+		if err := c.MetaRealtime.Validate(); err != nil {
+			return fmt.Errorf("meta_realtime: %w", err)
+		}
+	}
 	if c.Live != nil {
 		if c.Protocol != SpeechProtocolOpenAILiveV1 {
 			return fmt.Errorf("live: valid only for %s", SpeechProtocolOpenAILiveV1)
@@ -735,6 +793,7 @@ func (c VoiceSessionConfigure) Options() RequestOptions {
 			Live:          c.Live,
 			Bidi:          c.Bidi,
 			ThinkingLevel: c.ThinkingLevel,
+			MetaRealtime:  c.MetaRealtime,
 		},
 	}
 }

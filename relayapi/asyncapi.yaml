@@ -1,5 +1,5 @@
-# json-mirror: asyncapi.json sha256:23dc89b80d40e74a5413a5806ca9cd7690623e36c16480d0fcf9355c198378e2
-# yaml-body: sha256:abc3a1ea460963971c820ca0c892c697eeec4b185a1de2c5f4fc96da566ff3f7
+# json-mirror: asyncapi.json sha256:d06573aa29a32629ff2d03201b1ad8003c59baf7bb4038d48d21b066a6a07751
+# yaml-body: sha256:9db0f199c84d48ff9993a3009de23644d3a93abc6e82ccef485571131b166164
 #
 # This YAML document is the hand-authored, human-readable source of the
 # WebSocket contract. asyncapi.json is its checked-in JSON mirror: the same
@@ -20,14 +20,15 @@ info:
   version: "1.0.0"
   description: >-
     WebSocket contract of the Speko Router: streaming speech-to-text and
-    text-to-speech sessions, plus the five native speech-to-speech routes.
+    text-to-speech sessions, plus the six native speech-to-speech routes.
     On the STT and TTS routes JSON text frames carry the control messages and
     events documented here and binary frames carry raw audio in the format
     the session.configure frame declared, with no JSON envelope. On
-    /v1/realtime, /v1/live, /v1/bidi, /v1/realtime/translations and
-    /v1/realtime/translations/qwen the Router speaks the OpenAI/xAI Realtime,
-    GPT-Live, Gemini Live, OpenAI realtime translation and Alibaba
-    LiveTranslate protocols natively: audio travels
+    /v1/realtime, /v1/live, /v1/bidi, /v1/realtime/translations,
+    /v1/realtime/translations/qwen and /v1/voice/realtime the Router speaks
+    the OpenAI/xAI Realtime, GPT-Live, Gemini Live, OpenAI realtime
+    translation, Alibaba LiveTranslate and Meta Muse Realtime Voice protocols
+    natively: audio travels
     base64-encoded inside the vendor's own JSON events, the Router forwards a
     bounded set of vendor commands and every vendor server event verbatim,
     and only its own error frame is Router-shaped. The Go types in package
@@ -490,6 +491,79 @@ channels:
         oneOf:
           - $ref: "#/components/messages/bidiServerEvent"
           - $ref: "#/components/messages/wsError"
+  /v1/voice/realtime:
+    description: >-
+      Meta Muse Realtime Voice speech-to-speech, spoken natively on a mirror of
+      the vendor's own wss://api.meta.ai/v1/voice/realtime path. The first text
+      frame MUST be the vendor's handshake ({"model", "authorization",
+      "session"}) naming the exact model (muse-realtime-voice-1.0). The
+      Router validates it strictly before admission — unknown fields are
+      refused. The caller authenticates on the upgrade like every route: the
+      handshake's authorization member is accepted so a vendor client works
+      unchanged, and discarded; the idempotency content hash covers the
+      handshake re-encoded without it. The session is fixed by the handshake (the vendor has no
+      session.update) and audio is mono PCM16 at 24 kHz in both directions;
+      the Router pins both formats. Delegation may be omitted, CLIENT, or
+      RESPONSES on a priced Muse backend (muse-ember-1.1, the default, or
+      muse-spark-1.3) with function tools only; the Router writes the backend
+      model and max_output_tokens (default 8192, at most 32768) into the
+      forwarded handshake, and refuses web_search, other hosted tools and
+      other backend models with capability_unsupported. Each backend step's
+      delegation.response.done usage bills at the backend's token list plus
+      5%, beside the session's connected seconds. Member names are matched
+      exactly: a frame that repeats a member, in any spelling case folding
+      would merge, is refused. After session.created the Router relays the
+      vendor protocol. Every event in both directions is an envelope,
+      {"event_id", "type", "message": {"type", …}}, and the vendor acts on
+      message.type, so a client event whose two type tags differ is
+      refused. The client streams
+      input_audio_buffer.append (base64 audio in message.audio; keep sending
+      silence between turns, since the vendor drops a connection that sends
+      nothing for about two minutes) and may forward
+      input_audio_buffer.commit, response.create, response.cancel,
+      conversation.item.create, delegation.item.create and
+      delegation.response.create; every other type is refused with
+      invalid_request. The client receives every server event verbatim,
+      except that the Router's vendor key is scrubbed from every frame and a
+      user turn's echoed audio is dropped from conversation.item.added and
+      conversation.item.done:
+      session.created, speech and turn markers, transcripts of both sides,
+      response.output_audio.delta, response.done,
+      conversation.delegation.created, delegation events, safety_violation
+      and error. The vendor ends a session after 60 minutes (close 1008) and
+      has no resume. The Router's own terminal error frame (lease_expired,
+      budget_exhausted, provider_unavailable) uses the shared ErrorEvent
+      shape; vendor errors pass through unchanged.
+    bindings:
+      ws:
+        method: GET
+        headers:
+          type: object
+          properties:
+            Idempotency-Key:
+              type: string
+              minLength: 1
+              maxLength: 256
+              description: >-
+                Required on the upgrade request. The content hash covers the
+                handshake's model and session, re-encoded; its authorization
+                member is never hashed.
+          required:
+            - Idempotency-Key
+    publish:
+      operationId: sendMetaRealtimeEvents
+      summary: Muse Realtime Voice client events, forwarded to the model.
+      message:
+        oneOf:
+          - $ref: "#/components/messages/metaRealtimeHandshake"
+          - $ref: "#/components/messages/metaRealtimeClientEvent"
+    subscribe:
+      operationId: receiveMetaRealtimeEvents
+      summary: Muse Realtime Voice server events, plus the Router error frame.
+      message:
+        oneOf:
+          - $ref: "#/components/messages/metaRealtimeServerEvent"
+          - $ref: "#/components/messages/wsError"
 components:
   securitySchemes:
     bearerAuth:
@@ -731,6 +805,31 @@ components:
         usageMetadata sibling beside it.
       payload:
         $ref: "#/components/schemas/BidiServerEvent"
+    metaRealtimeHandshake:
+      name: handshake
+      title: Muse Realtime Voice handshake
+      summary: >-
+        Opens a Muse Realtime Voice session; must be the first text frame on
+        the socket, names the exact model and fixes the session.
+      payload:
+        $ref: "#/components/schemas/MetaRealtimeHandshake"
+    metaRealtimeClientEvent:
+      name: meta realtime client event
+      title: Muse Realtime Voice client event
+      summary: >-
+        One vendor client event in its envelope: input_audio_buffer.append
+        (the media path) or one of the route's bounded commands, forwarded
+        verbatim. The Router reads the type tags and, for audio,
+        message.audio.
+      payload:
+        $ref: "#/components/schemas/MetaRealtimeEvent"
+    metaRealtimeServerEvent:
+      name: meta realtime server event
+      title: Muse Realtime Voice server event
+      summary: >-
+        One vendor server event in its envelope, delivered verbatim.
+      payload:
+        $ref: "#/components/schemas/MetaRealtimeEvent"
     wsError:
       name: error
       title: Terminal error frame
@@ -2038,6 +2137,184 @@ components:
               type: boolean
       required:
         - realtimeInput
+    MetaRealtimeHandshake:
+      type: object
+      description: >-
+        The first frame of a /v1/voice/realtime session: the vendor's own
+        handshake, validated strictly by the Router. authorization is accepted
+        for vendor-client compatibility and never forwarded.
+      properties:
+        model:
+          type: string
+          minLength: 1
+          maxLength: 128
+        authorization:
+          type: object
+          description: >-
+            Ignored. The caller authenticates on the upgrade; the Router
+            supplies its own vendor credential.
+        session:
+          $ref: "#/components/schemas/MetaRealtimeSession"
+      required:
+        - model
+        - session
+      additionalProperties: false
+    MetaRealtimeSession:
+      type: object
+      description: >-
+        The handshake's session object, fixed for the life of the connection.
+      properties:
+        instructions:
+          type: string
+          maxLength: 98304
+        audio:
+          $ref: "#/components/schemas/MetaRealtimeAudio"
+        max_output_tokens:
+          type: integer
+          minimum: 1
+        delegation:
+          $ref: "#/components/schemas/MetaRealtimeDelegation"
+        delegation_instructions:
+          type: string
+          maxLength: 32768
+        preseeded_history:
+          type: array
+          maxItems: 256
+          items:
+            $ref: "#/components/schemas/MetaRealtimeHistoryItem"
+      additionalProperties: false
+    MetaRealtimeAudio:
+      type: object
+      properties:
+        input:
+          $ref: "#/components/schemas/MetaRealtimeAudioInput"
+        output:
+          $ref: "#/components/schemas/MetaRealtimeAudioOutput"
+      additionalProperties: false
+    MetaRealtimeAudioInput:
+      type: object
+      properties:
+        format:
+          $ref: "#/components/schemas/MetaRealtimeAudioFormat"
+        turn_detection:
+          $ref: "#/components/schemas/MetaRealtimeTurnDetection"
+      additionalProperties: false
+    MetaRealtimeAudioOutput:
+      type: object
+      properties:
+        format:
+          $ref: "#/components/schemas/MetaRealtimeAudioFormat"
+        voice:
+          type: string
+          maxLength: 128
+          description: >-
+            A vendor voice id; the default is jade. An unknown id is not an
+            error at the vendor: the session speaks jade and session.created
+            reports the voice in use.
+      additionalProperties: false
+    MetaRealtimeAudioFormat:
+      type: object
+      description: The one format the vendor speaks, in both directions.
+      properties:
+        type:
+          type: string
+          enum:
+            - audio/pcm
+        rate:
+          type: integer
+          enum:
+            - 24000
+      required:
+        - type
+        - rate
+      additionalProperties: false
+    MetaRealtimeTurnDetection:
+      type: object
+      properties:
+        create_response:
+          type: boolean
+        vad_settings:
+          $ref: "#/components/schemas/MetaRealtimeVADSettings"
+      additionalProperties: false
+    MetaRealtimeVADSettings:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - native_vad
+            - manual_endpointing
+        endpointing_delay_ms:
+          type: integer
+          enum:
+            - 200
+            - 400
+            - 600
+            - 800
+            - 1000
+      required:
+        - type
+      additionalProperties: false
+    MetaRealtimeDelegation:
+      type: object
+      description: >-
+        Who handles delegated work. CLIENT hands it to the caller. RESPONSES
+        runs a Muse backend model on the vendor's Responses API, billed per
+        token: muse-ember-1.1 (the default) or muse-spark-1.3, with function
+        tools only.
+      properties:
+        type:
+          type: string
+          enum:
+            - CLIENT
+            - RESPONSES
+        responses:
+          type: object
+          description: The backend configuration of RESPONSES delegation.
+      required:
+        - type
+      additionalProperties: false
+    MetaRealtimeHistoryItem:
+      type: object
+      properties:
+        role:
+          type: string
+          enum:
+            - user
+            - assistant
+            - developer
+        text:
+          type: string
+          minLength: 1
+      required:
+        - role
+        - text
+      additionalProperties: false
+    MetaRealtimeEvent:
+      type: object
+      description: >-
+        A Muse Realtime Voice event envelope, in either direction. message
+        carries the event's fields and repeats its type; the vendor acts on
+        message.type.
+      properties:
+        event_id:
+          type: string
+        type:
+          type: string
+          minLength: 1
+        message:
+          type: object
+          properties:
+            type:
+              type: string
+              minLength: 1
+          required:
+            - type
+          additionalProperties: true
+      required:
+        - type
+        - message
+      additionalProperties: true
     LiveSessionStart:
       type: object
       description: >-

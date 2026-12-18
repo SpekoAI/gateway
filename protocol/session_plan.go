@@ -236,6 +236,10 @@ type S2SOptions struct {
 	// adapter must supply it where it is mandatory and drop it everywhere
 	// else, whatever a caller asks for.
 	ThinkingLevel string `json:"thinking_level,omitempty"`
+	// MetaRealtime carries the Muse-Realtime-Voice-only configuration: the
+	// caller's handshake session from the native /v1/voice/realtime route.
+	// Nil on every other speech-to-speech protocol.
+	MetaRealtime *MetaRealtimeOptions `json:"meta_realtime,omitempty"`
 }
 
 // thinkingLevels are the levels a Gemini Live model accepts. MINIMAL is
@@ -566,6 +570,11 @@ func (o S2SOptions) validate() error {
 	if o.Bidi != nil {
 		if err := o.Bidi.Validate(); err != nil {
 			return fmt.Errorf("bidi: %w", err)
+		}
+	}
+	if o.MetaRealtime != nil {
+		if err := o.MetaRealtime.Validate(); err != nil {
+			return fmt.Errorf("meta_realtime: %w", err)
 		}
 	}
 	if !ValidThinkingLevel(o.ThinkingLevel) {

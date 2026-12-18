@@ -24,6 +24,7 @@ func TestSpeechProtocolsAndPublicRoutes(t *testing.T) {
 		{protocol.SpeechProtocolAlibabaLiveTranslateV1, "/v1/realtime/translations/qwen"},
 		{protocol.SpeechProtocolInworldRealtimeV1, "/v1/realtime"},
 		{protocol.SpeechProtocolFishRealtimeV1, "/v1/realtime"},
+		{protocol.SpeechProtocolMetaRealtimeV1, "/v1/voice/realtime"},
 	} {
 		if !protocol.ValidSpeechProtocol(tc.protocol) {
 			t.Fatalf("%s must be valid", tc.protocol)

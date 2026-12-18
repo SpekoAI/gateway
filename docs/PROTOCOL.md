@@ -662,7 +662,9 @@ connectors.
   `protocol` (`protocol.SpeechProtocol`): `openai.realtime.v1`,
   `openai.live.v1`, `google.live.v1`, `xai.realtime.v1`,
   `openai.realtime.translation.v1`, `alibaba.livetranslate.v1`,
-  `inworld.realtime.v1` or `fishaudio.realtime.v1`. The
+  `inworld.realtime.v1`, `fishaudio.realtime.v1` or `meta.realtime.v1`
+  (Meta Muse Realtime Voice, served natively on `/v1/voice/realtime`; its
+  handshake session rides `VoiceSessionConfigure.meta_realtime`). The
   connector checks it against its embedded catalog before it reads a
   credential and dispatches the matching adapter.
 - Live plans may carry the `backend_input`, `backend_output` and

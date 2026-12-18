@@ -151,6 +151,11 @@ type RelayPlan struct {
 	// Budgets carries at least one group with a positive ceiling; groups are
 	// unique and must be legal for Kind.
 	Budgets []RelayBudget `json:"budgets"`
+	// BackendModel is the delegated backend admitted with an S2S session
+	// (its backend_* budgets above), empty without one. A connector binds
+	// the session's delegation to it, so an edge cannot run a backend the
+	// reservation did not price.
+	BackendModel string `json:"backend_model,omitempty"`
 	// Lease is present for streaming sessions, whose accounting horizon is
 	// extended in slices rather than reserved up front.
 	Lease *RelayLease `json:"lease,omitempty"`
