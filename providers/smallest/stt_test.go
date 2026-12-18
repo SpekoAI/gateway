@@ -170,6 +170,13 @@ func TestSTTAdapterHandshakeAudioAndTranscriptStream(t *testing.T) {
 	if err := json.Unmarshal(tail[1].Data, &last); err != nil || last.Text != "goodbye" || !last.IsLast {
 		t.Fatalf("is_last transcript = %+v, err=%v", last, err)
 	}
+	// The terminal final closes the duration observation. This server sends
+	// no start/duration, so the observation stays incomplete rather than
+	// billing zero seconds.
+	usage := collectSmallestEvents(t, stream.Events(), 1)[0]
+	if usage.Type != protocol.EventUsageObserved || usage.Billing == nil || usage.Billing.Complete || usage.Billing.ProviderRequestID != "sess_1" {
+		t.Fatalf("terminal usage event = %+v, billing=%+v", usage, usage.Billing)
+	}
 	select {
 	case _, ok := <-stream.Events():
 		if ok {
@@ -233,7 +240,8 @@ func TestSTTEmitsEmptyFinalAfterExplicitCommit(t *testing.T) {
 
 func TestSTTCommittedFinalTerminatesAfterClose(t *testing.T) {
 	t.Parallel()
-	stream := &sttStream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 1)}
+	// Room for the empty final and the terminal billing observation.
+	stream := &sttStream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 2)}
 	stream.commitPending.Store(true)
 	stream.closing.Store(true)
 
@@ -243,6 +251,117 @@ func TestSTTCommittedFinalTerminatesAfterClose(t *testing.T) {
 	}
 	if !terminal {
 		t.Fatal("the committed final must terminate a stream after Close")
+	}
+}
+
+// The billed duration is the audio Pulse says it processed: start + duration on
+// the terminal final, silence included, so it holds for Opus as for PCM. The
+// opening observation is incomplete, so a socket lost before is_last settles
+// as unresolved rather than as free audio.
+func TestSTTBillsProcessedDurationOnTerminalFinal(t *testing.T) {
+	t.Parallel()
+	stream := &sttStream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 16), model: "pulse"}
+	frames := []string{
+		`{"type":"transcription","status":"success","session_id":"sess_1","transcript":"hel","is_final":false,"is_last":false,"start":0.0,"duration":1.28}`,
+		`{"type":"transcription","status":"success","session_id":"sess_1","transcript":"hello","is_final":true,"is_last":false,"start":0.0,"duration":4.16}`,
+		`{"type":"transcription","status":"success","session_id":"sess_1","transcript":"bye","is_final":true,"is_last":true,"start":12.48,"duration":0.96}`,
+	}
+	var terminal bool
+	for _, frame := range frames {
+		var err error
+		if terminal, err = stream.handleMessage([]byte(frame)); err != nil {
+			t.Fatalf("handle %s: %v", frame, err)
+		}
+	}
+	if !terminal {
+		t.Fatal("is_last must terminate the stream")
+	}
+	close(stream.events)
+	var billing []*protocol.BillingObservation
+	for event := range stream.events {
+		if event.Billing != nil {
+			billing = append(billing, event.Billing)
+		}
+	}
+	if len(billing) != 2 {
+		t.Fatalf("billing observations = %d, want an opening and a terminal one", len(billing))
+	}
+	opening, final := billing[0], billing[1]
+	if opening.Complete || len(opening.Quantities) != 0 || opening.ProviderRequestID != "sess_1" || opening.Model != "pulse" || opening.Mode != "streaming" {
+		t.Fatalf("opening observation = %+v", opening)
+	}
+	if !final.Complete || final.Quantities["duration_seconds"] != 13_440 || final.QuantityDenominator("duration_seconds") != 1000 || final.ProviderRequestID != "sess_1" {
+		t.Fatalf("terminal observation = %+v, want 13.44 s complete", final)
+	}
+	if err := final.Validate(); err != nil {
+		t.Fatalf("terminal observation invalid: %v", err)
+	}
+	if _, err := protocol.MergeBillingObservation(*opening, *final); err != nil {
+		t.Fatalf("terminal observation does not extend the opening one: %v", err)
+	}
+}
+
+// An is_last without its own position, or a turn final that ends the stream
+// during Close, does not measure every sample sent: the observation stays
+// incomplete even after an earlier frame reported a position.
+func TestSTTCompletesBillingOnlyOnPositionedIsLast(t *testing.T) {
+	t.Parallel()
+	for name, frames := range map[string][]string{
+		"is_last without a position": {
+			`{"type":"transcription","status":"success","session_id":"sess_3","transcript":"hi","is_final":true,"is_last":false,"start":0.0,"duration":2.0}`,
+			`{"type":"transcription","status":"success","session_id":"sess_3","transcript":"bye","is_final":true,"is_last":true}`,
+		},
+		"turn final during close": {
+			`{"type":"transcription","status":"success","session_id":"sess_4","transcript":"hi","is_final":true,"is_last":false,"start":0.0,"duration":2.0}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			stream := &sttStream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 16), model: "pulse"}
+			if name == "turn final during close" {
+				stream.closing.Store(true)
+			}
+			var terminal bool
+			for _, frame := range frames {
+				var err error
+				if terminal, err = stream.handleMessage([]byte(frame)); err != nil {
+					t.Fatalf("handle: %v", err)
+				}
+			}
+			if !terminal {
+				t.Fatal("the last frame must end the stream")
+			}
+			close(stream.events)
+			var last *protocol.BillingObservation
+			for event := range stream.events {
+				if event.Billing != nil {
+					last = event.Billing
+				}
+			}
+			if last == nil || last.Complete || len(last.Quantities) != 0 {
+				t.Fatalf("terminal observation = %+v, want incomplete", last)
+			}
+		})
+	}
+}
+
+// A terminal final with no position reported cannot be measured, so the
+// observation stays incomplete instead of billing zero seconds.
+func TestSTTLeavesBillingIncompleteWithoutPosition(t *testing.T) {
+	t.Parallel()
+	stream := &sttStream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 8), model: "pulse"}
+	if _, err := stream.handleMessage([]byte(`{"type":"transcription","status":"success","session_id":"sess_2","transcript":"bye","is_final":true,"is_last":true}`)); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	close(stream.events)
+	var last *protocol.BillingObservation
+	for event := range stream.events {
+		if event.Billing != nil {
+			last = event.Billing
+		}
+	}
+	if last == nil || last.Complete || len(last.Quantities) != 0 {
+		t.Fatalf("terminal observation = %+v, want incomplete", last)
 	}
 }
 

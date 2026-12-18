@@ -12,6 +12,7 @@ import (
 
 	"github.com/SpekoAI/gateway/internal/batchhttp"
 	"github.com/SpekoAI/gateway/internal/upstream"
+	"github.com/SpekoAI/gateway/metering"
 	"github.com/SpekoAI/gateway/protocol"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
 )
@@ -158,7 +159,12 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 	if payload.Status != "" && payload.Status != "success" && payload.Status != "completed" {
 		return nil, batchhttp.Failed(batchExtensionID, payload.Status)
 	}
+	// Smallest bills pre-recorded audio by its duration, which the response
+	// reports in metadata.duration. A response without it stays incomplete.
+	observation := metering.Duration("request", model, "batch", response.Body, 1000, "metadata", "duration")
+	observation.ProviderRequestID = payload.RequestID
 	result := &runtimepkg.BatchTranscription{
+		Billing:           metering.Report(observation),
 		Text:              strings.TrimSpace(payload.Text),
 		Language:          payload.Language,
 		DurationMS:        batchhttp.SecondsToMS(payload.Metadata.Duration),

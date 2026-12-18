@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/SpekoAI/gateway/internal/upstream"
+	"github.com/SpekoAI/gateway/metering"
 	"github.com/SpekoAI/gateway/protocol"
 	"github.com/SpekoAI/gateway/providers/internal/sttmeta"
 	runtimepkg "github.com/SpekoAI/gateway/runtime"
@@ -175,6 +176,7 @@ func (a *STTAdapter) Open(ctx context.Context, request runtimepkg.AdapterRequest
 		cancel: cancel,
 		events: make(chan runtimepkg.ProviderEvent, a.eventBuffer),
 		done:   make(chan struct{}),
+		model:  request.Plan.Route.Model,
 	}
 	go stream.readLoop()
 	return stream, nil
@@ -249,9 +251,17 @@ type sttStream struct {
 	closing      atomic.Bool
 	closeErr     error
 
+	// model is the plan's model, which the billing observation names.
+	model string
+
 	stateMu           sync.Mutex
 	speechOpen        bool
 	providerRequestID string
+	// processedMillis is the furthest audio position Pulse reported,
+	// start + duration in milliseconds, silence included. On the terminal
+	// final it covers every sample sent, so it is the billed duration.
+	processedMillis int64
+	positionSeen    bool
 	// commitPending distinguishes a startup empty interim from an empty final
 	// produced in response to our explicit finalize control.
 	commitPending atomic.Bool
@@ -420,10 +430,13 @@ func (s *sttStream) handleMessage(payload []byte) (bool, error) {
 	raw := json.RawMessage(append([]byte(nil), payload...))
 	// session_id is the only correlation id Pulse puts on a transcript frame.
 	if message.SessionID != "" && s.setProviderRequestID(message.SessionID) {
-		if err := s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: usageData(message.SessionID)}); err != nil {
+		// The opening observation stays incomplete until the terminal final,
+		// so a socket lost before then settles as unresolved, not as free audio.
+		if err := s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: usageData(message.SessionID), Billing: s.billing(false)}); err != nil {
 			return false, err
 		}
 	}
+	framePosition, framePositioned := s.observePosition(payload)
 	// A transcript frame carries status "success". An error can arrive as
 	// type "error", status "error", or a bare `error` string; Smallest
 	// documents none of those shapes for this socket, so all three are
@@ -474,7 +487,58 @@ func (s *sttStream) handleMessage(payload []byte) (bool, error) {
 		s.finalSeen.Store(true)
 	}
 	// is_last is the session terminator and always accompanies is_final.
-	return message.IsLast || (message.IsFinal && closing), nil
+	terminal := message.IsLast || (message.IsFinal && closing)
+	if terminal {
+		// Only is_last covers every sample sent, and only its own position
+		// measures them. A turn final that ends the stream during Close, or an
+		// is_last without a usable position, leaves the observation incomplete:
+		// the attempt settles as unresolved rather than on a partial duration.
+		billing := s.billing(false)
+		if message.IsLast && framePositioned {
+			billing = s.billing(true)
+			billing.Quantities["duration_seconds"] = framePosition
+		}
+		if err := s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: usageData(s.currentProviderRequestID()), Billing: billing}); err != nil {
+			return false, err
+		}
+	}
+	return terminal, nil
+}
+
+// observePosition records start + duration from a transcription frame. Pulse
+// reports both "in seconds of the audio you sent, to millisecond precision",
+// and start + duration "never decreases within a session" (docs.smallest.ai,
+// Response Format, read 2026-12-18). A frame without both fields, or with a
+// value finer than a millisecond, moves nothing.
+func (s *sttStream) observePosition(payload []byte) (int64, bool) {
+	start, startOK := metering.Quantity(payload, 1000, "start")
+	duration, durationOK := metering.Quantity(payload, 1000, "duration")
+	if !startOK || !durationOK {
+		return 0, false
+	}
+	position := start + duration
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if !s.positionSeen || position > s.processedMillis {
+		s.processedMillis = position
+	}
+	s.positionSeen = true
+	return position, true
+}
+
+// billing is the session's one duration observation. Smallest bills the audio
+// it processed, which Pulse reports itself, so the count holds for every
+// encoding, Opus included. The caller completes it only on is_last, with that
+// frame's own position (handleMessage).
+func (s *sttStream) billing(complete bool) *protocol.BillingObservation {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	observation := &protocol.BillingObservation{OperationID: "stream", Model: s.model, Mode: "streaming", ProviderRequestID: s.providerRequestID, Quantities: map[string]int64{}}
+	if complete && s.positionSeen {
+		observation.Quantities["duration_seconds"] = s.processedMillis
+		observation.Complete = true
+	}
+	return observation
 }
 
 func (s *sttStream) emit(event runtimepkg.ProviderEvent) error {

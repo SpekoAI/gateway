@@ -61,6 +61,42 @@ func TestBatchTranscribePostsRawBody(t *testing.T) {
 	if result.Text != "Hello there. Hi." || result.DurationMS != 1823170 || result.ProviderRequestID != "rq1" || len(result.Segments) != 2 {
 		t.Fatalf("result = %+v", result)
 	}
+	// Smallest bills pre-recorded audio by the duration it reports.
+	if result.Billing == nil || !result.Billing.Complete || len(result.Billing.Operations) != 1 {
+		t.Fatalf("billing = %+v", result.Billing)
+	}
+	if op := result.Billing.Operations[0]; op.Model != "pulse" || op.Mode != "batch" || op.ProviderRequestID != "rq1" || op.Quantities["duration_seconds"] != 1_823_170 || !op.Complete {
+		t.Fatalf("billing operation = %+v", op)
+	}
+	if err := result.Billing.Validate(); err != nil {
+		t.Fatalf("billing report invalid: %v", err)
+	}
+}
+
+// A response without metadata.duration cannot be measured, so its billing
+// report stays incomplete instead of billing zero seconds.
+func TestBatchTranscribeLeavesBillingIncompleteWithoutDuration(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		_, _ = w.Write([]byte(`{"request_id":"rq2","status":"success","text":"Hi."}`))
+	}))
+	defer server.Close()
+	adapter, err := NewBatch(BatchConfig{HTTPClient: server.Client(), AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true})
+	if err != nil {
+		t.Fatalf("adapter: %v", err)
+	}
+	result, err := adapter.Transcribe(context.Background(), runtimepkg.BatchTranscribeRequest{
+		Plan: batchPlan(server.URL + "/waves/v1/stt/"), Options: protocol.RequestOptions{Language: "en"},
+		Media: protocol.MediaFormat{Encoding: "pcm_s16le", SampleRateHz: 16000, Channels: 1},
+		Audio: strings.NewReader("RIFF....WAVE"), AudioBytes: 12,
+	})
+	if err != nil {
+		t.Fatalf("transcribe: %v", err)
+	}
+	if result.Billing == nil || result.Billing.Complete || result.Billing.Operations[0].Complete {
+		t.Fatalf("billing = %+v, want incomplete", result.Billing)
+	}
 }
 
 // TestBatchTranscribeDefaultsRequiredLanguageAndReadsNumericSpeakers: the
