@@ -872,8 +872,25 @@ class NativeSpeechStream(stt.RecognizeStream):
                 )
             previous_end, self._last_speech_end = self._last_speech_end, speech_end
 
+            # The 1.6 s cap includes the VAD prefix and captured trailing silence.
+            # Finalize can leave a very short first utterance pending until
+            # more speech. End this physical request at the real local boundary.
+            # No speculative flush, pending commit or timed writer can straddle it.
+            drain = (
+                self._session_stream
+                and previous_end is None
+                and not self._stt_turns
+                and self._nova_input is None
+                and self._commit_release is None
+                and self._commit_answer is None
+                and self._channels == 1
+                and self._sample_rate == 16_000
+                and 0 < self._processed_samples - self._request_start_sample <= 25_600
+                and getattr(self._gateway_stream, "drain_short_nova", False) is True
+            )
+
             async def finish() -> None:
-                await self._finish_turn(speech_end)
+                await self._finish_turn(speech_end, drain=drain)
                 if self._dropped_all:
                     # None of this request joined the previous turn.
                     self._last_speech_end = previous_end
@@ -1617,7 +1634,9 @@ class NativeSpeechStream(stt.RecognizeStream):
         )
         return release.result()
 
-    async def _finish_turn(self, speech_end: int | None = None, *, close: bool = False) -> None:
+    async def _finish_turn(
+        self, speech_end: int | None = None, *, close: bool = False, drain: bool = False
+    ) -> None:
         assert self._gateway_stream is not None and self._receiver is not None
         stream, receiver = self._gateway_stream, self._receiver
         resumed = False
@@ -1630,14 +1649,17 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._reconsider_turn()
                 return
             resumed = True
-        if self._session_stream and not close:
+        if self._session_stream and not close and not drain:
             # The request stays open for the next turn.
             await self._begin_commit(stream, speech_end, resumed=resumed)
             await self._await_commit(receiver)
             self._reconsider_turn()
             return
         self._finishing = True
-        await stream.flush()
+        # CloseStream already drains Nova. Do not also request a Finalize
+        # over the same opening audio. Wait for the terminal usage frame.
+        if not drain:
+            await stream.flush()
         await stream.finish()
         await self._wait_for_receiver(stream, receiver, self._terminal)
         if not (

@@ -319,6 +319,19 @@ class LiveKitSTTStream:
         return self._session.metadata.get("commit_ids") is True
 
     @property
+    def drain_short_nova(self) -> bool:
+        """The owner admits a fresh request after this short opening."""
+        route = self._session.metadata.get("route")
+        return (
+            isinstance(route, dict)
+            and (route.get("provider"), route.get("model")) == ("deepgram", "nova-3")
+            and self._generation == 0
+            and self.commit_ids
+            and not self.turn_events
+            and getattr(self._session, "drain_short_nova", False) is True
+        )
+
+    @property
     def nova_flush_overlap(self) -> bool:
         """The session owner can permit overlapping Nova finalization with local silence."""
         return self.commit_ids and getattr(self._session, "nova_flush_overlap", False) is True

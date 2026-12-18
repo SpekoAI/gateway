@@ -827,6 +827,12 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   fails the stream. Late words for a published interval go to the owner's
   `correct_nova` callback with the original socket and commit. They cannot
   start another turn. Other providers retain wire order.
+- An admitted Nova-3 owner can expose `drain_short_nova` to settle a
+  first short web interruption. At the first local VAD end, if the request
+  has at most 1.6 seconds of 16 kHz mono input and no pending or timed
+  flush, the SDK sends `session.close` and waits for the final report.
+  The next onset opens a separate request without replaying input.
+  A drop still fails the stream. Longer turns retain their connection.
 - An owner can offer a funded, ready stream through `prepared_nova` and
   `take_prepared_nova`. After a real quiet window the SDK may claim it
   before speech. A miss leaves the onset path in charge. On streams with
