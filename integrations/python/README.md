@@ -835,9 +835,10 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   mono input with peak magnitude at most 32 PCM counts since the commit.
   A new onset, any louder sample or a different word preserves the final.
   The closing commit, usage and terminal report are unchanged.
-- An admitted Nova-3 owner can expose `drain_short_nova` to settle a
-  first short web interruption. At the first local VAD end, if the request
-  has at most 1.6 seconds of 16 kHz mono input and no pending or timed
+- An admitted Nova-3 owner can expose `drain_short_nova` to settle short
+  web questions and interruptions. At the first local VAD endpoint of
+  each fresh request, if the request contains at most four seconds of
+  16 kHz mono input and has no pending or timed
   flush, the SDK sends `session.close` and waits for the final report.
   The next onset opens a separate request without replaying input.
   A drop still fails the stream. Longer turns retain their connection.

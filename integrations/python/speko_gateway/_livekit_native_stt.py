@@ -874,20 +874,20 @@ class NativeSpeechStream(stt.RecognizeStream):
                 )
             previous_end, self._last_speech_end = self._last_speech_end, speech_end
 
-            # The 1.6 s cap includes the VAD prefix and captured trailing silence.
-            # Finalize can leave a very short first utterance pending until
-            # more speech. End this physical request at the real local boundary.
+            # Finalize can leave the last word pending until another question.
+            # Only drain the first utterance of a fresh request. Its four
+            # seconds include the VAD prefix and captured trailing silence.
             # No speculative flush, pending commit or timed writer can straddle it.
             drain = (
                 self._session_stream
-                and previous_end is None
+                and (previous_end is None or previous_end <= self._request_start_sample)
                 and not self._stt_turns
                 and self._nova_input is None
                 and self._commit_release is None
                 and self._commit_answer is None
                 and self._channels == 1
                 and self._sample_rate == 16_000
-                and 0 < self._processed_samples - self._request_start_sample <= 25_600
+                and 0 < self._processed_samples - self._request_start_sample <= 64_000
                 and getattr(self._gateway_stream, "drain_short_nova", False) is True
             )
 

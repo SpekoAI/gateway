@@ -28,12 +28,13 @@ class Detector(ControlledVAD):
 
 
 @pytest.mark.parametrize(
-    "mode", ["drain", "limit", "no_opt_in", "other_provider", "long", "empty", "drop"]
+    "mode",
+    ["drain", "again", "limit", "no_opt_in", "other_provider", "long", "empty", "drop"],
 )
 async def test_owner_can_drain_a_short_first_nova_turn_and_reopen_without_replay(mode):
     source = Detector()
     frames, controls = [], []
-    drain = mode in {"drain", "limit", "empty", "drop"}
+    drain = mode in {"drain", "again", "limit", "empty", "drop"}
 
     async def handle(request):
         index = len(frames)
@@ -65,6 +66,8 @@ async def test_owner_can_drain_a_short_first_nova_turn_and_reopen_without_replay
                     }
                 )
             elif control["type"] == "session.close":
+                if mode == "again" and index == 1:
+                    await ws.send_json({"type": "transcript.final", "text": "next"})
                 if drain and index == 0:
                     if mode == "drop":
                         await ws.close()
@@ -78,7 +81,9 @@ async def test_owner_can_drain_a_short_first_nova_turn_and_reopen_without_replay
     class Owner(RelaySpeechClient):
         async def open(self, *args, **kwargs):
             session = await super().open(*args, **kwargs)
-            session.drain_short_nova = mode != "no_opt_in" and len(frames) == 1
+            session.drain_short_nova = mode != "no_opt_in" and (
+                len(frames) == 1 or mode == "again"
+            )
             return session
 
     async with peer(handle) as origin:
@@ -110,7 +115,7 @@ async def test_owner_can_drain_a_short_first_nova_turn_and_reopen_without_replay
                 await next_event(stream)
             ).type is stt.SpeechEventType.START_OF_SPEECH
             if mode in {"long", "limit"}:
-                for _ in range(80 if mode == "long" else 79):
+                for _ in range(200 if mode == "long" else 199):
                     await push(stream, source, first)
             source.emit(vad.VADEventType.END_OF_SPEECH)
             if mode == "drop":
@@ -143,10 +148,14 @@ async def test_owner_can_drain_a_short_first_nova_turn_and_reopen_without_replay
             assert len(frames) == (2 if drain else 1)
             if drain:
                 assert frames == [
-                    bytes(first.data) * (80 if mode == "limit" else 1),
+                    bytes(first.data) * (200 if mode == "limit" else 1),
                     bytes(second.data),
                 ]
-                assert controls[1] == ["input.commit", "input.commit", "session.close"]
+                assert controls[1] == (
+                    ["session.close"]
+                    if mode == "again"
+                    else ["input.commit", "input.commit", "session.close"]
+                )
         finally:
             await stream.aclose()
             await model.aclose()
