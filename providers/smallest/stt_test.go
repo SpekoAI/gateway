@@ -301,6 +301,50 @@ func TestSTTBillsProcessedDurationOnTerminalFinal(t *testing.T) {
 	}
 }
 
+// An is_last without its own position, or a turn final that ends the stream
+// during Close, does not measure every sample sent: the observation stays
+// incomplete even after an earlier frame reported a position.
+func TestSTTCompletesBillingOnlyOnPositionedIsLast(t *testing.T) {
+	t.Parallel()
+	for name, frames := range map[string][]string{
+		"is_last without a position": {
+			`{"type":"transcription","status":"success","session_id":"sess_3","transcript":"hi","is_final":true,"is_last":false,"start":0.0,"duration":2.0}`,
+			`{"type":"transcription","status":"success","session_id":"sess_3","transcript":"bye","is_final":true,"is_last":true}`,
+		},
+		"turn final during close": {
+			`{"type":"transcription","status":"success","session_id":"sess_4","transcript":"hi","is_final":true,"is_last":false,"start":0.0,"duration":2.0}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			stream := &sttStream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 16), model: "pulse"}
+			if name == "turn final during close" {
+				stream.closing.Store(true)
+			}
+			var terminal bool
+			for _, frame := range frames {
+				var err error
+				if terminal, err = stream.handleMessage([]byte(frame)); err != nil {
+					t.Fatalf("handle: %v", err)
+				}
+			}
+			if !terminal {
+				t.Fatal("the last frame must end the stream")
+			}
+			close(stream.events)
+			var last *protocol.BillingObservation
+			for event := range stream.events {
+				if event.Billing != nil {
+					last = event.Billing
+				}
+			}
+			if last == nil || last.Complete || len(last.Quantities) != 0 {
+				t.Fatalf("terminal observation = %+v, want incomplete", last)
+			}
+		})
+	}
+}
+
 // A terminal final with no position reported cannot be measured, so the
 // observation stays incomplete instead of billing zero seconds.
 func TestSTTLeavesBillingIncompleteWithoutPosition(t *testing.T) {

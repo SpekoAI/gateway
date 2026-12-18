@@ -436,7 +436,7 @@ func (s *sttStream) handleMessage(payload []byte) (bool, error) {
 			return false, err
 		}
 	}
-	s.observePosition(payload)
+	framePosition, framePositioned := s.observePosition(payload)
 	// A transcript frame carries status "success". An error can arrive as
 	// type "error", status "error", or a bare `error` string; Smallest
 	// documents none of those shapes for this socket, so all three are
@@ -489,7 +489,16 @@ func (s *sttStream) handleMessage(payload []byte) (bool, error) {
 	// is_last is the session terminator and always accompanies is_final.
 	terminal := message.IsLast || (message.IsFinal && closing)
 	if terminal {
-		if err := s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: usageData(s.currentProviderRequestID()), Billing: s.billing(true)}); err != nil {
+		// Only is_last covers every sample sent, and only its own position
+		// measures them. A turn final that ends the stream during Close, or an
+		// is_last without a usable position, leaves the observation incomplete:
+		// the attempt settles as unresolved rather than on a partial duration.
+		billing := s.billing(false)
+		if message.IsLast && framePositioned {
+			billing = s.billing(true)
+			billing.Quantities["duration_seconds"] = framePosition
+		}
+		if err := s.emit(runtimepkg.ProviderEvent{Type: protocol.EventUsageObserved, Data: usageData(s.currentProviderRequestID()), Billing: billing}); err != nil {
 			return false, err
 		}
 	}
@@ -501,24 +510,26 @@ func (s *sttStream) handleMessage(payload []byte) (bool, error) {
 // and start + duration "never decreases within a session" (docs.smallest.ai,
 // Response Format, read 2026-12-18). A frame without both fields, or with a
 // value finer than a millisecond, moves nothing.
-func (s *sttStream) observePosition(payload []byte) {
+func (s *sttStream) observePosition(payload []byte) (int64, bool) {
 	start, startOK := metering.Quantity(payload, 1000, "start")
 	duration, durationOK := metering.Quantity(payload, 1000, "duration")
 	if !startOK || !durationOK {
-		return
+		return 0, false
 	}
+	position := start + duration
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	if position := start + duration; !s.positionSeen || position > s.processedMillis {
+	if !s.positionSeen || position > s.processedMillis {
 		s.processedMillis = position
 	}
 	s.positionSeen = true
+	return position, true
 }
 
 // billing is the session's one duration observation. Smallest bills the audio
 // it processed, which Pulse reports itself, so the count holds for every
-// encoding, Opus included. It completes only on the terminal final and only
-// when Pulse reported a position.
+// encoding, Opus included. The caller completes it only on is_last, with that
+// frame's own position (handleMessage).
 func (s *sttStream) billing(complete bool) *protocol.BillingObservation {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
