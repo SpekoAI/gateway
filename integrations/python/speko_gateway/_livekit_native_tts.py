@@ -67,7 +67,10 @@ def _retrieve(task: asyncio.Task[Any]) -> None:
 class _Conn:
     """One admitted stream and the one task that reads its events."""
 
-    def __init__(self, stream: LiveKitTTSStream, options: dict[str, Any]) -> None:
+    def __init__(
+        self, stream: LiveKitTTSStream, options: dict[str, Any], progress: asyncio.Event
+    ) -> None:
+        self._progress = progress
         self.stream, self.options = stream, options
         self.characters = 0
         # Text was appended and the audio of its utterance is not done.
@@ -107,6 +110,7 @@ class _Conn:
         await self.stream.finish()
         self.close_sent = True
         self.cancel_and_close_sent = cancel
+        self._progress.set()
         await asyncio.shield(self.reader)
 
     async def close(self, *, cancel: bool = False) -> None:
@@ -228,6 +232,7 @@ class NativeTTS:
         self._conn: _Conn | None = None
         self._closing: dict[asyncio.Task[None], _Conn] = {}
         self._closed = False
+        self._progress = asyncio.Event()
         self._paired = False
         self._interrupted = False
         self._preparing: asyncio.Task[None] | None = None
@@ -261,7 +266,9 @@ class NativeTTS:
         self._pending = _Preparation(
             options, current, owner, copy_context(), live_reply
         )
-        if self._preparing is None:
+        if self._preparing is not None:
+            self._progress.set()  # A live reply can replace a waiting ordinary request.
+        else:
             task = asyncio.create_task(
                 self._prepare_after_close(), name="speko.tts.replace"
             )
@@ -279,8 +286,11 @@ class NativeTTS:
                     if not self._interrupted and not request.live_reply:
                         return
                     if self._closing and not self._can_overlap(request):
-                        await asyncio.wait(self._closing)
-                        continue  # the newest caller may have replaced the request
+                        # Recheck after either the closing controls or terminal
+                        # report. Only the coordinator consumes these wakeups.
+                        self._progress.clear()
+                        await self._progress.wait()
+                        continue
                     # The worker's admission predicate belongs to the selected
                     # caller. Creating the task in its context also works on 3.10.
                     await request.context.run(
@@ -391,7 +401,7 @@ class NativeTTS:
     async def _admit(self, options: dict[str, Any]) -> _Conn:
         stream = await LiveKitTTSBridge(self._client, **options).start()
         self._paired = stream.release_after_reply
-        return _Conn(stream, options)
+        return _Conn(stream, options, self._progress)
 
     async def _rotate(self, old: _Conn, sink: asyncio.Queue[Any]) -> _Conn:
         if self._closed:
@@ -439,8 +449,12 @@ class NativeTTS:
         conn.sink = None
         task = asyncio.create_task(conn.close(cancel=cancel))
         self._closing[task] = conn
-        task.add_done_callback(self._closing.pop)
-        task.add_done_callback(_retrieve)
+        task.add_done_callback(self._retired)
+
+    def _retired(self, task: asyncio.Task[None]) -> None:
+        self._closing.pop(task)
+        self._progress.set()
+        _retrieve(task)
 
     async def aclose(self) -> None:
         self._closed = True

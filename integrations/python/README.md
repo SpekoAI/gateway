@@ -271,7 +271,8 @@ stream's lease itself.
   It can also request a separate admission while a single stream drains
   its final report. An interrupted stream must have sent `input.cancel`
   then `session.close`. An idle stream with unchanged settings must have
-  sent `session.close` without a reply attached. The old reader has no
+  sent `session.close` without a reply attached. A waiting preparation
+  rechecks eligibility as soon as those controls are sent. The old reader has no
   output sink. Its grant and usage report remain separate. The model needs
   its own grant or a funded call covering both routes. Paired streams and ordinary opens
   still wait for closure. Duplicate in-flight requests for the same
@@ -833,7 +834,8 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
   the repeated word only on an uninterrupted request with no new onset,
   a single matching word, and up to eight seconds of complete 16 kHz
   mono input with peak magnitude at most 32 PCM counts since the commit.
-  A new onset, any louder sample or a different word preserves the final.
+  This includes the last partial detector window. A new onset, any
+  louder sample or a different word preserves the final.
   The closing commit, usage and terminal report are unchanged.
 - An admitted Nova-3 owner can expose `drain_short_nova` to settle short
   web questions and interruptions. At the first local VAD endpoint of

@@ -552,12 +552,17 @@ async def test_idle_overlap_needs_same_options_and_a_written_close(
             model.prepare_reply(lambda: True, owner=owner)
             await asyncio.sleep(0.03)
             assert native._preparing is not None and relay.connections == 1
+            if not changed:
+                resume.set()
+                await until(lambda: native._conn is not None, timeout=1)
+                assert relay.active == 2 and not relay.closed[0]
         finally:
             resume.set()
             relay.first_close_gate.set()
         with bind_tts_reply(owner):
             assert PCM["two"] in await speak(model)
-        assert relay.connections == 2 and relay.closed[0]
+        await until(lambda: relay.closed[0])
+        assert relay.connections == 2
 
 
 async def test_repeated_live_preparation_never_replays_an_uncertain_open(
@@ -594,6 +599,7 @@ async def test_repeated_live_preparation_never_replays_an_uncertain_open(
 
 async def test_live_reply_never_opens_ahead_of_cancellation_controls(monkeypatch):
     relay = Relay(hold_first=True)
+    relay.first_close_gate = asyncio.Event()
     async with model_on(relay) as model:
         entered, resume = asyncio.Event(), asyncio.Event()
         end = native_tts._Conn._end
@@ -614,11 +620,39 @@ async def test_live_reply_never_opens_ahead_of_cancellation_controls(monkeypatch
             assert relay.connections == 1
             assert "input.cancel" not in relay.controls[0]
             assert model._native._preparing is not None
+            resume.set()
+            await until(lambda: model._native._conn is not None, timeout=1)
+            assert relay.controls[0][-2:] == ["input.cancel", "session.close"]
+            assert not relay.closed[0] and relay.active == 2
+            assert relay.controls[1] == []
         finally:
             resume.set()
+            relay.first_close_gate.set()
         with bind_tts_reply(owner):
             assert PCM["two"] in await speak(model)
         assert relay.controls[0][-2:] == ["input.cancel", "session.close"]
+        assert relay.connections == 2
+
+
+async def test_live_reply_rechecks_a_waiting_ordinary_replacement() -> None:
+    relay = Relay(hold_first=True)
+    relay.first_close_gate = asyncio.Event()
+    async with model_on(relay) as model:
+        await interrupt(model, relay, heard=True)
+        await until(lambda: "session.close" in relay.controls[0])
+        owner = object()
+        try:
+            model.prepare_replacement(lambda: True, owner=object())
+            await until(lambda: model._native._lock.locked())
+            assert relay.connections == 1
+            model.prepare_reply(lambda: True, owner=owner)
+            await until(lambda: model._native._conn is not None, timeout=1)
+            assert not relay.closed[0] and relay.active == 2
+            assert relay.controls[1] == []
+        finally:
+            relay.first_close_gate.set()
+        with bind_tts_reply(owner):
+            assert PCM["two"] in await speak(model)
         assert relay.connections == 2
 
 

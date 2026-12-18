@@ -28,6 +28,8 @@ from speko_gateway.livekit import STT
         "novel",
         "word_boundary",
         "loud",
+        "partial_loud",
+        "partial_quiet",
         "new_onset",
         "no_opt_in",
         "other_provider",
@@ -106,6 +108,9 @@ async def test_scribe_terminal_tail_needs_fresh_audio_to_repeat_a_word(case):
             assert (
                 await next_event(stream)
             ).type is stt.SpeechEventType.START_OF_SPEECH
+            if case.startswith("partial_"):
+                # An older, equally long quiet window cannot prove a silent tail.
+                await push(stream, source, audio(80, b"\0\0"))
             source.emit(vad.VADEventType.END_OF_SPEECH)
             assert (await next_event(stream)).alternatives[0].text == "Use the gate!"
             assert (await next_event(stream)).type is stt.SpeechEventType.END_OF_SPEECH
@@ -121,9 +126,13 @@ async def test_scribe_terminal_tail_needs_fresh_audio_to_repeat_a_word(case):
                 assert (
                     await next_event(stream)
                 ).type is stt.SpeechEventType.START_OF_SPEECH
+            if case.startswith("partial_"):
+                # Input closes before the detector classifies this final window.
+                value = b"\0\0" if case == "partial_quiet" else b"\x21\x00"
+                stream.push_frame(audio(80, value))
             stream.end_input()
             events = [event async for event in stream]
-            if case in ("idle", "idle_decoded"):
+            if case in ("idle", "idle_decoded", "partial_quiet"):
                 assert events == []
             else:
                 assert [
@@ -136,4 +145,4 @@ async def test_scribe_terminal_tail_needs_fresh_audio_to_repeat_a_word(case):
             await model.aclose()
             await client.aclose()
     assert controls == ["input.commit", "input.commit", "session.close"]
-    assert len(pcm) == 5 * 320 * 2
+    assert len(pcm) == (5 * 320 + (160 if case.startswith("partial_") else 0)) * 2

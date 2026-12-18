@@ -637,6 +637,10 @@ class NativeSpeechStream(stt.RecognizeStream):
         audio.last_padded = audio.real_fed
         self._push_vad_audio(self._frame(bytes(size)), padding=True)
 
+    def _remember_audio(self, real: bytes) -> None:
+        self._history.extend(real)
+        del self._history[: -30 * self._sample_rate * 2 * self._channels]
+
     async def _consume_vad(self) -> None:
         assert self._vad_stream is not None
         self._unpadded_samples = 0
@@ -674,8 +678,7 @@ class NativeSpeechStream(stt.RecognizeStream):
                 self._unpadded_samples = self._unpadded_samples + samples if len(real) == len(raw) else 0
                 self._queued_samples -= samples
                 self._available_samples -= samples
-                self._history.extend(real)
-                del self._history[: -30 * self._sample_rate * 2 * self._channels]
+                self._remember_audio(real)
                 self._last_vad_index = event.samples_index
                 self._processed_samples += samples
                 boundary = None
@@ -742,6 +745,9 @@ class NativeSpeechStream(stt.RecognizeStream):
             # No later utterance can arrive beyond this explicit input fence.
             if self._unprocessed:
                 real = self._vad_audio.acknowledge(bytes(self._unprocessed))
+                # Keep the final PCM proof aligned with the processed clock
+                # even if the detector never classified its partial window.
+                self._remember_audio(real)
                 if self._nova_input is not None:
                     self._nova_input.acknowledge(real)
                 elif real:
