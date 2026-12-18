@@ -18,20 +18,29 @@ import (
 	"unicode"
 )
 
+// MaxDepth is the deepest nesting of objects and arrays a document may have.
+// It bounds the walk's recursion and the visitor's path. A Meta handshake's
+// deepest legitimate member (a tool's JSON Schema) sits well inside it.
+const MaxDepth = 64
+
 // Visit is called with each member name and the names of the members that
-// enclose it (array elements share their array's path). Returning an error
-// refuses the document; returning skip leaves the member's value unchecked.
+// enclose it (array elements share their array's path). The path is shared
+// by the walk and valid only during the call: copy it to keep it. Returning
+// an error refuses the document; returning skip leaves the member's value
+// unchecked.
 type Visit func(path []string, name string) (skip bool, err error)
 
-// Unambiguous refuses raw unless it is one JSON value in which no object
-// names a member twice, exactly or under Unicode case folding.
+// Unambiguous refuses raw unless it is one JSON value, nested at most
+// MaxDepth deep, in which no object names a member twice, exactly or under
+// Unicode case folding.
 func Unambiguous(raw []byte) error { return Walk(raw, nil) }
 
 // Walk is Unambiguous with visit also applied to every member name.
 func Walk(raw []byte, visit Visit) error {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
-	if err := walkValue(decoder, nil, visit); err != nil {
+	w := walker{decoder: decoder, visit: visit}
+	if err := w.value(0); err != nil {
 		return err
 	}
 	if _, err := decoder.Token(); err == nil {
@@ -40,54 +49,77 @@ func Walk(raw []byte, visit Visit) error {
 	return nil
 }
 
-func walkValue(decoder *json.Decoder, path []string, visit Visit) error {
-	token, err := decoder.Token()
+// walker holds one walk's state. path is a single stack of the enclosing
+// member names, pushed and popped around each member, so a level costs one
+// slot rather than a copy of every name above it.
+type walker struct {
+	decoder *json.Decoder
+	visit   Visit
+	path    []string
+}
+
+func (w *walker) value(depth int) error {
+	token, err := w.decoder.Token()
 	if err != nil {
 		return err
+	}
+	if delim, ok := token.(json.Delim); ok && (delim == '{' || delim == '[') && depth >= MaxDepth {
+		return fmt.Errorf("the document nests deeper than %d levels", MaxDepth)
 	}
 	switch token {
 	case json.Delim('{'):
 		seen := map[string]string{}
-		for decoder.More() {
-			key, err := decoder.Token()
+		for w.decoder.More() {
+			key, err := w.decoder.Token()
 			if err != nil {
 				return err
 			}
 			name, _ := key.(string)
 			folded := fold(name)
 			if previous, ok := seen[folded]; ok {
-				return fmt.Errorf("member %q repeats %q", strings.Join(append(path, name), "."), previous)
+				return fmt.Errorf("member %q repeats %q", w.joined(name), previous)
 			}
 			seen[folded] = name
 			skip := false
-			if visit != nil {
-				if skip, err = visit(path, name); err != nil {
+			if w.visit != nil {
+				if skip, err = w.visit(w.path, name); err != nil {
 					return err
 				}
 			}
 			if skip {
 				var ignored json.RawMessage
-				if err := decoder.Decode(&ignored); err != nil {
+				if err := w.decoder.Decode(&ignored); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := walkValue(decoder, append(path[:len(path):len(path)], name), visit); err != nil {
+			w.path = append(w.path, name)
+			err = w.value(depth + 1)
+			w.path = w.path[:len(w.path)-1]
+			if err != nil {
 				return err
 			}
 		}
-		_, err = decoder.Token() // }
+		_, err = w.decoder.Token() // }
 		return err
 	case json.Delim('['):
-		for decoder.More() {
-			if err := walkValue(decoder, path, visit); err != nil {
+		for w.decoder.More() {
+			if err := w.value(depth + 1); err != nil {
 				return err
 			}
 		}
-		_, err = decoder.Token() // ]
+		_, err = w.decoder.Token() // ]
 		return err
 	}
 	return nil
+}
+
+// joined is the dotted path of a member named name at the current level.
+func (w *walker) joined(name string) string {
+	if len(w.path) == 0 {
+		return name
+	}
+	return strings.Join(w.path, ".") + "." + name
 }
 
 // fold maps a name to one representative of its case-folding class: each
