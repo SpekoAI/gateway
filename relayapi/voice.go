@@ -198,6 +198,19 @@ func DecodeLiveSessionStart(raw []byte) (LiveSessionStart, error) {
 	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
 		return LiveSessionStart{}, fmt.Errorf("session.start frame carries trailing content")
 	}
+	// An omitted speech_eagerness means the vendor default. An explicit null
+	// or "" decodes to the same empty value, so presence is read from the raw
+	// frame: a field that is present must name one of the three values.
+	if start.Session.SpeechEagerness == "" {
+		var presence struct {
+			Session struct {
+				SpeechEagerness json.RawMessage `json:"speech_eagerness"`
+			} `json:"session"`
+		}
+		if err := json.Unmarshal(raw, &presence); err == nil && presence.Session.SpeechEagerness != nil {
+			return LiveSessionStart{}, fmt.Errorf("session.start is not a valid frame: speech_eagerness must be low, medium, or high when present")
+		}
+	}
 	return start, nil
 }
 

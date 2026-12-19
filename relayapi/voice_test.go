@@ -154,3 +154,12 @@ func TestLiveSessionStartAcceptsSpeechEagerness(t *testing.T) {
 		t.Fatalf("omitted speech_eagerness: %+v %v", start.Session, err)
 	}
 }
+
+func TestLiveSessionStartRefusesExplicitEmptySpeechEagerness(t *testing.T) {
+	for _, value := range []string{`""`, `null`} {
+		_, err := relayapi.DecodeLiveSessionStart([]byte(`{"type":"session.start","session":{"model":"gpt-live-1.2","speech_eagerness":` + value + `}}`))
+		if err == nil || !strings.Contains(err.Error(), "speech_eagerness") {
+			t.Fatalf("speech_eagerness %s: err = %v, want a speech_eagerness refusal", value, err)
+		}
+	}
+}
