@@ -316,6 +316,7 @@ func TestLocalPlannerResolvesOpenAIRealtimeRowsByModel(t *testing.T) {
 		{"gpt-realtime-2", "openai.realtime.v1", "gpt-realtime-2", "wss://api.openai.com/v1/realtime"},
 		{"gpt-realtime-2.1", "openai.realtime.v1", "gpt-realtime-2.1", "wss://api.openai.com/v1/realtime"},
 		{"gpt-live-1", "openai.live.v1", "gpt-live-1", "wss://api.openai.com/v1/live/sessions"},
+		{"gpt-live-1.2", "openai.live.v1", "gpt-live-1.2", "wss://api.openai.com/v1/live/sessions"},
 	} {
 		request := localPlanRequest()
 		request.Kind = protocol.SessionKindRealtime
