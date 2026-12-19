@@ -400,9 +400,6 @@ func TestSTTAdapterNormalizesLanguageButKeepsAggregators(t *testing.T) {
 	for _, testCase := range []struct{ in, want string }{
 		{in: "en-US", want: "en"},
 		{in: "PT-BR", want: "pt"},
-		{in: "fil", want: "tl"},
-		{in: "FIL-PH", want: "tl"},
-		{in: "tl", want: "tl"},
 		// A naive split on "-" turns this into "multi", which Pulse rejects.
 		{in: "multi-south-indic", want: "multi-south-indic"},
 		{in: "north_indic", want: "north_indic"},
@@ -520,6 +517,14 @@ func TestSTTAdapterRejectsUnsupportedRequests(t *testing.T) {
 		},
 		// The endpoint is signed into the plan; pointing it at the wrong path
 		// would send audio to a resource with a different protocol.
+		"Filipino": {
+			mutate: func(request *runtimepkg.AdapterRequest) { request.Options.Language = "FIL-PH" },
+			want:   "does not support Filipino",
+		},
+		"Tagalog": {
+			mutate: func(request *runtimepkg.AdapterRequest) { request.Options.Language = "tl" },
+			want:   "does not support Filipino",
+		},
 		"wrong endpoint path": {
 			mutate: func(request *runtimepkg.AdapterRequest) {
 				request.Plan.Route.Endpoint = strings.Replace(request.Plan.Route.Endpoint, "/waves/v1/stt/live", "/waves/v1/tts/live", 1)
