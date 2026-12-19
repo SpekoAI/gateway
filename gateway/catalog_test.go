@@ -321,6 +321,7 @@ func TestModelsDiscoveryCarriesSpeechProtocol(t *testing.T) {
 	catalog := fetchCatalog(t, "/v1/models")
 	want := map[string]string{
 		"openai:gpt-live-1":       "openai.live.v1",
+		"openai:gpt-live-1.2":     "openai.live.v1",
 		"openai:gpt-realtime-2.1": "openai.realtime.v1",
 		"openai:gpt-realtime-2":   "openai.realtime.v1",
 	}

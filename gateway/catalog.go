@@ -136,8 +136,11 @@ var providerCatalog = []CatalogEntry{
 	// (session.start on /v1/live/sessions with no query parameters, continuous
 	// audio without commits, delegation instead of tool calls). The model is
 	// explicitly selectable only — it never joins automatic selection — so
-	// the row lists exactly its one model and resolution reaches it by name.
-	{Provider: "openai", Kind: protocol.SessionKindRealtime, Adapter: "openai.live.v1", Protocol: protocol.SpeechProtocolOpenAILiveV1, DefaultModel: "gpt-live-1", Models: []string{"gpt-live-1"}, DefaultVoice: "marin", Transport: protocol.TransportWebSocket, Endpoint: "wss://api.openai.com/v1/live/sessions"},
+	// resolution reaches each model by name. gpt-live-1.2 (developers.openai.com
+	// models/gpt-live-1.2, read 2026-12-19) is the same Live wire and $0.05/min
+	// audio rate; its video input rides WebRTC only, which this WebSocket row
+	// never carries, so its $0.07/min video rate cannot apply here.
+	{Provider: "openai", Kind: protocol.SessionKindRealtime, Adapter: "openai.live.v1", Protocol: protocol.SpeechProtocolOpenAILiveV1, DefaultModel: "gpt-live-1", Models: []string{"gpt-live-1", "gpt-live-1.2"}, DefaultVoice: "marin", Transport: protocol.TransportWebSocket, Endpoint: "wss://api.openai.com/v1/live/sessions"},
 	// Gemini 3.8 Live is Google's current Live API generation (ai.google.dev
 	// models, 2026-09-16): gemini-3.8-live is the low-latency default and
 	// gemini-3.8-live-extended-thinking the reasoning tier, both on the SAME
