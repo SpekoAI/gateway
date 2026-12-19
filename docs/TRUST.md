@@ -104,6 +104,16 @@ What the provider receives:
 - Smallest receives the caller's optional `speed` in each Lightning TTS
   request. Palabra receives it in `voice_options.speed` when the socket opens
   and defaults to 1. Gateway plan requests exclude these options.
+- Pulse live and file recognition reject Filipino (`fil`) and Tagalog (`tl`)
+  before sending audio. Neither code appears in the [Pulse language
+  list](https://docs.smallest.ai/model-cards/speech-to-text/pulse).
+  A live plan can authorize a fallback to another provider. If Pulse is
+  the only route, the session error carries `provider.code=unsupported_language`
+  and `retryable=false`.
+- Inworld can receive up to 20 rendered pause tags in prepared speech text.
+  Only `<break time="300ms" />`, `<break time="500ms" />` and
+  `<break time="1s" />` are allowed. The complete tags count against both
+  the character limit and the provider's UTF-16 limit.
 
 ### Instance reports
 
@@ -437,7 +447,7 @@ request memory and out of durable records and logs.
   Each adapter compares the prepared body with the funded settings before
   sending a single POST to its validated endpoint. The connector key is sent
   in the authorization header. The client refuses redirects and body replay.
-- Inworld and Speechify accept plain text only in prepared speech. Inworld
+- Inworld accepts plain text and the three bounded break tags above. It
   requires a matching UTF-16 input report, with at most two vendor units per
   Unicode scalar. Speechify receives no markup or pronunciation expansions.
   Speko absorbs any excess vendor units over the scalar count.

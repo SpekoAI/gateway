@@ -295,6 +295,9 @@ func TestAdapterRedialsWhenCartesiaClosesTheIdleSocket(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			// Wait for the client write to return. Closing during a write tests
+			// uncertain delivery instead of the intended socket state.
+			readyToClose := make(chan struct{}, 1)
 			var connections atomic.Int32
 			server := newTTSServer(t, func(ctx context.Context, request *http.Request, conn *websocket.Conn) {
 				number := connections.Add(1)
@@ -326,7 +329,11 @@ func TestAdapterRedialsWhenCartesiaClosesTheIdleSocket(t *testing.T) {
 					}
 					break
 				}
-				closeSocket(conn)
+				select {
+				case <-readyToClose:
+					closeSocket(conn)
+				case <-t.Context().Done():
+				}
 			})
 			defer server.Close()
 
@@ -342,6 +349,7 @@ func TestAdapterRedialsWhenCartesiaClosesTheIdleSocket(t *testing.T) {
 				if got := strings.Join(eventTypes(events), ","); got != "audio.started,audio.frame,alignment,audio.done" || string(events[1].Audio) != string([]byte{want}) {
 					t.Fatalf("connection %d events = %s audio=%v", want, got, events[1].Audio)
 				}
+				readyToClose <- struct{}{}
 				waitForDisconnect(t, providerStream)
 			}
 			if err := providerStream.Close(context.Background()); err != nil {
@@ -369,6 +377,9 @@ func TestAdapterReportsRetryableErrorWhenCartesiaClosesMidUtterance(t *testing.T
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			// Wait for the client write to return. Closing during a write tests
+			// uncertain delivery instead of the intended socket state.
+			readyToClose := make(chan struct{}, 1)
 			server := newTTSServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
 				first, err := readGeneration(ctx, conn)
 				if err != nil {
@@ -379,7 +390,11 @@ func TestAdapterReportsRetryableErrorWhenCartesiaClosesMidUtterance(t *testing.T
 					t.Errorf("chunk: %v", err)
 					return
 				}
-				closeSocket(conn)
+				select {
+				case <-readyToClose:
+					closeSocket(conn)
+				case <-t.Context().Done():
+				}
 			})
 			defer server.Close()
 
@@ -390,6 +405,7 @@ func TestAdapterReportsRetryableErrorWhenCartesiaClosesMidUtterance(t *testing.T
 			if got := strings.Join(eventTypes(collectProviderEvents(t, providerStream.Events(), 2)), ","); got != "audio.started,audio.frame" {
 				t.Fatalf("events = %s", got)
 			}
+			readyToClose <- struct{}{}
 			var failure *runtimepkg.ProviderError
 			select {
 			case event, ok := <-providerStream.Events():

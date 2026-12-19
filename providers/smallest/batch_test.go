@@ -124,6 +124,29 @@ func TestBatchTranscribeDefaultsRequiredLanguageAndReadsNumericSpeakers(t *testi
 	}
 }
 
+func TestPulseRejectsUnsupportedLanguageBeforeUpload(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unsupported language reached the provider")
+	}))
+	defer server.Close()
+	adapter, err := NewBatch(BatchConfig{HTTPClient: server.Client(), AllowedEndpointHosts: []string{"127.0.0.1"}, AllowInsecureEndpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, language := range []string{"fil", "fil-PH", "tl", "TL_PH"} {
+		_, err := adapter.Transcribe(t.Context(), runtimepkg.BatchTranscribeRequest{
+			Plan: batchPlan(server.URL + "/waves/v1/stt/"), Options: protocol.RequestOptions{Language: language},
+			Media: protocol.MediaFormat{Encoding: "pcm_s16le", SampleRateHz: 16000, Channels: 1},
+			Audio: strings.NewReader("RIFF"), AudioBytes: 4,
+		})
+		var providerErr *runtimepkg.ProviderError
+		if !errors.As(err, &providerErr) || providerErr.Code != "unsupported_language" || providerErr.Retryable || providerErr.Hint == "" {
+			t.Fatalf("language %q: %v", language, err)
+		}
+	}
+}
+
 func TestBatchTranscribeRefusals(t *testing.T) {
 	t.Parallel()
 	adapter, _ := NewBatch(BatchConfig{})

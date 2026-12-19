@@ -437,6 +437,27 @@ func TestSTTAdapterNormalizesLanguageButKeepsAggregators(t *testing.T) {
 	}
 }
 
+func TestSTTAdapterRejectsUnsupportedLanguageBeforeDial(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unsupported language reached the provider")
+	}))
+	defer server.Close()
+	adapter, err := NewSTT(smallestSTTConfig(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, language := range []string{"fil", "FIL-PH", "tl", "tl_PH"} {
+		request := smallestSTTRequest(server.URL)
+		request.Options.Language = language
+		_, err := adapter.Open(t.Context(), request)
+		var providerErr *runtimepkg.ProviderError
+		if !errors.As(err, &providerErr) || providerErr.Code != "unsupported_language" || providerErr.Retryable || providerErr.Hint == "" {
+			t.Fatalf("language %q: %v", language, err)
+		}
+	}
+}
+
 func TestSTTAdapterRejectsUnsupportedRequests(t *testing.T) {
 	t.Parallel()
 	server := newSmallestSTTServer(t, func(context.Context, *http.Request, *websocket.Conn) {})
