@@ -104,6 +104,13 @@ What the provider receives:
 - Smallest receives the caller's optional `speed` in each Lightning TTS
   request. Palabra receives it in `voice_options.speed` when the socket opens
   and defaults to 1. Gateway plan requests exclude these options.
+- For Pulse live and file recognition, Smallest receives the Filipino
+  language hint `fil` as `tl` in the request query. The signed plan keeps
+  the original hint.
+- Inworld can receive up to 20 rendered pause tags in prepared speech text.
+  Only `<break time="300ms" />`, `<break time="500ms" />` and
+  `<break time="1s" />` are allowed. The complete tags count against both
+  the character limit and the provider's UTF-16 limit.
 
 ### Instance reports
 
