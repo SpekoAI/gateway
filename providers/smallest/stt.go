@@ -638,7 +638,11 @@ func pulseLanguage(hint string) (string, error) {
 	language := normalizeLanguage(hint)
 	base, _, _ := strings.Cut(language, "_")
 	if base == "fil" || base == "tl" {
-		return "", errors.New("smallest pulse does not support Filipino or Tagalog")
+		return "", &runtimepkg.ProviderError{
+			Code:    "unsupported_language",
+			Message: "Smallest Pulse does not support Filipino or Tagalog",
+			Hint:    "Route Filipino or Tagalog audio to a transcription provider that supports it.",
+		}
 	}
 	return language, nil
 }

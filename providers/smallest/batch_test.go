@@ -140,7 +140,8 @@ func TestPulseRejectsUnsupportedLanguageBeforeUpload(t *testing.T) {
 			Media: protocol.MediaFormat{Encoding: "pcm_s16le", SampleRateHz: 16000, Channels: 1},
 			Audio: strings.NewReader("RIFF"), AudioBytes: 4,
 		})
-		if err == nil || !strings.Contains(err.Error(), "does not support Filipino") {
+		var providerErr *runtimepkg.ProviderError
+		if !errors.As(err, &providerErr) || providerErr.Code != "unsupported_language" || providerErr.Retryable || providerErr.Hint == "" {
 			t.Fatalf("language %q: %v", language, err)
 		}
 	}

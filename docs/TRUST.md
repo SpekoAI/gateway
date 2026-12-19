@@ -107,6 +107,9 @@ What the provider receives:
 - Pulse live and file recognition reject Filipino (`fil`) and Tagalog (`tl`)
   before sending audio. Neither code appears in the [Pulse language
   list](https://docs.smallest.ai/model-cards/speech-to-text/pulse).
+  A live plan can authorize a fallback to another provider. If Pulse is
+  the only route, the session error carries `provider.code=unsupported_language`
+  and `retryable=false`.
 - Inworld can receive up to 20 rendered pause tags in prepared speech text.
   Only `<break time="300ms" />`, `<break time="500ms" />` and
   `<break time="1s" />` are allowed. The complete tags count against both

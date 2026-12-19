@@ -437,6 +437,27 @@ func TestSTTAdapterNormalizesLanguageButKeepsAggregators(t *testing.T) {
 	}
 }
 
+func TestSTTAdapterRejectsUnsupportedLanguageBeforeDial(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unsupported language reached the provider")
+	}))
+	defer server.Close()
+	adapter, err := NewSTT(smallestSTTConfig(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, language := range []string{"fil", "FIL-PH", "tl", "tl_PH"} {
+		request := smallestSTTRequest(server.URL)
+		request.Options.Language = language
+		_, err := adapter.Open(t.Context(), request)
+		var providerErr *runtimepkg.ProviderError
+		if !errors.As(err, &providerErr) || providerErr.Code != "unsupported_language" || providerErr.Retryable || providerErr.Hint == "" {
+			t.Fatalf("language %q: %v", language, err)
+		}
+	}
+}
+
 func TestSTTAdapterRejectsUnsupportedRequests(t *testing.T) {
 	t.Parallel()
 	server := newSmallestSTTServer(t, func(context.Context, *http.Request, *websocket.Conn) {})
@@ -517,14 +538,6 @@ func TestSTTAdapterRejectsUnsupportedRequests(t *testing.T) {
 		},
 		// The endpoint is signed into the plan; pointing it at the wrong path
 		// would send audio to a resource with a different protocol.
-		"Filipino": {
-			mutate: func(request *runtimepkg.AdapterRequest) { request.Options.Language = "FIL-PH" },
-			want:   "does not support Filipino",
-		},
-		"Tagalog": {
-			mutate: func(request *runtimepkg.AdapterRequest) { request.Options.Language = "tl" },
-			want:   "does not support Filipino",
-		},
 		"wrong endpoint path": {
 			mutate: func(request *runtimepkg.AdapterRequest) {
 				request.Plan.Route.Endpoint = strings.Replace(request.Plan.Route.Endpoint, "/waves/v1/stt/live", "/waves/v1/tts/live", 1)
