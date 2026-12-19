@@ -200,6 +200,28 @@ type LiveOptions struct {
 	History []LiveHistoryItem `json:"history,omitempty"`
 	// Delegation selects the delegation mode. Nil selects client delegation.
 	Delegation *LiveDelegation `json:"delegation,omitempty"`
+	// SpeechEagerness sets how soon the model starts a reply. Empty sends
+	// nothing, so the vendor default (medium) applies. The vendor accepts it
+	// only at session start.
+	SpeechEagerness LiveSpeechEagerness `json:"speech_eagerness,omitempty"`
+}
+
+// LiveSpeechEagerness is the GPT-Live session.speech_eagerness setting.
+type LiveSpeechEagerness string
+
+const (
+	LiveSpeechEagernessLow    LiveSpeechEagerness = "low"
+	LiveSpeechEagernessMedium LiveSpeechEagerness = "medium"
+	LiveSpeechEagernessHigh   LiveSpeechEagerness = "high"
+)
+
+// Validate accepts empty (the vendor default) and the three vendor values.
+func (e LiveSpeechEagerness) Validate() error {
+	switch e {
+	case "", LiveSpeechEagernessLow, LiveSpeechEagernessMedium, LiveSpeechEagernessHigh:
+		return nil
+	}
+	return fmt.Errorf("%q is not supported; use low, medium, or high", string(e))
 }
 
 // LiveHistoryItem is one prior text message.
@@ -327,6 +349,9 @@ func (o LiveOptions) Validate() error {
 		if err := o.Delegation.Validate(); err != nil {
 			return fmt.Errorf("delegation: %w", err)
 		}
+	}
+	if err := o.SpeechEagerness.Validate(); err != nil {
+		return fmt.Errorf("speech_eagerness: %w", err)
 	}
 	return nil
 }

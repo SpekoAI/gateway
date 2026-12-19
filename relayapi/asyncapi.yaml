@@ -1,5 +1,5 @@
-# json-mirror: asyncapi.json sha256:d06573aa29a32629ff2d03201b1ad8003c59baf7bb4038d48d21b066a6a07751
-# yaml-body: sha256:9db0f199c84d48ff9993a3009de23644d3a93abc6e82ccef485571131b166164
+# json-mirror: asyncapi.json sha256:16170f2b2b73c9263f5e0fe561f660404f11433377dbc6ec3beacb5ecbbcd06a
+# yaml-body: sha256:47efd66965ab98c508d2af26a702a4bbcb625300e78c91243662631ed8bcb43d
 #
 # This YAML document is the hand-authored, human-readable source of the
 # WebSocket contract. asyncapi.json is its checked-in JSON mirror: the same
@@ -2340,7 +2340,10 @@ components:
         The session object of session.start. model is the exact GPT-Live
         model id. instructions steer the live voice model and are never
         merged with delegation.responses.instructions. store must be omitted
-        or false.
+        or false. speech_eagerness (low, medium or high) sets how soon the
+        model starts a reply; omitted sends nothing and the vendor default
+        (medium) applies. The Router accepts it only on models that support
+        it and refuses it on the others.
       properties:
         model:
           type: string
@@ -2360,6 +2363,9 @@ components:
         store:
           type: boolean
           enum: [false]
+        speech_eagerness:
+          type: string
+          enum: [low, medium, high]
       required:
         - model
       additionalProperties: false

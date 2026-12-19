@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -120,7 +121,15 @@ type LiveSessionConfig struct {
 	// Store must be false or omitted: the Router never persists session
 	// recordings at the vendor on a caller's behalf.
 	Store *bool `json:"store,omitempty"`
+	// SpeechEagerness sets how soon the model starts a reply: low, medium,
+	// or high. Omitted sends nothing, so the vendor default (medium)
+	// applies. The vendor accepts it only at startup.
+	SpeechEagerness string `json:"speech_eagerness,omitempty"`
 }
+
+// LiveSpeechEagernessValues are the speech_eagerness values the Router
+// accepts on session.start.
+var LiveSpeechEagernessValues = []string{"low", "medium", "high"}
 
 // LiveAudioConfig is session.audio.
 type LiveAudioConfig struct {
@@ -248,6 +257,9 @@ func (c LiveSessionConfig) Validate() error {
 	}
 	if c.Store != nil && *c.Store {
 		return fmt.Errorf("store: session recordings are not stored through the Router")
+	}
+	if c.SpeechEagerness != "" && !slices.Contains(LiveSpeechEagernessValues, c.SpeechEagerness) {
+		return fmt.Errorf("speech_eagerness: %q is not supported; use low, medium, or high", c.SpeechEagerness)
 	}
 	return nil
 }

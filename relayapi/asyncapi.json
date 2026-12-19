@@ -2325,7 +2325,7 @@
       },
       "LiveSessionConfig": {
         "type": "object",
-        "description": "The session object of session.start. model is the exact GPT-Live model id. instructions steer the live voice model and are never merged with delegation.responses.instructions. store must be omitted or false.",
+        "description": "The session object of session.start. model is the exact GPT-Live model id. instructions steer the live voice model and are never merged with delegation.responses.instructions. store must be omitted or false. speech_eagerness (low, medium or high) sets how soon the model starts a reply; omitted sends nothing and the vendor default (medium) applies. The Router accepts it only on models that support it and refuses it on the others.",
         "properties": {
           "model": {
             "type": "string",
@@ -2352,6 +2352,14 @@
             "type": "boolean",
             "enum": [
               false
+            ]
+          },
+          "speech_eagerness": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
             ]
           }
         },
