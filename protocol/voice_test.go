@@ -137,6 +137,13 @@ func TestLiveOptionsValidation(t *testing.T) {
 	if got := valid.Delegation.Responses.ToolTypes(); len(got) != 2 || got[0] != protocol.LiveToolWebSearch || got[1] != protocol.LiveToolFunction {
 		t.Fatalf("tool types = %v", got)
 	}
+	for _, value := range []protocol.LiveSpeechEagerness{"", protocol.LiveSpeechEagernessLow, protocol.LiveSpeechEagernessMedium, protocol.LiveSpeechEagernessHigh} {
+		options := valid
+		options.SpeechEagerness = value
+		if err := options.Validate(); err != nil {
+			t.Fatalf("speech_eagerness %q rejected: %v", value, err)
+		}
+	}
 	var nilDelegation *protocol.LiveDelegation
 	if nilDelegation.Mode() != protocol.LiveDelegationClient {
 		t.Fatal("absent delegation must be client mode")
@@ -166,6 +173,7 @@ func TestLiveOptionsValidation(t *testing.T) {
 				o.History = append(o.History, protocol.LiveHistoryItem{Role: "user", Text: "x"})
 			}
 		}, "at most"},
+		{"unknown speech eagerness", func(o *protocol.LiveOptions) { o.SpeechEagerness = "eager" }, "speech_eagerness"},
 		{"oversized backend instructions", func(o *protocol.LiveOptions) {
 			o.Delegation.Responses.Instructions = strings.Repeat("x", protocol.MaxLiveBackendInstructionsBytes+1)
 		}, "instructions"},

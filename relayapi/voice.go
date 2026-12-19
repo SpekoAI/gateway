@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -120,7 +121,15 @@ type LiveSessionConfig struct {
 	// Store must be false or omitted: the Router never persists session
 	// recordings at the vendor on a caller's behalf.
 	Store *bool `json:"store,omitempty"`
+	// SpeechEagerness sets how soon the model starts a reply: low, medium,
+	// or high. Omitted sends nothing, so the vendor default (medium)
+	// applies. The vendor accepts it only at startup.
+	SpeechEagerness string `json:"speech_eagerness,omitempty"`
 }
+
+// LiveSpeechEagernessValues are the speech_eagerness values the Router
+// accepts on session.start.
+var LiveSpeechEagernessValues = []string{"low", "medium", "high"}
 
 // LiveAudioConfig is session.audio.
 type LiveAudioConfig struct {
@@ -189,6 +198,19 @@ func DecodeLiveSessionStart(raw []byte) (LiveSessionStart, error) {
 	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
 		return LiveSessionStart{}, fmt.Errorf("session.start frame carries trailing content")
 	}
+	// An omitted speech_eagerness means the vendor default. An explicit null
+	// or "" decodes to the same empty value, so presence is read from the raw
+	// frame: a field that is present must name one of the three values.
+	if start.Session.SpeechEagerness == "" {
+		var presence struct {
+			Session struct {
+				SpeechEagerness json.RawMessage `json:"speech_eagerness"`
+			} `json:"session"`
+		}
+		if err := json.Unmarshal(raw, &presence); err == nil && presence.Session.SpeechEagerness != nil {
+			return LiveSessionStart{}, fmt.Errorf("session.start is not a valid frame: speech_eagerness must be low, medium, or high when present")
+		}
+	}
 	return start, nil
 }
 
@@ -248,6 +270,9 @@ func (c LiveSessionConfig) Validate() error {
 	}
 	if c.Store != nil && *c.Store {
 		return fmt.Errorf("store: session recordings are not stored through the Router")
+	}
+	if c.SpeechEagerness != "" && !slices.Contains(LiveSpeechEagernessValues, c.SpeechEagerness) {
+		return fmt.Errorf("speech_eagerness: %q is not supported; use low, medium, or high", c.SpeechEagerness)
 	}
 	return nil
 }

@@ -86,6 +86,9 @@ func TestLiveSessionStartRejectsEachRuleViolation(t *testing.T) {
 		{"history bad role", func(s *relayapi.LiveSessionStart) { s.Session.Input[0].Role = "tool" }, "role"},
 		{"history empty content", func(s *relayapi.LiveSessionStart) { s.Session.Input[0].Content = nil }, "content"},
 		{"history bad part", func(s *relayapi.LiveSessionStart) { s.Session.Input[0].Content[0].Type = "input_audio" }, "input_text or output_text"},
+		{"unknown speech eagerness", func(s *relayapi.LiveSessionStart) { s.Session.SpeechEagerness = "eager" }, "speech_eagerness"},
+		{"padded speech eagerness", func(s *relayapi.LiveSessionStart) { s.Session.SpeechEagerness = " high" }, "speech_eagerness"},
+		{"upper case speech eagerness", func(s *relayapi.LiveSessionStart) { s.Session.SpeechEagerness = "HIGH" }, "speech_eagerness"},
 		{"oversized instructions", func(s *relayapi.LiveSessionStart) {
 			s.Session.Instructions = strings.Repeat("x", relayapi.MaxLiveInstructionsBytes+1)
 		}, "instructions"},
@@ -108,6 +111,11 @@ func TestLiveSessionStartRefusesUnknownFieldsAndTrailingContent(t *testing.T) {
 	if _, err := relayapi.DecodeLiveSessionStart([]byte(`{"type":"session.start","session":{"model":"gpt-live-1","turn_detection":{"type":"server_vad"}}}`)); err == nil {
 		t.Fatal("unknown session field must be refused")
 	}
+	// include_input_audio needs an audio-input backend the Router does not
+	// meter, so it stays an unknown field.
+	if _, err := relayapi.DecodeLiveSessionStart([]byte(`{"type":"session.start","session":{"model":"gpt-live-1","delegation":{"type":"responses","responses":{"model":"gpt-5.6-luna","include_input_audio":true}}}}`)); err == nil {
+		t.Fatal("delegation.responses.include_input_audio must be refused")
+	}
 	if _, err := relayapi.DecodeLiveSessionStart([]byte(`{"type":"session.start","session":{"model":"gpt-live-1"}} {}`)); err == nil {
 		t.Fatal("trailing content must be refused")
 	}
@@ -123,6 +131,35 @@ func TestLiveSessionStartRefusesTrailingDelimiters(t *testing.T) {
 	} {
 		if _, err := relayapi.DecodeLiveSessionStart([]byte(frame)); err == nil {
 			t.Fatalf("%s must be refused", frame)
+		}
+	}
+}
+
+func TestLiveSessionStartAcceptsSpeechEagerness(t *testing.T) {
+	t.Parallel()
+	for _, value := range []string{"low", "medium", "high"} {
+		start, err := relayapi.DecodeLiveSessionStart([]byte(`{"type":"session.start","session":{"model":"gpt-live-1.2","speech_eagerness":"` + value + `"}}`))
+		if err != nil {
+			t.Fatalf("%s: decode: %v", value, err)
+		}
+		if err := start.Validate(); err != nil {
+			t.Fatalf("%s: validate: %v", value, err)
+		}
+		if start.Session.SpeechEagerness != value {
+			t.Fatalf("speech_eagerness = %q, want %q", start.Session.SpeechEagerness, value)
+		}
+	}
+	start, err := relayapi.DecodeLiveSessionStart([]byte(`{"type":"session.start","session":{"model":"gpt-live-1.2"}}`))
+	if err != nil || start.Validate() != nil || start.Session.SpeechEagerness != "" {
+		t.Fatalf("omitted speech_eagerness: %+v %v", start.Session, err)
+	}
+}
+
+func TestLiveSessionStartRefusesExplicitEmptySpeechEagerness(t *testing.T) {
+	for _, value := range []string{`""`, `null`} {
+		_, err := relayapi.DecodeLiveSessionStart([]byte(`{"type":"session.start","session":{"model":"gpt-live-1.2","speech_eagerness":` + value + `}}`))
+		if err == nil || !strings.Contains(err.Error(), "speech_eagerness") {
+			t.Fatalf("speech_eagerness %s: err = %v, want a speech_eagerness refusal", value, err)
 		}
 	}
 }

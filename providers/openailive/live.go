@@ -110,10 +110,14 @@ type vendorProfile struct {
 	// admits and reserves the backend from session.start, and the vendor
 	// bills the backend tokens to Speko (Resia).
 	pinsBackendOnUpdate bool
+	// speechEagerness marks a vendor that accepts session.speech_eagerness
+	// (OpenAI, added 2026-12-18). Other vendors refuse a session that sets
+	// it, so the field is never sent to a vendor that did not document it.
+	speechEagerness bool
 }
 
 var vendorProfiles = map[string]vendorProfile{
-	ProviderOpenAI: {host: "api.openai.com", defaultVoice: DefaultVoice},
+	ProviderOpenAI: {host: "api.openai.com", defaultVoice: DefaultVoice, speechEagerness: true},
 	ProviderResia: {
 		host: "api.resia.ai", storeFalse: true, refusesServiceTier: true,
 		updateRepeatsDelegationType: true, refusesSystemHistory: true, pinsBackendOnUpdate: true,
@@ -279,6 +283,13 @@ func (a *Adapter) Open(ctx context.Context, request runtimepkg.AdapterRequest) (
 						Hint:    "Use the developer role for instruction messages in the start history.",
 					}
 				}
+			}
+		}
+		if request.Options.S2S.Live.SpeechEagerness != "" && !a.profile.speechEagerness {
+			return nil, &runtimepkg.ProviderError{
+				Code:    "unsupported_option",
+				Message: fmt.Sprintf("%s live does not accept speech_eagerness", a.provider),
+				Hint:    "Remove speech_eagerness from the session settings.",
 			}
 		}
 		if a.profile.refusesServiceTier {
@@ -511,6 +522,9 @@ func buildSessionStart(profile vendorProfile, model, voice string, sampleRateHz 
 		delegation = map[string]any{"type": string(protocol.LiveDelegationResponses), "responses": responses}
 	}
 	session["delegation"] = delegation
+	if live != nil && live.SpeechEagerness != "" && profile.speechEagerness {
+		session["speech_eagerness"] = string(live.SpeechEagerness)
+	}
 	return map[string]any{"type": "session.start", "event_id": startEventID, "session": session}
 }
 
@@ -667,7 +681,7 @@ func (s *liveStream) SendProviderControl(ctx context.Context, control protocol.P
 		if json.Unmarshal(control.Payload, &update) != nil {
 			return fmt.Errorf("%w: session.update requires a session object", runtimepkg.ErrUnsupportedOperation)
 		}
-		for _, immutable := range []string{"model", "audio", "input", "store"} {
+		for _, immutable := range []string{"model", "audio", "input", "store", "speech_eagerness"} {
 			if _, present := update.Session[immutable]; present {
 				return fmt.Errorf("%w: session.update cannot change %s after session.start", runtimepkg.ErrUnsupportedOperation, immutable)
 			}

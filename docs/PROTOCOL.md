@@ -535,6 +535,11 @@ The model selects the protocol:
   selected only by name.
 - Omitting `delegation` selects client delegation. `responses` delegation
   requires an explicit backend `model`.
+- `live.speech_eagerness` (`low`, `medium` or `high`) sets how soon the model
+  starts a reply. The adapter sends it as `session.speech_eagerness` only
+  when it is set. Omitted sends nothing and the vendor default (`medium`)
+  applies. The vendor accepts it only at session start. A vendor profile
+  without documented support (Resia) refuses a session that sets it.
 - Voice instructions and backend instructions are never merged.
 
 Events:
@@ -559,7 +564,7 @@ The payload is at most 64 KiB and its own `type` equals the envelope `type`.
 | Realtime (OpenAI, xAI) | `session.update`, `input_audio_buffer.commit`, `input_audio_buffer.clear`, `conversation.item.create`, `conversation.item.retrieve`, `conversation.item.truncate`, `conversation.item.delete`, `response.create`, `response.cancel`, `output_audio_buffer.clear` |
 
 Refused: a control from the other protocol, a `session.update` that changes
-the model or audio format, and `audio.commit` or `response.cancel` on a Live
+the model, audio format or `speech_eagerness`, and `audio.commit` or `response.cancel` on a Live
 session. GPT-Live streams audio continuously and has no turn commit or
 response cancel.
 

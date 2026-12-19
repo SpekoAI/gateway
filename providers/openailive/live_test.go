@@ -30,6 +30,7 @@ type fakeLive struct {
 	headers  http.Header
 	rawQuery string
 	start    map[string]any
+	startRaw []byte
 	appends  []string
 	controls []map[string]any
 	closes   int
@@ -90,6 +91,7 @@ func (f *fakeLive) handle(writer http.ResponseWriter, request *http.Request) {
 	}
 	f.mu.Lock()
 	f.start = start.Session
+	f.startRaw = append([]byte(nil), payload...)
 	f.mu.Unlock()
 	if f.onStart != nil {
 		if !f.onStart(conn, ctx) {
@@ -498,6 +500,7 @@ func TestProviderControlsForwardAllowedAndRefuseRealtimeOnly(t *testing.T) {
 		{"model change", protocol.ProviderControl{Type: "session.update", Payload: json.RawMessage(`{"type":"session.update","session":{"model":"gpt-realtime-2.1"}}`)}},
 		{"audio change", protocol.ProviderControl{Type: "session.update", Payload: json.RawMessage(`{"type":"session.update","session":{"audio":{"format":{"type":"audio/pcmu","rate":8000}}}}`)}},
 		{"delegation type change", protocol.ProviderControl{Type: "session.update", Payload: json.RawMessage(`{"type":"session.update","session":{"delegation":{"type":"client"}}}`)}},
+		{"speech eagerness change", protocol.ProviderControl{Type: "session.update", Payload: json.RawMessage(`{"type":"session.update","session":{"speech_eagerness":"high"}}`)}},
 	} {
 		if err := controls.SendProviderControl(ctx, tc.control); !errors.Is(err, runtimepkg.ErrUnsupportedOperation) {
 			t.Fatalf("%s: err = %v, want unsupported operation", tc.name, err)
@@ -961,5 +964,101 @@ func TestResiaUpdateCannotMoveTheReservedBackend(t *testing.T) {
 		if tc.allowed != (err == nil) {
 			t.Fatalf("%s: err = %v, allowed = %v", tc.name, err, tc.allowed)
 		}
+	}
+}
+
+// unsetEagernessStart is the exact session.start frame the adapter sent
+// before speech_eagerness support (gateway 99e9df3a) for liveRequest at
+// 24 kHz. A session that does not set speech_eagerness must send these bytes.
+const unsetEagernessStart = `{"event_id":"speko_session_start","session":{"audio":{"format":{"rate":24000,"type":"audio/pcm"},"output":{"voice":"marin"}},"delegation":{"type":"client"},"instructions":"Be concise.","model":"gpt-live-1"},"type":"session.start"}`
+
+func openAndCaptureStart(t *testing.T, provider string, request runtimepkg.AdapterRequest) (*fakeLive, error) {
+	t.Helper()
+	fake := newFakeLive(t, sessionsPath)
+	adapter, err := New(Config{Provider: provider, AllowedEndpointHosts: []string{fake.host()}, AllowInsecureEndpoint: true, SetupTimeout: 2 * time.Second, CloseDrainTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	request.Plan.Route.Endpoint = fake.endpoint()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := adapter.Open(ctx, request)
+	if err != nil {
+		return fake, err
+	}
+	_ = stream.Close(context.Background())
+	return fake, nil
+}
+
+func TestUnsetSpeechEagernessSendsTheUnchangedStartFrame(t *testing.T) {
+	t.Parallel()
+	for _, live := range []*protocol.LiveOptions{nil, {}} {
+		request := liveRequest("", 24_000)
+		request.Options.S2S.Live = live
+		fake, err := openAndCaptureStart(t, ProviderOpenAI, request)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		fake.mu.Lock()
+		raw := string(fake.startRaw)
+		fake.mu.Unlock()
+		if raw != unsetEagernessStart {
+			t.Fatalf("live = %#v: start frame changed\n got %s\nwant %s", live, raw, unsetEagernessStart)
+		}
+	}
+}
+
+func TestOpenAISendsSpeechEagernessWhenSet(t *testing.T) {
+	t.Parallel()
+	for _, value := range []protocol.LiveSpeechEagerness{protocol.LiveSpeechEagernessLow, protocol.LiveSpeechEagernessMedium, protocol.LiveSpeechEagernessHigh} {
+		request := liveRequest("", 24_000)
+		request.Options.S2S.Live = &protocol.LiveOptions{SpeechEagerness: value}
+		fake, err := openAndCaptureStart(t, ProviderOpenAI, request)
+		if err != nil {
+			t.Fatalf("%s: Open: %v", value, err)
+		}
+		fake.mu.Lock()
+		raw := string(fake.startRaw)
+		fake.mu.Unlock()
+		want := strings.Replace(unsetEagernessStart, `"model":"gpt-live-1"}`, `"model":"gpt-live-1","speech_eagerness":"`+string(value)+`"}`, 1)
+		if raw != want {
+			t.Fatalf("%s: start frame\n got %s\nwant %s", value, raw, want)
+		}
+	}
+}
+
+func TestInvalidSpeechEagernessIsRefusedBeforeDial(t *testing.T) {
+	t.Parallel()
+	request := liveRequest("", 24_000)
+	request.Options.S2S.Live = &protocol.LiveOptions{SpeechEagerness: "eager"}
+	fake, err := openAndCaptureStart(t, ProviderOpenAI, request)
+	if err == nil || !strings.Contains(err.Error(), "speech_eagerness") {
+		t.Fatalf("invalid speech_eagerness accepted: %v", err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.startRaw != nil {
+		t.Fatalf("a refused session dialed the vendor: %s", fake.startRaw)
+	}
+}
+
+func TestResiaRefusesSpeechEagernessBeforeDial(t *testing.T) {
+	t.Parallel()
+	request := resiaRequest("", "")
+	request.Options.S2S.Live.SpeechEagerness = protocol.LiveSpeechEagernessHigh
+	fake, err := openAndCaptureStart(t, ProviderResia, request)
+	var providerErr *runtimepkg.ProviderError
+	if !errors.As(err, &providerErr) || providerErr.Code != "unsupported_option" || !strings.Contains(providerErr.Message, "speech_eagerness") {
+		t.Fatalf("speech_eagerness accepted for resia: %v", err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.startRaw != nil {
+		t.Fatalf("a refused session dialed the vendor: %s", fake.startRaw)
+	}
+	// The profile never writes the field, even if a caller skips Open.
+	start := buildSessionStart(vendorProfiles[ProviderResia], "resia-fullplex-1", "", 24_000, request.Options.S2S)
+	if _, present := start["session"].(map[string]any)["speech_eagerness"]; present {
+		t.Fatalf("resia session.start carries speech_eagerness: %#v", start)
 	}
 }
