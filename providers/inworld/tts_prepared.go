@@ -51,9 +51,36 @@ type preparedAudioConfig struct {
 	SampleRateHertz int    `json:"sampleRateHertz"`
 }
 
+// Only the three exact spellings emitted by the reviewed pause renderer are
+// allowed. Do not accept arbitrary SSML, attributes or encoded markup.
+func validPreparedPauses(text string) bool {
+	if strings.Contains(text, "&lt;") || strings.Contains(text, "&#") {
+		return false
+	}
+	for count := 0; ; count++ {
+		_, rest, found := strings.Cut(text, "<")
+		if !found {
+			return true
+		}
+		if count >= 20 {
+			return false
+		}
+		matched := false
+		for _, tag := range [...]string{`break time="300ms" />`, `break time="500ms" />`, `break time="1s" />`} {
+			if tail, ok := strings.CutPrefix(rest, tag); ok {
+				text, matched = tail, true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+}
+
 // PrepareInput proves the vendor input-unit ceiling before provider I/O. A
 // supplementary Unicode scalar occupies two UTF-16 units, every other one
-// occupies one, and this payload adds no XML, scripts or pronunciation fields.
+// occupies one. Rendered breaks count in full against both limits.
 func (a *Adapter) PrepareInput(request runtimepkg.AdapterRequest, text string) (PreparedTTSInput, error) {
 	route := request.Plan.Route
 	if a == nil || request.Kind != protocol.SessionKindTTS || route.Provider != "inworld" ||
@@ -61,9 +88,12 @@ func (a *Adapter) PrepareInput(request runtimepkg.AdapterRequest, text string) (
 		request.Media == nil || validateMedia(*request.Media) != nil {
 		return nil, errors.New("inworld: unsupported prepared TTS route")
 	}
-	count, err := ttshttp.Scalars(text, request.Options.MaxInputCharacters, maxPreparedUnits, true)
+	count, err := ttshttp.Scalars(text, request.Options.MaxInputCharacters, maxPreparedUnits, false)
 	if err != nil {
 		return nil, err
+	}
+	if !validPreparedPauses(text) {
+		return nil, errors.New("inworld: unsupported prepared markup")
 	}
 	units := count
 	for _, scalar := range text {

@@ -656,3 +656,36 @@ func eventTypes(events []runtimepkg.ProviderEvent) string {
 	}
 	return strings.Join(values, ",")
 }
+
+func TestPreparedPausesRespectInputBoundsAndRejectOtherMarkup(t *testing.T) {
+	const pause = `<break time="500ms" />`
+	for _, model := range []string{"inworld-tts-2", "inworld-tts-2-flash"} {
+		t.Run(model, func(t *testing.T) {
+			request := runtimepkg.AdapterRequest{
+				Kind: protocol.SessionKindTTS, Media: &protocol.MediaFormat{Encoding: "pcm_s16le", SampleRateHz: 24000, Channels: 1},
+				Plan: protocol.SessionPlan{Route: protocol.PlanRoute{Provider: "inworld", Model: model, Transport: protocol.TransportHTTP}},
+			}
+			a := &Adapter{}
+			text := "😀" + strings.Repeat(pause, 18) + `<break time="300ms" />a<break time="1s" />`
+			request.Options.MaxInputCharacters = int64(len([]rune(text)))
+			input, err := a.PrepareInput(request, text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := input.(preparedTTSInput)
+			if got.text != text || got.characters != request.Options.MaxInputCharacters || got.utf16Units != got.characters+1 {
+				t.Fatal("breaks changed the text or counting boundary")
+			}
+			request.Options.MaxInputCharacters--
+			if _, err = a.PrepareInput(request, text); err == nil {
+				t.Fatal("accepted expanded text above the grant")
+			}
+			request.Options.MaxInputCharacters = 4000
+			for _, bad := range []string{"<", `<break time="0.5s" />`, `<break time="500ms"/>`, `<break time="1s" x="foo" />`, pause + "<speak>", pause + "&#60;", pause + "&lt;break", strings.Repeat(pause, 21)} {
+				if _, err = a.PrepareInput(request, bad); err == nil {
+					t.Errorf("accepted %q", bad)
+				}
+			}
+		})
+	}
+}
