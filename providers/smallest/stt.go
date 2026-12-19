@@ -218,7 +218,7 @@ func sttEndpoint(policy upstream.WebSocketPolicy, rawEndpoint, model string, opt
 	// Word timings are what let a downstream turn detector do adaptive
 	// interruption, and Pulse only sends them when asked.
 	query.Set("word_timestamps", "true")
-	if language := normalizeLanguage(options.Language); language != "" {
+	if language := pulseLanguage(options.Language); language != "" {
 		// Omitted entirely when the caller did not ask, so Pulse applies its own
 		// default rather than this adapter pinning one.
 		query.Set("language", language)
@@ -626,4 +626,14 @@ type sttInbound struct {
 	Message    string          `json:"message"`
 	Error      string          `json:"error"`
 	StatusCode int             `json:"status_code"`
+}
+
+// Pulse names Filipino speech with the Tagalog code. Keep the caller's
+// language unchanged in the grant and normalize only at the STT boundary.
+func pulseLanguage(language string) string {
+	language = normalizeLanguage(language)
+	if language == "fil" {
+		return "tl"
+	}
+	return language
 }

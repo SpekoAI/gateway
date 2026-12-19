@@ -400,6 +400,9 @@ func TestSTTAdapterNormalizesLanguageButKeepsAggregators(t *testing.T) {
 	for _, testCase := range []struct{ in, want string }{
 		{in: "en-US", want: "en"},
 		{in: "PT-BR", want: "pt"},
+		{in: "fil", want: "tl"},
+		{in: "FIL-PH", want: "tl"},
+		{in: "tl", want: "tl"},
 		// A naive split on "-" turns this into "multi", which Pulse rejects.
 		{in: "multi-south-indic", want: "multi-south-indic"},
 		{in: "north_indic", want: "north_indic"},

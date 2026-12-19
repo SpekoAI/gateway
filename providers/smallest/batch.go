@@ -102,7 +102,7 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 	// invalid values return 400"), unlike the live socket, which defaults it.
 	// A caller who pinned nothing gets English, the vendor's own live default
 	// and the only language pulse-pro accepts at all.
-	language := normalizeLanguage(request.Options.Language)
+	language := pulseLanguage(request.Options.Language)
 	if language == "" {
 		language = "en"
 	}
