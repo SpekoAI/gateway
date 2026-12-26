@@ -184,8 +184,9 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 	}
 	turns := parseTurns(payload.Text)
 	text := joinTurns(turns)
-	// Fish's segments are single words. They carry no speaker; the speaker is
-	// recovered from the marker turns in text.
+	// Fish's segments are single words, except in scripts with combining marks,
+	// where it drops the marks and splits the word at each one. They carry no
+	// speaker; the speaker is recovered from the marker turns in text.
 	words := make([]batchhttp.Word, 0, len(payload.Segments))
 	for _, segment := range payload.Segments {
 		if strings.TrimSpace(segment.Text) == "" {
@@ -201,6 +202,7 @@ func (a *BatchAdapter) Transcribe(ctx context.Context, request runtimepkg.BatchT
 	if model == BatchModel && utf8.RuneCountInString(payload.Text) >= proTextCapRunes {
 		return nil, batchhttp.Malformed(fmt.Errorf("fish transcript reached the %d-character cap and is truncated", proTextCapRunes))
 	}
+	words = mergeMarkedWords(turns, words)
 	diarize := request.Options.STT.Diarize()
 	segments, aligned := alignedSegments(turns, words, diarize)
 	if !aligned {
@@ -257,20 +259,20 @@ func joinTurns(turns []turn) string {
 	return strings.Join(parts, " ")
 }
 
-// alignedSegments walks Fish's word list through the turn texts, matching
-// letters and digits only (punctuation and cues are not aligned), and emits
-// the turns in order. A timed turn is cut at every pause longer than 800 ms;
-// each piece carries the turn's own span of text, so punctuation and cues
-// survive, and the last piece runs to the end of the turn so untimed trailing
-// text is kept. A turn with no timed words at all (a lone cue such as
-// "[laughter]") becomes a zero-length segment where the previous speech
-// ended, so neither its text nor its speaker disappears. A word the text does
-// not contain where alignment expects it means the two disagree, and the
-// caller falls back to plain word grouping without speakers rather than
-// attributing speech to the wrong one. When diarize is set, the speaker is
-// written onto each aligned word in place.
-func alignedSegments(turns []turn, words []batchhttp.Word, diarize bool) ([]runtimepkg.BatchSegment, bool) {
-	type position struct{ turn, offset int }
+// position is a byte offset into one turn's text.
+type position struct{ turn, offset int }
+
+// span locates one Fish word in the turns: where its first and last letters or
+// digits start. A word with neither is not placed.
+type span struct {
+	first, last position
+	placed      bool
+}
+
+// alignWords walks Fish's word list through the turn texts, matching letters
+// and digits only (punctuation, combining marks and cues are not aligned). It
+// reports false when a word is not what the text holds at that point.
+func alignWords(turns []turn, words []batchhttp.Word) ([]span, bool) {
 	var stream []rune
 	var at []position
 	for index, t := range turns {
@@ -282,15 +284,10 @@ func alignedSegments(turns []turn, words []batchhttp.Word, diarize bool) ([]runt
 			}
 		}
 	}
-	type placed struct {
-		word   *batchhttp.Word
-		offset int
-	}
-	byTurn := make([][]placed, len(turns))
+	spans := make([]span, len(words))
 	cursor := 0
-	for index := range words {
-		word := &words[index]
-		first := -1
+	for index, word := range words {
+		first := cursor
 		for _, r := range strings.ToLower(word.Text) {
 			if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
 				continue
@@ -298,15 +295,143 @@ func alignedSegments(turns []turn, words []batchhttp.Word, diarize bool) ([]runt
 			if cursor >= len(stream) || stream[cursor] != r {
 				return nil, false
 			}
-			if first < 0 {
-				first = cursor
-			}
 			cursor++
 		}
-		if first < 0 {
+		if cursor > first {
+			spans[index] = span{first: at[first], last: at[cursor-1], placed: true}
+		}
+	}
+	return spans, true
+}
+
+// markedScripts write combining marks inside words and spaces between them, so
+// the text shows both what Fish dropped and where the word ends. Every other
+// script keeps Fish's own word list: Latin words already arrive whole, and
+// Japanese, Chinese or Thai text has no spaces to merge up to.
+var markedScripts = []*unicode.RangeTable{
+	unicode.Devanagari, unicode.Bengali, unicode.Gurmukhi, unicode.Gujarati, unicode.Oriya,
+	unicode.Tamil, unicode.Telugu, unicode.Kannada, unicode.Malayalam, unicode.Sinhala,
+	unicode.Arabic, unicode.Hebrew, unicode.Thaana,
+}
+
+// mergeMarkedWords restores words in scripts with combining marks. Fish
+// returns the Hindi word "तुम" as "त" and "म", without the vowel sign between
+// them. Fragments separated in the text by nothing but marks become one word, spelled
+// as the text spells it (marks kept, surrounding punctuation left out, as for
+// every other word) and timed from the first fragment to the last. Words with
+// no such mark are returned untouched, as is the whole list when it does not
+// align with the text.
+func mergeMarkedWords(turns []turn, words []batchhttp.Word) []batchhttp.Word {
+	spans, ok := alignWords(turns, words)
+	if !ok {
+		return words
+	}
+	// A fragment that runs across a turn or a cue cannot be respelled from the
+	// text without taking the marker or the cue into the word.
+	contiguous := func(s span) bool {
+		return s.placed && s.first.turn == s.last.turn && !cue.MatchString(turns[s.first.turn].text[s.first.offset:s.last.offset])
+	}
+	merged := make([]batchhttp.Word, 0, len(words))
+	for i := 0; i < len(words); {
+		from, last := spans[i].first, spans[i].last
+		if !contiguous(spans[i]) {
+			merged = append(merged, words[i])
+			i++
 			continue
 		}
-		byTurn[at[first].turn] = append(byTurn[at[first].turn], placed{word: word, offset: at[first].offset})
+		text := turns[from.turn].text
+		end, next := marksEnd(text, last.offset)
+		j := i + 1
+		for j < len(words) && contiguous(spans[j]) && spans[j].first == (position{from.turn, next}) &&
+			inMarkedScript(words[j-1].Text) && inMarkedScript(words[j].Text) {
+			last = spans[j].last
+			end, next = marksEnd(text, last.offset)
+			j++
+		}
+		if spelled := text[from.offset:end]; hasScriptMark(spelled) {
+			merged = append(merged, batchhttp.Word{Text: spelled, StartMS: words[i].StartMS, EndMS: words[j-1].EndMS})
+		} else {
+			merged = append(merged, words[i:j]...)
+		}
+		i = j
+	}
+	return merged
+}
+
+// marksEnd skips the letter at offset and the combining marks after it. end is
+// just past the last mark; next is also past any zero-width joiners, which
+// belong to the word only when more of it follows.
+func marksEnd(text string, offset int) (end, next int) {
+	_, size := utf8.DecodeRuneInString(text[offset:])
+	end = offset + size
+	next = end
+	for next < len(text) {
+		r, size := utf8.DecodeRuneInString(text[next:])
+		switch {
+		case unicode.IsMark(r):
+			next += size
+			end = next
+		case r == '\u200c' || r == '\u200d':
+			next += size
+		default:
+			return end, next
+		}
+	}
+	return end, next
+}
+
+// inMarkedScript reports that every letter of a fragment is in a marked script.
+// Digits belong to none and do not count against it.
+func inMarkedScript(fragment string) bool {
+	for _, r := range fragment {
+		if unicode.IsLetter(r) && !unicode.In(r, markedScripts...) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasScriptMark reports a combining mark on a letter of a marked script.
+func hasScriptMark(text string) bool {
+	base := false
+	for _, r := range text {
+		switch {
+		case unicode.IsMark(r):
+			if base {
+				return true
+			}
+		case r != '\u200c' && r != '\u200d':
+			base = unicode.IsLetter(r) && unicode.In(r, markedScripts...)
+		}
+	}
+	return false
+}
+
+// alignedSegments places Fish's words in the turn texts and emits the turns in
+// order. A timed turn is cut at every pause longer than 800 ms;
+// each piece carries the turn's own span of text, so punctuation and cues
+// survive, and the last piece runs to the end of the turn so untimed trailing
+// text is kept. A turn with no timed words at all (a lone cue such as
+// "[laughter]") becomes a zero-length segment where the previous speech
+// ended, so neither its text nor its speaker disappears. A word the text does
+// not contain where alignment expects it means the two disagree, and the
+// caller falls back to plain word grouping without speakers rather than
+// attributing speech to the wrong one. When diarize is set, the speaker is
+// written onto each aligned word in place.
+func alignedSegments(turns []turn, words []batchhttp.Word, diarize bool) ([]runtimepkg.BatchSegment, bool) {
+	spans, ok := alignWords(turns, words)
+	if !ok {
+		return nil, false
+	}
+	type placed struct {
+		word   *batchhttp.Word
+		offset int
+	}
+	byTurn := make([][]placed, len(turns))
+	for index, s := range spans {
+		if s.placed {
+			byTurn[s.first.turn] = append(byTurn[s.first.turn], placed{word: &words[index], offset: s.first.offset})
+		}
 	}
 	var segments []runtimepkg.BatchSegment
 	var lastEnd int64
