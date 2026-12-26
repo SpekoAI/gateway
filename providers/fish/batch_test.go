@@ -3,6 +3,7 @@ package fish
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -415,5 +416,149 @@ func TestBatchTranscribe2ProUsesAndReportsAdmittedModel(t *testing.T) {
 	}
 	if result.Billing == nil || len(result.Billing.Operations) != 1 || result.Billing.Operations[0].Model != BatchModelPro2 {
 		t.Fatalf("billing = %+v", result.Billing)
+	}
+}
+
+// fragments renders a Fish segment list: one fragment every 100 ms, each 80 ms
+// long, so a merged word's start and end name the fragments it came from.
+func fragments(texts ...string) string {
+	parts := make([]string, len(texts))
+	for i, text := range texts {
+		parts[i] = fmt.Sprintf(`{"start":%.2f,"end":%.2f,"text":%q}`, float64(i)*0.1, float64(i)*0.1+0.08, text)
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+// In scripts with combining marks Fish drops the marks and splits the word at
+// each one. The words come back whole; Latin and unspaced scripts are left as
+// Fish sent them.
+func TestBatchWordsKeepCombiningMarks(t *testing.T) {
+	t.Parallel()
+	// word names the first and last fragment it is timed from.
+	type word struct {
+		text        string
+		first, last int64
+		speaker     string
+	}
+	cases := map[string]struct {
+		text      string
+		fragments []string
+		diarize   bool
+		want      []word
+	}{
+		"hindi": {
+			text:      "तुम यहाँ क्यों आए हो? मैंने कहा था, कभी वापस मत आना।",
+			fragments: []string{"त", "म", "यह", "क", "य", "आए", "ह", "म", "न", "कह", "थ", "कभ", "व", "पस", "मत", "आन"},
+			want: []word{{"तुम", 0, 1, ""}, {"यहाँ", 2, 2, ""}, {"क्यों", 3, 4, ""}, {"आए", 5, 5, ""}, {"हो", 6, 6, ""}, {"मैंने", 7, 8, ""},
+				{"कहा", 9, 9, ""}, {"था", 10, 10, ""}, {"कभी", 11, 11, ""}, {"वापस", 12, 13, ""}, {"मत", 14, 14, ""}, {"आना", 15, 15, ""}},
+		},
+		"tamil": {
+			text:      "அப்பா, வா.",
+			fragments: []string{"அப", "ப", "வ"},
+			want:      []word{{"அப்பா", 0, 1, ""}, {"வா", 2, 2, ""}},
+		},
+		"bengali and telugu": {
+			text:      "আমি తెలుగు",
+			fragments: []string{"আম", "త", "ల", "గ"},
+			want:      []word{{"আমি", 0, 0, ""}, {"తెలుగు", 1, 3, ""}},
+		},
+		"zero-width joiner": {
+			text:      "क्\u200dया हाँ\u200d",
+			fragments: []string{"क", "य", "ह"},
+			want:      []word{{"क्\u200dया", 0, 1, ""}, {"हाँ", 2, 2, ""}},
+		},
+		"joiner before the mark": {
+			text:      "সত\u200d\u09cdয",
+			fragments: []string{"সত", "য"},
+			want:      []word{{"সত\u200d\u09cdয", 0, 1, ""}},
+		},
+		"latin beside a marked word": {
+			text:      "G20की",
+			fragments: []string{"g20", "क"},
+			want:      []word{{"g20", 0, 0, ""}, {"की", 1, 1, ""}},
+		},
+		"javanese": {
+			text:      "ꦲꦏꦸꦭꦸꦔ",
+			fragments: []string{"ꦲꦏ", "ꦭ", "ꦔ"},
+			want:      []word{{"ꦲꦏ", 0, 0, ""}, {"ꦭ", 1, 1, ""}, {"ꦔ", 2, 2, ""}},
+		},
+		"cue inside a word": {
+			text:      "<|speaker:0|>any[हँसी]way!<|speaker:1|>yes.",
+			fragments: []string{"anyway", "yes"},
+			diarize:   true,
+			want:      []word{{"anyway", 0, 0, "0"}, {"yes", 1, 1, "1"}},
+		},
+		"punctuation separates": {
+			text:      "मम्मी-पापा",
+			fragments: []string{"मम", "म", "प", "प"},
+			want:      []word{{"मम्मी", 0, 1, ""}, {"पापा", 2, 3, ""}},
+		},
+		"latin": {
+			text:      "Well-known: I'd pay 3.5, cafe\u0301s.",
+			fragments: []string{"Well", "known", "I'd", "pay", "35", "cafe", "s"},
+			want:      []word{{"Well", 0, 0, ""}, {"known", 1, 1, ""}, {"I'd", 2, 2, ""}, {"pay", 3, 3, ""}, {"35", 4, 4, ""}, {"cafe", 5, 5, ""}, {"s", 6, 6, ""}},
+		},
+		"japanese": {
+			text:      "コーヒーか\u3099好きです。",
+			fragments: []string{"コ", "ー", "ヒ", "ー", "か", "好", "き", "です"},
+			want:      []word{{"コ", 0, 0, ""}, {"ー", 1, 1, ""}, {"ヒ", 2, 2, ""}, {"ー", 3, 3, ""}, {"か", 4, 4, ""}, {"好", 5, 5, ""}, {"き", 6, 6, ""}, {"です", 7, 7, ""}},
+		},
+		"thai": {
+			text:      "ที่นี่",
+			fragments: []string{"ท", "น"},
+			want:      []word{{"ท", 0, 0, ""}, {"น", 1, 1, ""}},
+		},
+		"diarized": {
+			text:      "<|speaker:0|> तुम<|speaker:1|>हो, okay.",
+			fragments: []string{"त", "म", "ह", "okay"},
+			diarize:   true,
+			want:      []word{{"तुम", 0, 1, "0"}, {"हो", 2, 2, "1"}, {"okay", 3, 3, "1"}},
+		},
+		"cue": {
+			text:      "[हँसी] तुम[laughter]हो",
+			fragments: []string{"त", "म", "ह"},
+			want:      []word{{"तुम", 0, 1, ""}, {"हो", 2, 2, ""}},
+		},
+		"misaligned": {
+			text:      "तुम यहाँ",
+			fragments: []string{"त", "म", "वह"},
+			want:      []word{{"त", 0, 0, ""}, {"म", 1, 1, ""}, {"वह", 2, 2, ""}},
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			body := fmt.Sprintf(`{"duration":3,"segments":%s,"text":%q}`, fragments(c.fragments...), c.text)
+			adapter, endpoint := batchServer(t, body, nil)
+			on := true
+			result, err := transcribe(t, adapter, endpoint, BatchModel, protocol.RequestOptions{STT: &protocol.SttOptions{WordTimestamps: &on, Diarization: &c.diarize}})
+			if err != nil {
+				t.Fatalf("transcribe: %v", err)
+			}
+			if len(result.Words) != len(c.want) {
+				t.Fatalf("words = %+v", result.Words)
+			}
+			for i, w := range c.want {
+				want := runtimepkg.BatchWord{Text: w.text, StartMS: w.first * 100, EndMS: w.last*100 + 80, Speaker: w.speaker}
+				if result.Words[i] != want {
+					t.Errorf("word %d = %+v, want %+v", i, result.Words[i], want)
+				}
+			}
+		})
+	}
+}
+
+// A pause between two fragments of one word does not cut the segment inside it.
+func TestBatchDoesNotSplitASegmentInsideAMarkedWord(t *testing.T) {
+	t.Parallel()
+	body := `{"duration":4,"segments":[{"start":0,"end":0.2,"text":"त"},{"start":1.5,"end":1.7,"text":"म"},{"start":3,"end":3.2,"text":"ह"}],"text":"तुम [laughter] हो?"}`
+	adapter, endpoint := batchServer(t, body, nil)
+	result, err := transcribe(t, adapter, endpoint, BatchModel, protocol.RequestOptions{})
+	if err != nil {
+		t.Fatalf("transcribe: %v", err)
+	}
+	want := []runtimepkg.BatchSegment{{Text: "तुम [laughter]", StartMS: 0, EndMS: 1700}, {Text: "हो?", StartMS: 3000, EndMS: 3200}}
+	if len(result.Segments) != 2 || result.Segments[0] != want[0] || result.Segments[1] != want[1] {
+		t.Fatalf("segments = %+v, want %+v", result.Segments, want)
 	}
 }
