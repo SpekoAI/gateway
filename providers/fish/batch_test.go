@@ -488,6 +488,12 @@ func TestBatchWordsKeepCombiningMarks(t *testing.T) {
 			diarize:   true,
 			want:      []word{{"anyway", 0, 0, "0"}, {"yes", 1, 1, "1"}},
 		},
+		"cue inside a later fragment": {
+			text:      "<|speaker:0|>क्ष[हँसी]म<|speaker:1|>yes.",
+			fragments: []string{"क", "षम", "yes"},
+			diarize:   true,
+			want:      []word{{"क्", 0, 0, "0"}, {"षम", 1, 1, "0"}, {"yes", 2, 2, "1"}},
+		},
 		"punctuation separates": {
 			text:      "मम्मी-पापा",
 			fragments: []string{"मम", "म", "प", "प"},

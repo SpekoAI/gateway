@@ -326,10 +326,15 @@ func mergeMarkedWords(turns []turn, words []batchhttp.Word) []batchhttp.Word {
 	if !ok {
 		return words
 	}
+	// A fragment that runs across a turn or a cue cannot be respelled from the
+	// text without taking the marker or the cue into the word.
+	contiguous := func(s span) bool {
+		return s.placed && s.first.turn == s.last.turn && !cue.MatchString(turns[s.first.turn].text[s.first.offset:s.last.offset])
+	}
 	merged := make([]batchhttp.Word, 0, len(words))
 	for i := 0; i < len(words); {
 		from, last := spans[i].first, spans[i].last
-		if !spans[i].placed || from.turn != last.turn || cue.MatchString(turns[from.turn].text[from.offset:last.offset]) {
+		if !contiguous(spans[i]) {
 			merged = append(merged, words[i])
 			i++
 			continue
@@ -337,7 +342,7 @@ func mergeMarkedWords(turns []turn, words []batchhttp.Word) []batchhttp.Word {
 		text := turns[from.turn].text
 		end, next := marksEnd(text, last.offset)
 		j := i + 1
-		for j < len(words) && spans[j].placed && spans[j].first == (position{from.turn, next}) && spans[j].last.turn == from.turn &&
+		for j < len(words) && contiguous(spans[j]) && spans[j].first == (position{from.turn, next}) &&
 			inMarkedScript(words[j-1].Text) && inMarkedScript(words[j].Text) {
 			last = spans[j].last
 			end, next = marksEnd(text, last.offset)
