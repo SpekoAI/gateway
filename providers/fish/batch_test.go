@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -555,6 +557,42 @@ func TestBatchWordsKeepCombiningMarks(t *testing.T) {
 }
 
 // A pause between two fragments of one word does not cut the segment inside it.
+// The bodies in testdata are unedited live API responses of 2026-12-26 for
+// synthesized speech, without their request ids. They mix numbers, a nukta and
+// English words with the marked script.
+func TestBatchWordsFromLiveResponses(t *testing.T) {
+	t.Parallel()
+	for file, want := range map[string]string{
+		"live_hi_transcribe-2-pro.json": "2024 में दाम 3 5 बढ़े मुझे 1500 रुपए दो गाड़ी नंबर 4721 सड़क पर खड़ी है मीटिंग 10 30 बजे office में है",
+		"live_bn_transcribe-1-pro.json": "2024 সালে দাম 3 5 বেড়েছে আমায় 1500 টাকা দাও বাড়ি নম্বর 47 সময় সকাল 10 30",
+		"live_ta_transcribe-2-pro.json": "2024 இல் விலை 3 5 உயர்ந்தது எனக்கு ஆயிரத்து ஐநூறு ரூபாய் கொடு meeting காலை 10 30 மணிக்கு office இல்",
+	} {
+		t.Run(file, func(t *testing.T) {
+			t.Parallel()
+			body, err := os.ReadFile(filepath.Join("testdata", file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			adapter, endpoint := batchServer(t, string(body), nil)
+			on := true
+			result, err := transcribe(t, adapter, endpoint, BatchModelPro2, protocol.RequestOptions{STT: &protocol.SttOptions{WordTimestamps: &on}})
+			if err != nil {
+				t.Fatalf("transcribe: %v", err)
+			}
+			words := make([]string, len(result.Words))
+			for i, word := range result.Words {
+				words[i] = word.Text
+				if word.EndMS < word.StartMS || i > 0 && word.StartMS < result.Words[i-1].StartMS {
+					t.Errorf("word %d is out of order: %+v", i, word)
+				}
+			}
+			if got := strings.Join(words, " "); got != want {
+				t.Fatalf("words = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestBatchDoesNotSplitASegmentInsideAMarkedWord(t *testing.T) {
 	t.Parallel()
 	body := `{"duration":4,"segments":[{"start":0,"end":0.2,"text":"त"},{"start":1.5,"end":1.7,"text":"म"},{"start":3,"end":3.2,"text":"ह"}],"text":"तुम [laughter] हो?"}`
