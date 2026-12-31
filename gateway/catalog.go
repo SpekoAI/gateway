@@ -158,7 +158,9 @@ var providerCatalog = []CatalogEntry{
 	// caller can hold 3.0 when the alias moves on. reasoning.effort defaults
 	// to "high" on 3.0 and is the caller's session.update field to lower.
 	{Provider: "xai", Kind: protocol.SessionKindRealtime, Adapter: "xai.realtime.v1", Protocol: protocol.SpeechProtocolXAIRealtimeV1, DefaultModel: "grok-voice-latest", Models: []string{"grok-voice-latest", "grok-voice-3.0", "grok-voice-think-fast-2.0", "grok-voice-think-fast-1.0", "grok-voice-fast-1.0"}, DefaultVoice: "eve", Transport: protocol.TransportWebSocket, Endpoint: "wss://api.x.ai/v1/realtime"},
-	{Provider: "openai", Kind: protocol.SessionKindTTS, Adapter: "openai.tts.v1", DefaultModel: "gpt-4o-mini-tts", Transport: protocol.TransportHTTP, Endpoint: "https://api.openai.com/v1/audio/speech"},
+	// No OpenAI TTS row: OpenAI shuts down tts-1, tts-1-hd and gpt-4o-mini-tts on
+	// 2027-01-06 and names no speech model to replace them on /v1/audio/speech.
+	// The adapter stays for hosted plans that name it until that date.
 	// stt-rt-v6 shares the socket, start frame and endpoint knobs with v5 and is
 	// the default a bare or auto pin gets: Soniox removes v5 on 2026-12-15 and
 	// routes v5 requests to v6 at the same price. An explicit stt-rt-v5 pin

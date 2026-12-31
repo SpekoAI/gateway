@@ -335,6 +335,33 @@ func TestLocalPlannerResolvesOpenAIRealtimeRowsByModel(t *testing.T) {
 	}
 }
 
+// OpenAI ends its speech models on 2027-01-06 with no replacement, so a named
+// request says so and "auto" goes to the other configured TTS provider.
+func TestLocalPlannerRefusesOpenAITTS(t *testing.T) {
+	t.Parallel()
+	planner, err := gateway.NewLocalPlanner(gateway.LocalPlannerConfig{Providers: []string{"openai", "cartesia"}})
+	if err != nil {
+		t.Fatalf("new local planner: %v", err)
+	}
+	request := localPlanRequest()
+	request.Kind = protocol.SessionKindTTS
+	request.Runtime.Adapters = []string{"openai.tts.v1", "cartesia.tts.v1"}
+	request.Request.Model = ""
+	request.Request.MaxInputCharacters = 100
+	request.Request.Provider = "openai"
+	if _, _, err := planner.CreateSessionPlan(context.Background(), request, controlplane.CreateOptions{}); err == nil || !strings.Contains(err.Error(), "2027-01-06") {
+		t.Fatalf("openai tts error = %v, want the shutdown date", err)
+	}
+	request.Request.Provider = "auto"
+	plan, _, err := planner.CreateSessionPlan(context.Background(), request, controlplane.CreateOptions{})
+	if err != nil {
+		t.Fatalf("auto tts: %v", err)
+	}
+	if plan.Route.Provider != "cartesia" {
+		t.Fatalf("auto tts provider = %q, want cartesia", plan.Route.Provider)
+	}
+}
+
 func TestLocalPlannerPreservesClientSessionID(t *testing.T) {
 	t.Parallel()
 	planner, err := gateway.NewLocalPlanner(gateway.LocalPlannerConfig{Providers: []string{"deepgram"}})

@@ -207,6 +207,8 @@ func (p *LocalPlanner) sign(plan protocol.SessionPlan) (string, error) {
 	return localSignaturePrefix + base64.RawURLEncoding.EncodeToString(signature.Sum(nil)), nil
 }
 
+var errOpenAITTSWithdrawn = errors.New("gateway: OpenAI shuts down its text-to-speech models on 2027-01-06 and names no replacement; use another tts provider")
+
 func (p *LocalPlanner) selectProvider(kind protocol.SessionKind, requested string) (string, error) {
 	requested = strings.ToLower(strings.TrimSpace(requested))
 	if requested != "" && requested != "auto" {
@@ -215,6 +217,9 @@ func (p *LocalPlanner) selectProvider(kind protocol.SessionKind, requested strin
 		}
 		if supportsLocalKind(requested, kind) {
 			return requested, nil
+		}
+		if requested == "openai" && kind == protocol.SessionKindTTS {
+			return "", errOpenAITTSWithdrawn
 		}
 		return "", fmt.Errorf("gateway: provider %q does not support local %s", requested, kind)
 	}
