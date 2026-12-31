@@ -339,7 +339,11 @@ func TestLocalPlannerResolvesOpenAIRealtimeRowsByModel(t *testing.T) {
 // request says so and "auto" goes to the other configured TTS provider.
 func TestLocalPlannerRefusesOpenAITTS(t *testing.T) {
 	t.Parallel()
-	planner, err := gateway.NewLocalPlanner(gateway.LocalPlannerConfig{Providers: []string{"openai", "cartesia"}})
+	planner, err := gateway.NewLocalPlanner(gateway.LocalPlannerConfig{
+		Providers: []string{"openai", "cartesia"},
+		// A leftover override for the removed route must not stop the planner.
+		RouteOverrides: map[string]gateway.LocalRouteOverride{"openai.tts.v1": {DefaultVoice: "coral"}},
+	})
 	if err != nil {
 		t.Fatalf("new local planner: %v", err)
 	}

@@ -86,6 +86,10 @@ func NewLocalPlanner(config LocalPlannerConfig) (*LocalPlanner, error) {
 	routeOverrides := make(map[string]LocalRouteOverride, len(config.RouteOverrides))
 	for adapter, override := range config.RouteOverrides {
 		adapter = strings.TrimSpace(adapter)
+		if adapter == withdrawnOpenAITTSAdapter {
+			// An override left from an older version must not stop the other routes.
+			continue
+		}
 		if _, ok := catalogEntryForAdapter(adapter); !ok {
 			return nil, fmt.Errorf("gateway: local route override names unknown adapter %q", adapter)
 		}
@@ -206,6 +210,8 @@ func (p *LocalPlanner) sign(plan protocol.SessionPlan) (string, error) {
 	_, _ = signature.Write(payload)
 	return localSignaturePrefix + base64.RawURLEncoding.EncodeToString(signature.Sum(nil)), nil
 }
+
+const withdrawnOpenAITTSAdapter = "openai.tts.v1"
 
 var errOpenAITTSWithdrawn = errors.New("gateway: OpenAI shuts down its text-to-speech models on 2027-01-06 and names no replacement; use another tts provider")
 
