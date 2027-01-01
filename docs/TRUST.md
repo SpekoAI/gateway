@@ -500,6 +500,20 @@ request memory and out of durable records and logs.
 - A socket that ends before the server's END reply, or a synthesis whose
   audio is cut off, leaves incomplete billing evidence.
 
+### FonadaLabs synthesis
+
+- Requests go only to `api.fonada.ai`, with the delegated key in an
+  `Authorization` bearer header. Redirects are refused. There is no token
+  exchange, so no managed provider-direct credential exists.
+- Synthesis sends the text, model, language, voice and output format.
+- Billing observations hold an opaque operation ID, FonadaLabs' request ID,
+  the model, the mode and a character count. They hold no text or audio.
+- A synthesis whose audio is cut off leaves incomplete billing evidence. So
+  does a managed request that costs more credits than its character count
+  explains.
+- When the account has no credits, the error names the cause only. The
+  provider's error body quotes the account balance, so it is not attached.
+
 ### Omi transcription
 
 - Requests go only to `api.us.omi.health`, which Omi runs in the US (Ohio,

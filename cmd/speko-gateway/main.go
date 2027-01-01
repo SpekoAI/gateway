@@ -26,6 +26,7 @@ import (
 	"github.com/SpekoAI/gateway/providers/deepgram"
 	"github.com/SpekoAI/gateway/providers/elevenlabs"
 	"github.com/SpekoAI/gateway/providers/fish"
+	"github.com/SpekoAI/gateway/providers/fonada"
 	"github.com/SpekoAI/gateway/providers/gemini"
 	"github.com/SpekoAI/gateway/providers/geminirealtime"
 	"github.com/SpekoAI/gateway/providers/gladia"
@@ -330,6 +331,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	fonadaTTSAdapter, err := fonada.NewTTS(fonada.TTSConfig{})
+	if err != nil {
+		return err
+	}
 	omiSTTAdapter, err := omi.NewSTT(omi.STTConfig{})
 	if err != nil {
 		return err
@@ -346,7 +351,7 @@ func run() error {
 		palabraSTTAdapter, palabraTTSAdapter, speechifyTTSAdapter, speechmaticsSTTAdapter,
 		geminiSTTAdapter, geminiTTSAdapter, metaSTTAdapter, nariSTTAdapter, nariTTSAdapter,
 		paxaTTSAdapter, munsitSTTAdapter, munsitTTSAdapter, hamsaTTSAdapter,
-		hopperSTTAdapter, hopperTTSAdapter, omiSTTAdapter,
+		hopperSTTAdapter, hopperTTSAdapter, fonadaTTSAdapter, omiSTTAdapter,
 	}
 	adapterIDs := make([]string, 0, len(adapters))
 	for _, adapter := range adapters {
