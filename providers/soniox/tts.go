@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/SpekoAI/gateway/internal/upstream"
 	"github.com/SpekoAI/gateway/protocol"
@@ -222,11 +223,15 @@ type ttsStream struct {
 	abortOnce    sync.Once
 	closed       atomic.Bool
 	closing      atomic.Bool
+	shutdownOK   atomic.Bool
 	closeErr     error
 
 	stateMu   sync.Mutex
 	utterance *ttsUtterance
 	requestID string
+	// Count only text on streams for which Soniox acknowledged completion.
+	confirmedCharacters int64
+	uncertain           bool
 	// canceledStreamID is the last stream Cancel targeted. A cancel can
 	// cross that stream's terminated on the wire, and Soniox then rejects it
 	// as addressed to an unknown stream.
@@ -267,6 +272,18 @@ type ttsUtterance struct {
 	streamCost       int
 	streamBoundary   ttsBoundary
 	streamAudioBytes int64
+	streamCharacters int64
+}
+
+// TerminalCharacters reports Unicode characters confirmed by terminated on
+// every stream. A dropped, cancelled or unfinished utterance stays unknown.
+func (s *ttsStream) TerminalCharacters() (int64, bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if !s.shutdownOK.Load() || s.uncertain || s.utterance != nil || s.confirmedCharacters <= 0 {
+		return 0, false
+	}
+	return s.confirmedCharacters, true
 }
 
 func (s *ttsStream) Events() <-chan runtimepkg.ProviderEvent { return s.events }
@@ -402,6 +419,8 @@ func (s *ttsStream) Close(ctx context.Context) error {
 		}
 		if s.closeErr != nil {
 			_ = s.abort()
+		} else {
+			s.shutdownOK.Store(true)
 		}
 	})
 	return s.closeErr
@@ -412,6 +431,9 @@ func (s *ttsStream) Abort(context.Context) error { return s.abort() }
 
 func (s *ttsStream) abort() error {
 	s.abortOnce.Do(func() {
+		s.stateMu.Lock()
+		s.uncertain = true
+		s.stateMu.Unlock()
 		s.closed.Store(true)
 		s.cancel()
 		if err := s.conn.CloseNow(); err != nil && s.closeErr == nil {
@@ -451,6 +473,7 @@ func (s *ttsStream) planLocked(utterance *ttsUtterance) ([]any, error) {
 			utterance.streamID = streamID
 			utterance.textEnded = false
 			utterance.streamCost = 0
+			utterance.streamCharacters = 0
 			utterance.streamBoundary = ttsBoundaryNone
 			utterance.streamAudioBytes = 0
 			// Every stream carries the reservation reference: Soniox writes
@@ -481,6 +504,7 @@ func (s *ttsStream) planLocked(utterance *ttsUtterance) ([]any, error) {
 		if head != "" {
 			messages = append(messages, ttsTextRequest{Text: head, StreamID: utterance.streamID})
 			utterance.streamCost += ttsTextCost(head)
+			utterance.streamCharacters += int64(utf8.RuneCountInString(head))
 			utterance.streamBoundary = ttsBoundaryAfter(utterance.streamBoundary, head)
 		}
 		utterance.pending = tail
@@ -496,6 +520,9 @@ func (s *ttsStream) planLocked(utterance *ttsUtterance) ([]any, error) {
 func (s *ttsStream) send(ctx context.Context, messages []any) error {
 	for _, message := range messages {
 		if err := s.writeJSON(ctx, message); err != nil {
+			s.stateMu.Lock()
+			s.uncertain = true
+			s.stateMu.Unlock()
 			return err
 		}
 	}
@@ -515,6 +542,12 @@ func (s *ttsStream) streamTerminated(streamID string, raw json.RawMessage) error
 		s.stateMu.Unlock()
 		s.sendMu.Unlock()
 		return nil
+	}
+	// The send lock orders termination after all writes, including text_end.
+	if utterance.canceled || !utterance.textEnded {
+		s.uncertain = true
+	} else {
+		s.confirmedCharacters += utterance.streamCharacters
 	}
 	utterance.priorAudioBytes += utterance.streamAudioBytes
 	utterance.lastStreamID = streamID
@@ -561,6 +594,7 @@ func (s *ttsStream) dropUtterance() {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if s.utterance != nil {
+		s.uncertain = true
 		s.completeLocked(s.utterance)
 	}
 }
