@@ -223,6 +223,7 @@ type ttsStream struct {
 	abortOnce    sync.Once
 	closed       atomic.Bool
 	closing      atomic.Bool
+	shutdownOK   atomic.Bool
 	closeErr     error
 
 	stateMu   sync.Mutex
@@ -279,7 +280,7 @@ type ttsUtterance struct {
 func (s *ttsStream) TerminalCharacters() (int64, bool) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	if !s.closing.Load() || !s.closed.Load() || s.uncertain || s.utterance != nil || s.confirmedCharacters <= 0 {
+	if !s.shutdownOK.Load() || s.uncertain || s.utterance != nil || s.confirmedCharacters <= 0 {
 		return 0, false
 	}
 	return s.confirmedCharacters, true
@@ -418,6 +419,8 @@ func (s *ttsStream) Close(ctx context.Context) error {
 		}
 		if s.closeErr != nil {
 			_ = s.abort()
+		} else {
+			s.shutdownOK.Store(true)
 		}
 	})
 	return s.closeErr

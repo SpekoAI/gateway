@@ -1500,8 +1500,22 @@ func TestTTSUncertainUsageStaysOpen(t *testing.T) {
 		}
 		s.closing.Store(true)
 		s.closed.Store(true)
+		s.shutdownOK.Store(true)
 		if _, ok := s.TerminalCharacters(); ok {
 			t.Fatal("an interrupted second stream invalidates the session count")
 		}
+	}
+}
+
+func TestTTSTerminalCharactersRequireSuccessfulShutdown(t *testing.T) {
+	s := &ttsStream{confirmedCharacters: 6}
+	s.closing.Store(true)
+	s.closed.Store(true)
+	if _, ok := s.TerminalCharacters(); ok {
+		t.Fatal("close handshake is still pending")
+	}
+	s.shutdownOK.Store(true)
+	if got, ok := s.TerminalCharacters(); !ok || got != 6 {
+		t.Fatal("successful shutdown lost the confirmed count")
 	}
 }
