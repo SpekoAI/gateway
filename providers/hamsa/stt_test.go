@@ -21,6 +21,8 @@ import (
 // referenced from the adapter's constants, so a misspelled constant cannot
 // vouch for itself.
 
+const connectedGreeting = `{"type":"info","payload":{"message":"Connected to realtime WebSocket server"}}`
+
 func TestSTTAdapterWholeUtteranceRoundTrip(t *testing.T) {
 	t.Parallel()
 	requests := make(chan *http.Request, 1)
@@ -29,7 +31,7 @@ func TestSTTAdapterWholeUtteranceRoundTrip(t *testing.T) {
 
 		// The vendor greets with an info control frame before any request is
 		// answered; the adapter must not mistake it for a transcript.
-		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"info"}`)); err != nil {
+		if err := conn.Write(ctx, websocket.MessageText, []byte(connectedGreeting)); err != nil {
 			t.Errorf("write info: %v", err)
 			return
 		}
@@ -158,6 +160,9 @@ func TestSTTAdapterWholeUtteranceRoundTrip(t *testing.T) {
 func TestSTTAdapterCloseFlushesTheUncommittedTail(t *testing.T) {
 	t.Parallel()
 	server := newHamsaServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
+		if err := conn.Write(ctx, websocket.MessageText, []byte(connectedGreeting)); err != nil {
+			return
+		}
 		if _, _, err := conn.Read(ctx); err != nil {
 			t.Errorf("read request: %v", err)
 			return
@@ -198,6 +203,9 @@ func TestSTTAdapterBillsEachUtteranceInWholeSeconds(t *testing.T) {
 	t.Parallel()
 	server := newHamsaServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
 		conn.SetReadLimit(1 << 20)
+		if err := conn.Write(ctx, websocket.MessageText, []byte(connectedGreeting)); err != nil {
+			return
+		}
 		if _, _, err := conn.Read(ctx); err != nil {
 			t.Errorf("read request: %v", err)
 			return
@@ -252,6 +260,9 @@ func TestSTTAdapterClassifiesTheDocumentedCloseCodes(t *testing.T) {
 		{4500, "authentication_failed"},
 	} {
 		server := newHamsaServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
+			if err := conn.Write(ctx, websocket.MessageText, []byte(connectedGreeting)); err != nil {
+				return
+			}
 			if _, _, err := conn.Read(ctx); err != nil {
 				t.Errorf("read request: %v", err)
 				return
@@ -314,6 +325,9 @@ func TestSTTAdapterEmptyCommitFinalizesSilenceWithoutDialling(t *testing.T) {
 func TestSTTAdapterSurfacesTheVendorErrorFrame(t *testing.T) {
 	t.Parallel()
 	server := newHamsaServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
+		if err := conn.Write(ctx, websocket.MessageText, []byte(connectedGreeting)); err != nil {
+			return
+		}
 		if _, _, err := conn.Read(ctx); err != nil {
 			t.Errorf("read request: %v", err)
 			return
@@ -476,4 +490,110 @@ func collectHamsaEvents(t *testing.T, events <-chan runtimepkg.ProviderEvent, co
 		}
 	}
 	return result
+}
+
+func TestSTTWaitsForConnectedBeforeAudio(t *testing.T) {
+	early := make(chan bool, 1)
+	server := newHamsaServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
+		read := make(chan error, 1)
+		go func() { _, _, err := conn.Read(ctx); read <- err }()
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"info","payload":{"message":"Preparing"}}`))
+		select {
+		case <-read:
+			early <- true
+			return
+		case <-time.After(80 * time.Millisecond):
+		}
+		_ = conn.Write(ctx, websocket.MessageText, []byte(connectedGreeting))
+		if err := <-read; err != nil {
+			return
+		}
+		early <- false
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ack","payload":{"position":1}}`))
+		_ = conn.Write(ctx, websocket.MessageText, []byte("نعم"))
+	})
+	defer server.Close()
+	adapter, err := NewSTT(hamsaSTTConfig(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	stream, err := adapter.Open(ctx, hamsaSTTRequest(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close(ctx)
+	if err := stream.WriteAudio(ctx, []byte{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CommitAudio(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sentEarly := <-early:
+		if sentEarly {
+			t.Fatal("audio sent before Connected")
+		}
+	case <-ctx.Done():
+		t.Fatal("missing request after Connected")
+	}
+	for {
+		select {
+		case ev, ok := <-stream.Events():
+			if !ok || ev.Err != nil {
+				t.Fatalf("failed before final: %v", ev.Err)
+			}
+			if ev.Type == protocol.EventTranscriptFinal {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("missing transcript")
+		}
+	}
+}
+
+func TestSTTNoTurnBeforeGreeting(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status websocket.StatusCode
+		code   string
+	}{
+		{"normal close before readiness", websocket.StatusNormalClosure, "provider_unavailable"},
+		{"auth rejected", 4001, "authentication_failed"},
+		{"quota rejected", 4003, "provider_quota_exceeded"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := newHamsaServer(t, func(ctx context.Context, _ *http.Request, conn *websocket.Conn) {
+				_ = conn.Write(ctx, websocket.MessageText, []byte("unexpected text"))
+				_ = conn.Close(test.status, "closed")
+			})
+			defer server.Close()
+			adapter, err := NewSTT(hamsaSTTConfig(server.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+			defer stop()
+			stream, err := adapter.Open(ctx, hamsaSTTRequest(server.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close(ctx)
+			if err := stream.WriteAudio(ctx, []byte{1, 2}); err != nil {
+				t.Fatal(err)
+			}
+			if err := stream.CommitAudio(ctx); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case ev := <-stream.Events():
+				if pe, ok := ev.Err.(*runtimepkg.ProviderError); !ok || pe.Code != test.code || ev.Billing != nil {
+					t.Fatalf("unexpected pre-dispatch result %v", ev.Err)
+				}
+			case <-ctx.Done():
+				t.Fatal("no provider failure")
+			}
+		})
+	}
 }

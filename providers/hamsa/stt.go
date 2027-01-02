@@ -417,17 +417,26 @@ func (s *sttStream) transcribeUtterance(ctx context.Context, utterance []byte) (
 	if err != nil {
 		return "", nil, &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa transcription request could not be encoded", Cause: err}
 	}
-	if err := conn.Write(ctx, websocket.MessageText, request); err != nil {
-		return "", nil, &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa transcription write failed", Retryable: true, Cause: err}
-	}
-
+	// Hamsa authenticates after the WebSocket upgrade. Wait for the
+	// Connected info frame before sending any audio. Keep this handshake
+	// inside the utterance deadline and never resend on a later greeting.
+	readyCtx, cancelReady := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelReady()
+	sent := false
 	for {
-		_, payload, err := conn.Read(ctx)
+		readCtx := ctx
+		if !sent {
+			readCtx = readyCtx
+		}
+		kind, payload, err := conn.Read(readCtx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", nil, &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa transcription timed out", Retryable: true, Cause: ctx.Err()}
 			}
-			if isNormalClose(err) {
+			if !sent && readyCtx.Err() != nil {
+				return "", nil, &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa did not signal transcription readiness", Retryable: true, Cause: err}
+			}
+			if sent && isNormalClose(err) {
 				// The socket may answer an unrecognized utterance by closing
 				// without a transcript frame; surface that as a valid empty
 				// final rather than a mystery failure.
@@ -438,9 +447,21 @@ func (s *sttStream) transcribeUtterance(ctx context.Context, utterance []byte) (
 			}
 			return "", nil, &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa transcription read failed", Retryable: true, Cause: err}
 		}
+		if kind != websocket.MessageText && !sent {
+			continue
+		}
 		var control sttControl
 		if json.Unmarshal(payload, &control) == nil && control.Type != "" {
 			switch control.Type {
+			case "info":
+				if !sent && (control.Payload.Message == "Connected" || strings.HasPrefix(control.Payload.Message, "Connected ")) {
+					cancelReady()
+					if err := conn.Write(ctx, websocket.MessageText, request); err != nil {
+						return "", nil, &runtimepkg.ProviderError{Code: "provider_unavailable", Message: "Hamsa transcription write failed", Retryable: true, Cause: err}
+					}
+					sent = true
+				}
+				continue
 			case "error":
 				code, retryable := classifyErrorMessage(control.Payload.Message)
 				return "", nil, &runtimepkg.ProviderError{
@@ -450,10 +471,12 @@ func (s *sttStream) transcribeUtterance(ctx context.Context, utterance []byte) (
 					Extensions: extension(json.RawMessage(append([]byte(nil), payload...))),
 				}
 			default:
-				// {"type":"info"} on connect, and any future control frame:
-				// not the transcript, keep waiting.
+				// Acknowledgements and other control frames carry no transcript.
 				continue
 			}
+		}
+		if !sent {
+			continue
 		}
 		text := strings.TrimSpace(string(payload))
 		// Bracketed status markers ("[THINKING]") are Hamsa's end-of-speech
