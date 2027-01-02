@@ -964,9 +964,13 @@ func TestTTSCloseWaitsForQueuedStreams(t *testing.T) {
 		}
 	}()
 
+	var sent int64
 	streams := 0
 	for {
-		fake.nextStream(t)
+		sent += int64(utf8.RuneCountInString(fake.nextStream(t).text()))
+		if _, ok := stream.(*ttsStream).TerminalCharacters(); ok {
+			t.Fatal("count before terminal evidence")
+		}
 		streams++
 		select {
 		case err := <-closed:
@@ -985,6 +989,9 @@ func TestTTSCloseWaitsForQueuedStreams(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close did not return after the last stream terminated")
+	}
+	if got, ok := stream.(*ttsStream).TerminalCharacters(); !ok || got != sent {
+		t.Fatalf("terminal count (%d,%v), sent %d", got, ok, sent)
 	}
 	if streams < 3 {
 		t.Fatalf("streams = %d, want the utterance rolled over", streams)
@@ -1478,6 +1485,23 @@ func TestTTSEmptyCommitRacingADisconnectNeverPanics(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("the session never reported the disconnect")
+		}
+	}
+}
+
+func TestTTSUncertainUsageStaysOpen(t *testing.T) {
+	for _, u := range []*ttsUtterance{
+		{streamID: "one", streamCharacters: 3, canceled: true, textEnded: true, done: make(chan struct{})},
+		{streamID: "one", streamCharacters: 3, done: make(chan struct{})},
+	} {
+		s := &ttsStream{ctx: context.Background(), events: make(chan runtimepkg.ProviderEvent, 1), utterance: u, confirmedCharacters: 2}
+		if err := s.streamTerminated("one", nil); err != nil {
+			t.Fatal(err)
+		}
+		s.closing.Store(true)
+		s.closed.Store(true)
+		if _, ok := s.TerminalCharacters(); ok {
+			t.Fatal("an interrupted second stream invalidates the session count")
 		}
 	}
 }
